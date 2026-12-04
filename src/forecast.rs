@@ -13,6 +13,9 @@
 use crate::model::*;
 use chrono::NaiveDateTime;
 
+/// How many times the plan is run, everywhere a forecast is shown (so the numbers agree).
+pub const RUNS: usize = 2000;
+
 pub const BEST_NAME: &str = "Best case (days)";
 pub const WORST_NAME: &str = "Worst case (days)";
 

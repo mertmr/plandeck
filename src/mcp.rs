@@ -276,7 +276,7 @@ impl Server {
                 let runs = args
                     .get("runs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(2000)
+                    .unwrap_or(crate::forecast::RUNS as u64)
                     .clamp(10, 20000) as usize;
                 let spread = cli::parse_spread(s("spread").as_deref());
                 let (_, o) = self.plan(args, "path")?;

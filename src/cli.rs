@@ -701,7 +701,7 @@ fn forecast_cmd(args: &[String]) -> Result<String, String> {
     let p = open(Path::new(&pos[0]))?;
     let runs = opt(args, &["--runs"])
         .and_then(|s| s.parse().ok())
-        .unwrap_or(2000usize)
+        .unwrap_or(forecast::RUNS)
         .clamp(10, 100_000);
     let f = forecast::run(
         &p,
@@ -733,7 +733,7 @@ pub fn build_report(
         )),
         None => week_ago(path),
     };
-    let fc = with_forecast.then(|| forecast::run(p, 1000, Spread::Some, |_| true));
+    let fc = with_forecast.then(|| forecast::run(p, forecast::RUNS, Spread::Some, |_| true));
     Ok(Report::build(
         p,
         older.as_ref().map(|(o, l)| (o, l.clone())),
@@ -745,12 +745,13 @@ pub fn build_report(
 /// The time machine's version of `path` from about a week ago, and how to call it.
 pub fn week_ago(path: &Path) -> Option<(Project, String)> {
     let at = Local::now().naive_local() - chrono::Duration::days(6);
-    let v = crate::history::version_before(path, at)
-        .or_else(|| crate::history::list(path).into_iter().next())?;
-    let p = crate::history::load(path, &v.id).ok()?;
+    // a week ago, or else the oldest version kept, as long as it's from before today
     let today = Local::now().date_naive();
+    let v = crate::history::version_before(path, at)
+        .or_else(|| crate::history::list(path).into_iter().next())
+        .filter(|v| v.saved.date() < today)?;
+    let p = crate::history::load(path, &v.id).ok()?;
     let label = match (today - v.saved.date()).num_days() {
-        0 => "earlier today".to_string(),
         1 => "yesterday".to_string(),
         _ => crate::easy::friendly_date(v.saved.date(), today),
     };

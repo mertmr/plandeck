@@ -82,7 +82,7 @@ pub struct ReportState {
 // ---------------------------------------------------------------------------------------
 
 fn start_forecast(p: &Project, spread: Spread, ctx: &Context) -> Job {
-    let runs = 2000;
+    let runs = forecast::RUNS;
     let done = Arc::new(AtomicUsize::new(0));
     let result = Arc::new(Mutex::new(None));
     let (d2, r2, ctx2) = (done.clone(), result.clone(), ctx.clone());
@@ -249,7 +249,7 @@ impl PlanApp {
         } else {
             Since::Nothing
         };
-        let forecast = Some(forecast::run(&self.proj, 600, Spread::Some, |_| true));
+        let forecast = Some(forecast::run(&self.proj, forecast::RUNS, Spread::Some, |_| true));
         let mut st = ReportState {
             since,
             with_forecast: true,
