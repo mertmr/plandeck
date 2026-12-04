@@ -2,6 +2,7 @@
 
 use crate::app::*;
 use crate::gantt::*;
+use crate::modern::{md, rg, sb};
 use crate::model::*;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use egui::*;
@@ -48,18 +49,18 @@ fn arrow_head(p: &Painter, tip: Pos2, dir: Vec2, color: Color32) {
 }
 
 fn drag_label(p: &Painter, pos: Pos2, text: &str) {
-    let g = p.layout_no_wrap(text.to_string(), FontId::proportional(11.5), TEXT);
+    let g = p.layout_no_wrap(text.to_string(), FontId::proportional(11.5), th().ink);
     let r = Rect::from_min_size(pos, g.size() + vec2(10.0, 6.0));
-    p.rect_filled(r, 3.0, Color32::from_rgb(255, 255, 238));
-    p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(150)), StrokeKind::Inside);
-    p.galley(pos + vec2(5.0, 3.0), g, TEXT);
+    p.rect_filled(r, 6.0, th().raised);
+    p.rect_stroke(r, 6.0, Stroke::new(1.0, th().line_strong), StrokeKind::Inside);
+    p.galley(pos + vec2(5.0, 3.0), g, th().ink);
 }
 
 fn bar_label(p: &Painter, left_center: Pos2, text: &str) {
-    let g = p.layout_no_wrap(text.to_string(), FontId::proportional(11.5), TEXT);
-    let r = Rect::from_min_size(pos2(left_center.x - 2.0, left_center.y - g.size().y / 2.0), g.size() + vec2(4.0, 0.0));
-    p.rect_filled(r, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 215));
-    p.galley(pos2(left_center.x, left_center.y - g.size().y / 2.0), g, TEXT);
+    let g = p.layout_no_wrap(text.to_string(), rg(11.5), th().ink2);
+    let r = Rect::from_min_size(pos2(left_center.x - 3.0, left_center.y - g.size().y / 2.0 - 1.0), g.size() + vec2(6.0, 2.0));
+    p.rect_filled(r, 4.0, th().surface.gamma_multiply(0.85));
+    p.galley(pos2(left_center.x, left_center.y - g.size().y / 2.0), g, th().ink2);
 }
 
 struct Geo {
@@ -78,7 +79,7 @@ impl PlanApp {
         let x_of = move |dt: NaiveDateTime| rect.left() + (dt - origin).num_minutes() as f32 / 1440.0 * ppd - sx;
         let date_at = move |x: f32| origin + Duration::minutes((((x - rect.left() + sx) / ppd) * 1440.0) as i64);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        painter.rect_filled(rect, 0.0, th().surface);
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
         let body = Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max);
         let bp = ui.painter_at(body);
@@ -93,14 +94,14 @@ impl PlanApp {
             while d <= d1 {
                 if !cal.is_work_day(d) {
                     let x0 = x_of(d.and_hms_opt(0, 0, 0).unwrap());
-                    bp.rect_filled(Rect::from_min_max(pos2(x0, body.top()), pos2(x0 + ppd, body.bottom())), 0.0, WEEKEND);
+                    bp.rect_filled(Rect::from_min_max(pos2(x0, body.top()), pos2(x0 + ppd, body.bottom())), 0.0, th().weekend);
                 }
                 d += Duration::days(1);
             }
         }
 
         // ---- timescale header ----
-        painter.rect_filled(header, 0.0, HEADER_BG);
+        painter.rect_filled(header, 0.0, th().sunken);
         let (top_u, bot_u) = if ppd >= 14.0 {
             (Unit::Week, Unit::Day)
         } else if ppd >= 4.0 {
@@ -154,23 +155,28 @@ impl PlanApp {
                 };
                 let hp = painter.with_clip_rect(cell.intersect(header));
                 if tier == 0 {
-                    hp.text(pos2(xa + 4.0, cell.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.0), TEXT);
+                    hp.text(pos2(xa + 8.0, cell.center().y + 2.0), Align2::LEFT_CENTER, label, sb(12.0), th().ink);
+                    painter.line_segment([pos2(xa, ty + 4.0), pos2(xa, ty + 20.0)], Stroke::new(1.0, th().line));
                 } else {
-                    hp.text(cell.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), TEXT);
+                    let is_today = u == Unit::Day && d == self.today;
+                    if is_today {
+                        hp.rect_filled(Rect::from_center_size(cell.center(), vec2((w - 4.0).min(46.0), 18.0)), 9.0, th().accent);
+                    }
+                    let (font, col) = if is_today { (sb(11.0), th().on_accent) } else if u == Unit::Day && !cal.is_work_day(d) { (rg(11.0), th().ink3) } else { (md(11.0), th().ink2) };
+                    hp.text(cell.center(), Align2::CENTER_CENTER, label, font, col);
                 }
-                painter.line_segment([pos2(xa, ty), pos2(xa, ty + 20.0)], Stroke::new(1.0, GRID));
                 if tier == 1 && (u == Unit::Week || u == Unit::Month) {
-                    bp.line_segment([pos2(xa, body.top()), pos2(xa, body.bottom())], Stroke::new(1.0, Color32::from_rgb(238, 238, 238)));
+                    bp.line_segment([pos2(xa, body.top()), pos2(xa, body.bottom())], Stroke::new(1.0, th().line));
                 }
                 d = nx;
             }
         }
-        painter.line_segment([pos2(rect.left(), header.top() + 20.0), pos2(rect.right(), header.top() + 20.0)], Stroke::new(1.0, GRID));
-        painter.line_segment([pos2(rect.left(), header.bottom()), pos2(rect.right(), header.bottom())], Stroke::new(1.0, GRID));
+        painter.line_segment([pos2(rect.left(), header.bottom()), pos2(rect.right(), header.bottom())], Stroke::new(1.0, th().line));
 
         let tx = x_of(self.today.and_hms_opt(12, 0, 0).unwrap());
         if tx > body.left() && tx < body.right() {
-            bp.extend(Shape::dashed_line(&[pos2(tx, body.top()), pos2(tx, body.bottom())], Stroke::new(1.5, TODAY), 5.0, 3.0));
+            bp.line_segment([pos2(tx, body.top()), pos2(tx, body.bottom())], Stroke::new(1.5, th().accent.gamma_multiply(0.7)));
+            bp.circle_filled(pos2(tx, body.top() + 1.0), 4.0, th().accent);
         }
 
         let tracking = self.view == View::Tracking || self.show_baseline;
@@ -180,7 +186,7 @@ impl PlanApp {
             if self.sel.contains(&i) {
                 let y = row_y(k);
                 if y + ROW_H >= body.top() && y <= body.bottom() {
-                    bp.rect_filled(Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), ROW_H)), 0.0, Color32::from_rgba_unmultiplied(234, 244, 233, 200));
+                    bp.rect_filled(Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), ROW_H)), 0.0, th().accent_soft);
                 }
             }
         }
@@ -207,7 +213,7 @@ impl PlanApp {
                 if y_bot < body.top() || y_top > body.bottom() {
                     continue;
                 }
-                let col = if crit_on && crit_uid.contains(&s.uid) && crit_uid.contains(&l.pred) { CRIT_BORDER } else { LINK };
+                let col = if crit_on && crit_uid.contains(&s.uid) && crit_uid.contains(&l.pred) { th().danger } else { th().link };
                 let down = ks > kp;
                 let pad = |g: &Geo| if g.ms { 6.0 } else { 0.0 };
                 let (pfx, psx) = (gp.x1 + pad(gp), gp.x0 - pad(gp));
@@ -260,6 +266,7 @@ impl PlanApp {
         }
 
         // ---- bars ----
+        let phases = self.phase_colors();
         for (k, &i) in vis.iter().enumerate() {
             let y = row_y(k);
             if y + ROW_H < body.top() || y > body.bottom() {
@@ -272,49 +279,60 @@ impl PlanApp {
                 if let Some((bs, bf)) = t.baseline {
                     let bx0 = x_of(bs);
                     if bs == bf {
-                        diamond(&bp, pos2(bx0, cy + 9.0), 4.5, BASELINE);
+                        diamond(&bp, pos2(bx0, cy + 10.0), 4.5, th().baseline);
                     } else {
                         let bx1 = x_of(bf).max(bx0 + 2.0);
-                        bp.rect_filled(Rect::from_min_max(pos2(bx0, cy + 6.0), pos2(bx1, cy + 11.0)), 0.0, BASELINE);
+                        bp.rect_filled(Rect::from_min_max(pos2(bx0, cy + 8.0), pos2(bx1, cy + 12.0)), 2.0, th().baseline);
                     }
                 }
             }
+            let pc = phases[i];
             if t.summary {
-                let top = cy - 5.0;
-                let col = if crit_on && t.critical { CRIT_BORDER } else { SUMMARY };
-                bp.rect_filled(Rect::from_min_max(pos2(g.x0, top), pos2(g.x1, top + 6.0)), 0.0, col);
-                for x in [g.x0, g.x1] {
-                    bp.add(Shape::convex_polygon(vec![pos2(x - 4.0, top + 5.0), pos2(x + 4.0, top + 5.0), pos2(x, top + 11.0)], col, Stroke::NONE));
-                }
+                let col = if crit_on && t.critical { th().danger } else { deepen(pc) };
+                let r = Rect::from_min_max(pos2(g.x0, cy - 4.0), pos2(g.x1, cy + 3.0));
+                bp.rect_filled(r, 2.0, mix(col, th().surface, 0.6));
                 if t.percent > 0 {
                     let w = (g.x1 - g.x0) * t.percent as f32 / 100.0;
-                    bp.rect_filled(Rect::from_min_max(pos2(g.x0, top + 2.0), pos2(g.x0 + w, top + 4.0)), 0.0, Color32::from_rgb(160, 160, 160));
+                    bp.rect_filled(Rect::from_min_max(r.min, pos2(g.x0 + w, r.bottom())), 2.0, col);
+                }
+                for (x, dir) in [(g.x0, 1.0), (g.x1, -1.0)] {
+                    bp.add(Shape::convex_polygon(vec![pos2(x, cy - 4.0), pos2(x + 6.0 * dir, cy - 4.0), pos2(x, cy + 7.0)], col, Stroke::NONE));
                 }
             } else if g.ms {
-                let col = if crit_on && t.critical { CRIT_BORDER } else { SUMMARY };
-                diamond(&bp, pos2(g.x0, cy), 6.5, col);
-                bar_label(&bp, pos2(g.x0 + 10.0, cy), &t.start.format("%-d %b").to_string());
+                let col = if crit_on && t.critical { th().danger } else { pc };
+                diamond(&bp, pos2(g.x0, cy), 9.0, th().surface);
+                diamond(&bp, pos2(g.x0, cy), 7.0, col);
+                bar_label(&bp, pos2(g.x0 + 13.0, cy), &t.start.format("%b %-d").to_string());
             } else {
-                let h = if tracking { 5.0 } else { 6.0 };
+                let h = if tracking { 6.0 } else { 9.0 };
                 let r = Rect::from_min_max(pos2(g.x0, cy - h), pos2(g.x1, cy + h));
-                let (fill, border) = if crit_on && t.critical {
-                    (CRIT, CRIT_BORDER)
-                } else if t.mode == TaskMode::Manual {
-                    (MANUAL, MANUAL_BORDER)
-                } else {
-                    (BAR, BAR_BORDER)
-                };
-                bp.rect_filled(r, 1.0, fill);
-                bp.rect_stroke(r, 1.0, Stroke::new(1.0, border), StrokeKind::Inside);
+                let base = if t.mode == TaskMode::Manual { th().manual } else { pc };
+                let rad = if tracking { 3.0 } else { 5.0 };
+                bp.rect_filled(r, rad, mix(base, th().surface, if th().dark { 0.62 } else { 0.72 }));
                 if t.percent > 0 {
-                    let w = (g.x1 - g.x0) * t.percent as f32 / 100.0;
-                    bp.rect_filled(Rect::from_min_max(pos2(g.x0, cy - 2.0), pos2(g.x0 + w, cy + 2.0)), 0.0, PROGRESS);
+                    let w = ((g.x1 - g.x0) * t.percent as f32 / 100.0).max(rad * 2.0).min(r.width());
+                    bp.rect_filled(Rect::from_min_size(r.min, vec2(w, r.height())), rad, base);
+                }
+                if crit_on && t.critical {
+                    bp.rect_stroke(r.expand(1.0), rad + 1.0, Stroke::new(1.5, th().danger), StrokeKind::Outside);
+                } else if t.mode == TaskMode::Manual {
+                    bp.rect_stroke(r, rad, Stroke::new(1.0, deepen(base)), StrokeKind::Inside);
+                }
+                if !tracking && r.width() > 34.0 && t.percent > 0 && t.percent < 100 {
+                    let txt = format!("{}%", t.percent);
+                    let inside = t.percent >= 40;
+                    let pw = (g.x1 - g.x0) * t.percent as f32 / 100.0;
+                    if inside {
+                        bp.with_clip_rect(r).text(pos2(g.x0 + pw - 6.0, cy), Align2::RIGHT_CENTER, txt, sb(10.5), Color32::WHITE);
+                    } else if r.width() - pw > 34.0 {
+                        bp.with_clip_rect(r).text(pos2(g.x0 + pw + 6.0, cy), Align2::LEFT_CENTER, txt, sb(10.5), deepen(base));
+                    }
                 }
                 let label = self.proj.resource_names(t);
                 if !label.is_empty() {
-                    bar_label(&bp, pos2(g.x1 + 6.0, cy), &label);
+                    bar_label(&bp, pos2(g.x1 + 8.0, cy), &label);
                 } else if tracking && t.percent > 0 {
-                    bp.text(pos2(g.x1 + 6.0, cy), Align2::LEFT_CENTER, format!("{}%", t.percent), FontId::proportional(11.5), TEXT);
+                    bp.text(pos2(g.x1 + 6.0, cy), Align2::LEFT_CENTER, format!("{}%", t.percent), rg(11.5), th().ink2);
                 }
             }
         }
@@ -357,7 +375,7 @@ impl PlanApp {
                 egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), Id::new("bartip"), PopupAnchor::Pointer).show(|ui| {
                     ui.label(tip);
                     if !summary {
-                        ui.label(RichText::new("Drag to move · drag the right end to change the duration\nDrag up or down onto another bar to link them").size(11.0).color(MUTED));
+                        ui.label(RichText::new("Drag to move · drag the right end to change the duration\nDrag up or down onto another bar to link them").size(11.0).color(th().ink2));
                     }
                 });
             }
@@ -411,7 +429,7 @@ impl PlanApp {
                     drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Finish: {}\nDuration: {}", fmt_date(nf), fmt_duration(dur)));
                 }
                 DragKind::Link => {
-                    bp.extend(Shape::dashed_line(&[d.origin, d.cur], Stroke::new(1.5, LINK), 4.0, 3.0));
+                    bp.extend(Shape::dashed_line(&[d.origin, d.cur], Stroke::new(1.5, th().link), 4.0, 3.0));
                     let name = &self.proj.tasks[d.row].name;
                     let txt = match drop_target {
                         Some(j) => format!("Finish-to-Start link\nFrom: {}\nTo: {}", name, self.proj.tasks[j].name),
@@ -523,7 +541,7 @@ impl PlanApp {
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0.0, Color32::WHITE);
-        p.line_segment([rect.left_bottom() - vec2(0.0, 1.0), rect.right_bottom() - vec2(0.0, 1.0)], Stroke::new(1.0, GRID));
+        p.line_segment([rect.left_bottom() - vec2(0.0, 1.0), rect.right_bottom() - vec2(0.0, 1.0)], Stroke::new(1.0, th().line));
         let strip = Rect::from_min_max(rect.min, pos2(rect.left() + 22.0, rect.bottom()));
         draw_view_strip(ui, strip, "TIMELINE");
         let s = self.proj.start_moment();
@@ -535,10 +553,10 @@ impl PlanApp {
         let span = (f - s).num_minutes().max(1) as f32;
         let x_of = |d: NaiveDateTime| inner.left() + (d - s).num_minutes() as f32 / span * inner.width();
         let bar = Rect::from_min_max(pos2(inner.left(), inner.top() + 4.0), pos2(inner.right(), inner.top() + 30.0));
-        p.text(pos2(strip.right() + 10.0, bar.top() + 5.0), Align2::LEFT_CENTER, "Start", FontId::proportional(11.0), MUTED);
-        p.text(pos2(strip.right() + 10.0, bar.top() + 21.0), Align2::LEFT_CENTER, s.format("%a %d %b").to_string(), FontId::proportional(12.0), TEXT);
-        p.text(pos2(rect.right() - 10.0, bar.top() + 5.0), Align2::RIGHT_CENTER, "Finish", FontId::proportional(11.0), MUTED);
-        p.text(pos2(rect.right() - 10.0, bar.top() + 21.0), Align2::RIGHT_CENTER, f.format("%a %d %b").to_string(), FontId::proportional(12.0), TEXT);
+        p.text(pos2(strip.right() + 10.0, bar.top() + 5.0), Align2::LEFT_CENTER, "Start", FontId::proportional(11.0), th().ink2);
+        p.text(pos2(strip.right() + 10.0, bar.top() + 21.0), Align2::LEFT_CENTER, s.format("%a %d %b").to_string(), FontId::proportional(12.0), th().ink);
+        p.text(pos2(rect.right() - 10.0, bar.top() + 5.0), Align2::RIGHT_CENTER, "Finish", FontId::proportional(11.0), th().ink2);
+        p.text(pos2(rect.right() - 10.0, bar.top() + 21.0), Align2::RIGHT_CENTER, f.format("%a %d %b").to_string(), FontId::proportional(12.0), th().ink);
         let months = (f - s).num_days() / 30;
         let unit = if months > 30 { Unit::Year } else if (f - s).num_days() < 50 { Unit::Week } else { Unit::Month };
         let mut d = unit_start(unit, s.date());
@@ -547,17 +565,17 @@ impl PlanApp {
             guard += 1;
             let x = x_of(d.and_hms_opt(0, 0, 0).unwrap());
             if x >= inner.left() - 1.0 {
-                p.line_segment([pos2(x, rect.top() + 4.0), pos2(x, bar.top())], Stroke::new(1.0, GRID));
+                p.line_segment([pos2(x, rect.top() + 4.0), pos2(x, bar.top())], Stroke::new(1.0, th().line));
                 let lbl = match unit {
                     Unit::Year => d.format("%Y").to_string(),
                     Unit::Week => d.format("%b %-d").to_string(),
                     _ => d.format("%b '%y").to_string(),
                 };
-                p.text(pos2(x + 3.0, rect.top() + 10.0), Align2::LEFT_CENTER, lbl, FontId::proportional(10.5), MUTED);
+                p.text(pos2(x + 3.0, rect.top() + 10.0), Align2::LEFT_CENTER, lbl, FontId::proportional(10.5), th().ink2);
             }
             d = unit_next(unit, d);
         }
-        p.rect_filled(bar, 2.0, Color32::from_rgb(232, 238, 244));
+        p.rect_filled(bar, 2.0, th().chip);
         let palette = [
             Color32::from_rgb(180, 205, 236),
             Color32::from_rgb(190, 225, 200),
@@ -573,14 +591,14 @@ impl PlanApp {
             p.rect_filled(r, 2.0, palette[k % palette.len()]);
             p.rect_stroke(r, 2.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
             let tp = p.with_clip_rect(r.shrink(2.0));
-            tp.text(pos2(r.left() + 5.0, r.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(11.5), TEXT);
+            tp.text(pos2(r.left() + 5.0, r.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(11.5), th().ink);
         }
         for t in self.proj.tasks.iter().filter(|t| t.is_milestone() && t.level <= 2) {
-            diamond(&p, pos2(x_of(t.start), bar.bottom() + 5.0), 4.5, SUMMARY);
+            diamond(&p, pos2(x_of(t.start), bar.bottom() + 5.0), 4.5, th().summary);
         }
         let tx = x_of(self.today.and_hms_opt(12, 0, 0).unwrap());
         if tx >= inner.left() && tx <= inner.right() {
-            p.line_segment([pos2(tx, bar.top() - 3.0), pos2(tx, bar.bottom() + 3.0)], Stroke::new(2.0, TODAY));
+            p.line_segment([pos2(tx, bar.top() - 3.0), pos2(tx, bar.bottom() + 3.0)], Stroke::new(2.0, th().accent));
         }
         if self.view != View::TaskSheet {
             let origin = self.origin();
@@ -591,7 +609,7 @@ impl PlanApp {
             let xb = x_of(b).clamp(inner.left(), inner.right());
             if xb - xa > 2.0 {
                 let wr = Rect::from_min_max(pos2(xa, bar.top() - 3.0), pos2(xb, bar.bottom() + 3.0));
-                p.rect_stroke(wr, 2.0, Stroke::new(1.5, Color32::from_rgb(222, 150, 40)), StrokeKind::Outside);
+                p.rect_stroke(wr, 2.0, Stroke::new(1.5, th().warn), StrokeKind::Outside);
             }
             if resp.clicked() || resp.dragged() {
                 if let Some(pp) = resp.interact_pointer_pos() {

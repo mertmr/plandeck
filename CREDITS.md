@@ -2,10 +2,10 @@
 
 ## Fonts
 
-- **Selawik** (regular and semibold), files `assets/fonts/selawk.ttf` and `assets/fonts/selawksb.ttf`.
-  An open-source sans-serif font, licensed under the SIL Open Font License, Version 1.1
-  (https://openfontlicense.org). Source: https://github.com/microsoft/Selawik (release 1.01).
-  The fonts are bundled unchanged.
+- **Inter** (Regular, Medium, SemiBold, and Inter Display SemiBold), files `assets/fonts/Inter-*.ttf`
+  and `assets/fonts/InterDisplay-SemiBold.ttf`. By Rasmus Andersson, licensed under the SIL Open Font
+  License, Version 1.1 (see `assets/fonts/Inter-LICENSE.txt`). Source: https://github.com/rsms/inter
+  (release 4.1). The fonts are bundled unchanged and are the interface font.
 
 ## Libraries
 

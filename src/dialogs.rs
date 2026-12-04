@@ -109,14 +109,26 @@ impl WorkingTimeState {
 
 fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized([110.0, 20.0], Label::new(RichText::new(label).color(TEXT)));
+        ui.add_sized([110.0, 20.0], Label::new(RichText::new(label).color(th().ink)));
         add(ui);
     });
 }
 
 fn title(ui: &mut Ui, t: &str) {
-    ui.label(RichText::new(t).size(17.0).color(GREEN_DARK));
-    ui.add_space(4.0);
+    ui.label(RichText::new(t).font(crate::modern::display(20.0)).color(th().ink));
+    ui.add_space(8.0);
+}
+
+/// The main button of a dialog.
+fn primary(ui: &mut Ui, label: &str) -> bool {
+    let b = Button::new(RichText::new(label).font(crate::modern::md(14.0)).color(th().on_accent)).fill(th().accent).stroke(Stroke::NONE).min_size(vec2(88.0, 34.0));
+    ui.add(b).clicked()
+}
+
+/// A secondary dialog button.
+fn secondary(ui: &mut Ui, label: &str) -> bool {
+    let b = Button::new(RichText::new(label).font(crate::modern::md(14.0))).fill(th().surface).stroke(Stroke::new(1.0, th().line_strong)).min_size(vec2(88.0, 34.0));
+    ui.add(b).clicked()
 }
 
 impl PlanApp {
@@ -130,7 +142,7 @@ impl PlanApp {
                     title(ui, t);
                     ui.label(text.as_str());
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| ui.button("   OK   ").clicked()).inner
+                    ui.horizontal(|ui| primary(ui, "OK")).inner
                 });
                 if r.inner || r.should_close() {
                     keep = false;
@@ -165,7 +177,7 @@ impl PlanApp {
                         });
                     }
                     ui.add_space(8.0);
-                    ui.button("   Close   ").clicked()
+                    primary(ui, "Close")
                 });
                 if r.inner || r.should_close() {
                     keep = false;
@@ -180,13 +192,13 @@ impl PlanApp {
                     ui.label(format!("Do you want to save the changes you made to '{name}'?"));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("  Save  ").clicked() {
+                        if primary(ui, "Save") {
                             choice = 1;
                         }
-                        if ui.button("  Don't Save  ").clicked() {
+                        if secondary(ui, "Don't save") {
                             choice = 2;
                         }
-                        if ui.button("  Cancel  ").clicked() {
+                        if secondary(ui, "Cancel") {
                             choice = 3;
                         }
                     });
@@ -241,7 +253,7 @@ impl PlanApp {
                     });
                     field(ui, "Start date", |ui| {
                         ui.add(TextEdit::singleline(&mut st.start).desired_width(160.0));
-                        ui.label(RichText::new("e.g. 2026-12-07").color(MUTED).size(11.0));
+                        ui.label(RichText::new("e.g. 2026-12-07").color(th().ink2).size(11.0));
                     });
                     field(ui, "Currency", |ui| {
                         ui.add(TextEdit::singleline(&mut st.currency).desired_width(60.0));
@@ -273,12 +285,12 @@ impl PlanApp {
                         ui.end_row();
                     });
                     if !st.error.is_empty() {
-                        ui.colored_label(Color32::from_rgb(200, 40, 40), &st.error);
+                        ui.colored_label(th().danger, &st.error);
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ok = ui.button("   OK   ").clicked();
-                        cancel = ui.button(" Cancel ").clicked();
+                        ok = primary(ui, "OK");
+                        cancel = secondary(ui, "Cancel");
                     });
                 });
                 if cancel || r.should_close() {
@@ -312,7 +324,7 @@ impl PlanApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add(TextEdit::singleline(&mut st.new_date).hint_text("2026-12-25").desired_width(140.0));
-                        if ui.button("➕ Add day off").clicked() {
+                        if ui.button("+  Add day off").clicked() {
                             match parse_date(&st.new_date) {
                                 Some(d) => {
                                     if !st.holidays.contains(&d) {
@@ -327,21 +339,21 @@ impl PlanApp {
                         }
                     });
                     if !st.error.is_empty() {
-                        ui.colored_label(Color32::from_rgb(200, 40, 40), &st.error);
+                        ui.colored_label(th().danger, &st.error);
                     }
                     ui.add_space(4.0);
                     ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                         let mut remove = None;
                         if st.holidays.is_empty() {
-                            ui.label(RichText::new("No days off yet.").color(MUTED));
+                            ui.label(RichText::new("No days off yet.").color(th().ink2));
                         }
                         for (k, h) in st.holidays.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.label(fmt_date_short(*h));
                                 if is_weekend(*h) {
-                                    ui.label(RichText::new("(weekend)").color(MUTED));
+                                    ui.label(RichText::new("(weekend)").color(th().ink2));
                                 }
-                                if ui.small_button("✖").on_hover_text("Remove").clicked() {
+                                if ui.small_button("×").on_hover_text("Remove").clicked() {
                                     remove = Some(k);
                                 }
                             });
@@ -352,8 +364,8 @@ impl PlanApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ok = ui.button("   OK   ").clicked();
-                        cancel = ui.button(" Cancel ").clicked();
+                        ok = primary(ui, "OK");
+                        cancel = secondary(ui, "Cancel");
                     });
                 });
                 if cancel || r.should_close() {
@@ -390,12 +402,12 @@ impl PlanApp {
                         ui.vertical(|ui| match st.tab {
                             0 => {
                                 if st.summary {
-                                    ui.label(RichText::new("This is a summary task: its dates and duration come from its subtasks.").color(MUTED));
+                                    ui.label(RichText::new("This is a summary task: its dates and duration come from its subtasks.").color(th().ink2));
                                 }
                                 ui.add_enabled_ui(!st.summary, |ui| {
                                     field(ui, "Duration", |ui| {
                                         ui.add(TextEdit::singleline(&mut st.dur).desired_width(120.0));
-                                        ui.label(RichText::new("e.g. 3d, 2w, 4h").color(MUTED).size(11.0));
+                                        ui.label(RichText::new("e.g. 3d, 2w, 4h").color(th().ink2).size(11.0));
                                     });
                                     field(ui, "Start", |ui| {
                                         ui.add(TextEdit::singleline(&mut st.start).desired_width(160.0));
@@ -416,7 +428,7 @@ impl PlanApp {
                                 });
                             }
                             1 => {
-                                ui.label(RichText::new("Tasks that must happen before this one").color(MUTED));
+                                ui.label(RichText::new("Tasks that must happen before this one").color(th().ink2));
                                 Grid::new("preds").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
                                     ui.strong("ID");
                                     ui.strong("Task Name");
@@ -435,7 +447,7 @@ impl PlanApp {
                                         });
                                         ui.horizontal(|ui| {
                                             ui.add(TextEdit::singleline(&mut row.lag).desired_width(60.0).hint_text("0d"));
-                                            if ui.small_button("✖").clicked() {
+                                            if ui.small_button("×").clicked() {
                                                 remove = Some(k);
                                             }
                                         });
@@ -458,7 +470,7 @@ impl PlanApp {
                             }
                             2 => {
                                 if st.res.is_empty() {
-                                    ui.label(RichText::new("There are no resources yet. Add them in the Resource Sheet, or type names in the Resource Names column.").color(MUTED));
+                                    ui.label(RichText::new("There are no resources yet. Add them in the Resource Sheet, or type names in the Resource Names column.").color(th().ink2));
                                 }
                                 ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
                                     for (_, name, on) in st.res.iter_mut() {
@@ -476,9 +488,9 @@ impl PlanApp {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("Auto-scheduled tasks start as soon as their predecessors allow. A 'start no earlier than' date holds a task back until that day.")
-                                        .color(MUTED),
+                                        .color(th().ink2),
                                 );
-                                ui.label(RichText::new(format!("Unique ID: {}", st.uid)).color(MUTED));
+                                ui.label(RichText::new(format!("Unique ID: {}", st.uid)).color(th().ink2));
                             }
                             _ => {
                                 ui.add(TextEdit::multiline(&mut st.notes).desired_width(530.0).desired_rows(11));
@@ -486,12 +498,12 @@ impl PlanApp {
                         });
                     });
                     if !st.error.is_empty() {
-                        ui.colored_label(Color32::from_rgb(200, 40, 40), &st.error);
+                        ui.colored_label(th().danger, &st.error);
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ok = ui.button("   OK   ").clicked();
-                        cancel = ui.button(" Cancel ").clicked();
+                        ok = primary(ui, "OK");
+                        cancel = secondary(ui, "Cancel");
                     });
                 });
                 if cancel || r.should_close() {
