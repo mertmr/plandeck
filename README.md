@@ -27,6 +27,15 @@ Get the latest build from the [Releases](../../releases/latest) page:
 The macOS app is signed with a Developer ID and notarized by Apple, so it opens like any other app: open the
 `.dmg` and drag PlanDeck to Applications.
 
+On Windows you can also install it with [Scoop](https://scoop.sh):
+
+```powershell
+scoop bucket add plandeck https://github.com/mertmr/plandeck
+scoop install plandeck
+```
+
+`scoop update plandeck` updates it; a copy installed with Scoop leaves updates to Scoop.
+
 The Windows build isn't code-signed yet: if SmartScreen says "Windows protected your PC", click
 **More info → Run anyway**.
 
@@ -37,7 +46,8 @@ the build for your system, checks it against the release's `SHA256SUMS.txt` (on 
 its signature and that it's signed by the same developer), puts it in place and offers to restart. To be asked
 before anything is downloaded instead, turn off **Settings → Install updates automatically**. If PlanDeck
 can't replace its own files (a folder you can't write to, or the app run straight from the disk image), it
-only tells you about the new version. Copies installed from the Microsoft Store are updated by the Store.
+only tells you about the new version. Copies installed from the Microsoft Store or with Scoop are updated by
+the Store or Scoop.
 
 `PLANDECK_NO_UPDATES=1` turns update checks off (for managed computers), and `plandeck --self-update` updates
 without opening a window.
@@ -71,7 +81,8 @@ macOS app and disk image, and writes `SHA256SUMS.txt`. It then uploads everythin
 the [Verify release](.github/workflows/verify-release.yml) workflow, which downloads those exact files and runs
 them on GitHub's Windows, Linux (current Ubuntu, Debian 10, and with a window on a virtual display) and macOS
 machines ([`packaging/smoke-test.sh`](packaging/smoke-test.sh)). Only when that passes is the release published
-and tagged; otherwise it stays a draft. Building the
+and tagged; otherwise it stays a draft. After publishing it rewrites the Scoop manifest
+([`bucket/plandeck.json`](bucket/plandeck.json)) for the new version and pushes it to `main`. Building the
 Windows version downloads Microsoft's C runtime and Windows SDK libraries through cargo-xwin, under Microsoft's
 license.
 

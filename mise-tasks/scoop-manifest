@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#MISE description="Write the Scoop manifest (bucket/plandeck.json) for the Windows .zip in dist/"
+# `scoop bucket add plandeck https://github.com/mertmr/plandeck` reads bucket/plandeck.json from main, so
+# `mise run release` rewrites it after publishing and pushes it. The checkver/autoupdate entries also let
+# Scoop's own tools update it from the latest GitHub release.
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+zip="PlanDeck-v$version-windows-x64.zip"
+hash="$(awk -v f="$zip" '{n=$2; sub(/^\*/, "", n)} n == f {print $1}' dist/SHA256SUMS.txt)"
+[[ "$hash" =~ ^[0-9a-f]{64}$ ]] || { echo "scoop-manifest: no hash for $zip in dist/SHA256SUMS.txt" >&2; exit 1; }
+repo=https://github.com/mertmr/plandeck
+mkdir -p bucket
+cat > bucket/plandeck.json <<JSON
+{
+    "version": "$version",
+    "description": "A fast desktop project planner that opens and saves Microsoft Project files",
+    "homepage": "$repo",
+    "license": "Freeware",
+    "architecture": {
+        "64bit": {
+            "url": "$repo/releases/download/v$version/$zip",
+            "hash": "$hash"
+        }
+    },
+    "extract_dir": "PlanDeck",
+    "bin": [["PlanDeck.exe", "plandeck"]],
+    "shortcuts": [["PlanDeck.exe", "PlanDeck"]],
+    "checkver": {
+        "github": "$repo"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "$repo/releases/download/v\$version/PlanDeck-v\$version-windows-x64.zip",
+                "hash": {
+                    "url": "$repo/releases/download/v\$version/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}
+JSON
+echo "Wrote bucket/plandeck.json for $version"

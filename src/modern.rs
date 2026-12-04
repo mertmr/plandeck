@@ -1575,7 +1575,7 @@ impl PlanApp {
                             separator(ui);
                             heading(ui, &format!("Updates  ·  version {}", crate::update::CURRENT));
                             item(ui, Some(Icon::Download), "Check for updates", "", true, Action::CheckForUpdates);
-                            if !crate::update::from_store() {
+                            if crate::update::managed_by().is_none() {
                                 check_item(ui, "Install updates automatically", &mut auto_update);
                             }
                         }

@@ -47,6 +47,13 @@ gh release edit "$tag" --draft=false
 git fetch -q --tags origin
 echo "Published $(gh release view "$tag" --json url --jq .url)"
 
+# Point the Scoop manifest at the new release, so `scoop update plandeck` finds it.
+mise run scoop-manifest
+if [[ -n "$(git status --porcelain bucket/plandeck.json)" ]]; then
+  { git commit -q -m "Update the Scoop manifest to $tag" -- bucket/plandeck.json && git push -q origin HEAD:main; } \
+    || echo "release: commit and push bucket/plandeck.json to main by hand, for Scoop" >&2
+fi
+
 # Send the Store package to the Microsoft Store too, once the msstore CLI is set up on this Mac (see README).
 # SKIP_STORE=1 leaves it out.
 if [[ -d dist/store && "${SKIP_STORE:-}" != 1 ]]; then

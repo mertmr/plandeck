@@ -87,7 +87,7 @@ impl Updater {
     pub fn start(ctx: &egui::Context, auto_install: bool, skip: String) -> Updater {
         cleanup();
         let u = Updater { shared: Arc::new(Mutex::new(Shared { config: Config { auto_install, skip }, ..Default::default() })), ctx: ctx.clone() };
-        if !disabled_by_env() && !from_store() {
+        if !disabled_by_env() && managed_by().is_none() {
             let bg = u.clone();
             let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
                 std::thread::sleep(FIRST_CHECK);
@@ -136,8 +136,8 @@ impl Updater {
 
     /// "Check for updates": checks now and reports the outcome, even when nothing is new.
     pub fn check_now(&self) {
-        if from_store() {
-            self.notice("PlanDeck was installed from the Microsoft Store, which keeps it up to date.".into());
+        if let Some(m) = managed_by() {
+            self.notice(m.into());
             return;
         }
         if disabled_by_env() {
@@ -274,8 +274,8 @@ fn fetch_and_place(r: &Release, progress: impl FnMut(u64, u64)) -> Result<(), St
 
 /// `plandeck --self-update`: checks for a new version and installs it, without opening a window.
 pub fn self_update_cli() -> Result<String, String> {
-    if from_store() {
-        return Err("PlanDeck was installed from the Microsoft Store, which keeps it up to date.".into());
+    if let Some(m) = managed_by() {
+        return Err(m.into());
     }
     if disabled_by_env() {
         return Err("updates are turned off (PLANDECK_NO_UPDATES)".into());
@@ -295,8 +295,19 @@ fn disabled_by_env() -> bool {
     std::env::var_os("PLANDECK_NO_UPDATES").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Installed from the Microsoft Store (an MSIX package): the Store keeps it up to date, and a
-/// packaged app may not replace its own files, so PlanDeck doesn't look for updates itself.
+/// Set when something else keeps this copy up to date (the Microsoft Store or Scoop): says what to
+/// use instead, and PlanDeck doesn't look for updates or replace its own files.
+pub fn managed_by() -> Option<&'static str> {
+    if from_store() {
+        Some("PlanDeck was installed from the Microsoft Store, which keeps it up to date.")
+    } else if from_scoop() {
+        Some("PlanDeck was installed with Scoop; run \"scoop update plandeck\" to update it.")
+    } else {
+        None
+    }
+}
+
+/// Installed from the Microsoft Store (an MSIX package): a packaged app may not replace its own files.
 #[cfg(target_os = "windows")]
 pub fn from_store() -> bool {
     #[link(name = "kernel32")]
@@ -313,6 +324,20 @@ pub fn from_store() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn from_store() -> bool {
     false
+}
+
+/// Installed with Scoop: it runs from <scoop>\apps\plandeck\<version>, where Scoop also keeps the
+/// manifest it installed from. Replacing the program there would leave Scoop out of step.
+fn from_scoop() -> bool {
+    cfg!(target_os = "windows")
+        && std::env::current_exe().ok().and_then(|exe| exe.parent().map(scoop_dir)).unwrap_or(false)
+}
+
+fn scoop_dir(dir: &Path) -> bool {
+    let app = dir.parent();
+    app.and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("apps"))
+        && dir.join("manifest.json").is_file()
+        && dir.join("install.json").is_file()
 }
 
 // ---------------------------------------------------------------------------
@@ -466,8 +491,8 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 /// What gets replaced: the .app bundle on macOS, the program file elsewhere.
 pub fn install_target() -> Result<PathBuf, String> {
-    if from_store() {
-        return Err("The Microsoft Store keeps this copy up to date.".into());
+    if let Some(m) = managed_by() {
+        return Err(m.into());
     }
     if cfg!(debug_assertions) {
         return Err("This is a development build; it isn't updated automatically.".into());
@@ -673,6 +698,23 @@ mod tests {
         assert!(!is_newer("garbage", "0.1.3"));
         assert!(!is_newer("0.1.4.5", "0.1.3"));
         assert!(is_newer("0.1.4-beta", "0.1.3"));
+    }
+
+    #[test]
+    fn scoop_folder() {
+        let root = std::env::temp_dir().join(format!("plandeck-scoop-test-{}", std::process::id()));
+        let dir = root.join("Apps").join("plandeck").join("current");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!scoop_dir(&dir));
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+        std::fs::write(dir.join("install.json"), "{}").unwrap();
+        assert!(scoop_dir(&dir));
+        let elsewhere = root.join("Downloads").join("PlanDeck");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("manifest.json"), "{}").unwrap();
+        std::fs::write(elsewhere.join("install.json"), "{}").unwrap();
+        assert!(!scoop_dir(&elsewhere));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
