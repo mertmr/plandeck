@@ -1064,6 +1064,34 @@ impl PlanApp {
         }
     }
 
+    /// Name of the Board's people filter: who the cards are shown for.
+    fn board_people_label(&self) -> String {
+        match self.board_people() {
+            BoardPeople::Everyone => "Everyone".to_string(),
+            BoardPeople::Nobody => "No one assigned".to_string(),
+            BoardPeople::Person(u) => {
+                let name = self.proj.resources.iter().find(|r| r.uid == u).map(|r| r.name.trim()).unwrap_or("");
+                if name.chars().count() > 18 {
+                    format!("{}…", name.chars().take(17).collect::<String>())
+                } else {
+                    name.to_string()
+                }
+            }
+        }
+    }
+
+    /// The Board's people filter: a button naming whose cards show, opening a list of people.
+    fn board_people_button(&mut self, ui: &mut Ui, row: &mut Row, bar: Rect, icon_only: bool) {
+        let on = self.board_people() != BoardPeople::Everyone;
+        let label = if icon_only { String::new() } else { self.board_people_label() };
+        let open = matches!(self.menu, Some((Menu::BoardPeople, _)));
+        let tip = if on { format!("Showing cards for {} – click to choose someone else", self.board_people_label()) } else { "Show only one person's cards".to_string() };
+        let resp = row.right(ui, "board_people", if on { Btn::Outline } else { Btn::Ghost }, Some(Icon::People), &label, true, on || open).on_hover_text(tip);
+        if resp.clicked() {
+            self.toggle_menu(Menu::BoardPeople, pos2(resp.rect.left(), bar.bottom() + 4.0));
+        }
+    }
+
     pub fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
         let t = th();
         let p = ui.painter().clone();
@@ -1103,6 +1131,9 @@ impl PlanApp {
             let mut right_full = 0.0;
             if self.view != View::TaskSheet {
                 right_full += bw(Some(Icon::Sparkle), "Insights");
+            }
+            if self.view == View::Board {
+                right_full += bw(Some(Icon::People), &self.board_people_label());
             }
             if self.view != View::Board {
                 right_full += bw(Some(Icon::ChevronDown), "Expand") + bw(Some(Icon::ChevronRight), "Collapse") + bw(Some(Icon::Check), &self.done_toggle_label());
@@ -1220,7 +1251,7 @@ impl PlanApp {
                     }
                 }
             }
-            View::Board => {}
+            View::Board => self.board_people_button(ui, &mut row, rect, very_compact || compact && self.board_people() == BoardPeople::Everyone),
         }
         if self.view == View::Grid || self.view == View::Board {
             let on = !self.prefs.hide_summary;
@@ -1446,6 +1477,24 @@ impl PlanApp {
         } else {
             vec![]
         };
+        // Board people filter: (choice, name, cards) for everyone with a card, then "No one assigned"
+        let board_pick = self.board_people();
+        let board_people: Vec<(BoardPeople, String, usize)> = if m == Menu::BoardPeople {
+            let filtering = self.filtering();
+            let cards: Vec<usize> = (0..self.proj.tasks.len()).filter(|&i| !self.proj.tasks[i].summary && (!filtering || self.task_matches(i))).collect();
+            let mut out: Vec<(BoardPeople, String, usize)> = self
+                .proj
+                .resources
+                .iter()
+                .map(|r| (BoardPeople::Person(r.uid), r.name.clone(), cards.iter().filter(|&&i| self.proj.tasks[i].assignments.iter().any(|a| a.res == r.uid)).count()))
+                .collect();
+            out.push((BoardPeople::Nobody, "No one assigned".to_string(), cards.iter().filter(|&&i| self.proj.tasks[i].assignments.is_empty()).count()));
+            out.insert(0, (BoardPeople::Everyone, "Everyone".to_string(), cards.len()));
+            out
+        } else {
+            vec![]
+        };
+        let mut board_choice: Option<BoardPeople> = None;
         let theme_mode = self.prefs.theme;
         let autosave = if self.prefs.autosave { self.prefs.autosave_every() } else { 0 };
         let mut auto_update = !self.prefs.manual_updates;
@@ -1642,6 +1691,22 @@ impl PlanApp {
                                 delete = true;
                             }
                         }
+                        Menu::BoardPeople => {
+                            heading(ui, "Show cards for");
+                            for (k, (choice, name, n)) in board_people.iter().enumerate() {
+                                if k == 1 || *choice == BoardPeople::Nobody {
+                                    separator(ui);
+                                }
+                                let who = match choice {
+                                    BoardPeople::Person(_) => Some(name.as_str()),
+                                    _ => None,
+                                };
+                                if person_item(ui, who, name, *n, *choice == board_pick) {
+                                    board_choice = Some(*choice);
+                                    close = true;
+                                }
+                            }
+                        }
                         Menu::Attention => {
                             ui.set_width(340.0);
                             heading(ui, "Needs attention");
@@ -1691,6 +1756,10 @@ impl PlanApp {
         if delete {
             acts.push(Action::Delete);
             close = true;
+        }
+        if let Some(c) = board_choice {
+            self.board_people = c;
+            self.board_scroll = 0.0;
         }
         self.show_critical = crit;
         self.show_baseline = base;
@@ -2153,6 +2222,34 @@ fn menu_item(ui: &mut Ui, ic: Option<Icon>, label: &str, key: &str, enabled: boo
         p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, md(11.5), t.ink3);
     }
     enabled && resp.clicked()
+}
+
+/// A menu row for a person (with their avatar) or a group of people (with the people icon),
+/// and how many cards it would show.
+fn person_item(ui: &mut Ui, who: Option<&str>, label: &str, count: usize, checked: bool) -> bool {
+    let t = th();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let p = ui.painter();
+    if checked {
+        p.rect_filled(r, 7.0, t.accent_soft);
+    } else if resp.hovered() {
+        p.rect_filled(r, 7.0, t.hover);
+    }
+    let c = pos2(r.left() + 18.0, r.center().y);
+    match who {
+        Some(name) => avatar(p, c, 10.0, name),
+        None => icon(p, Icon::People, c, 14.0, if checked { t.accent } else { t.ink2 }),
+    }
+    let right = if checked { 52.0 } else { 34.0 };
+    let col = if checked { t.accent_ink } else { t.ink };
+    let g = trunc(p, label, rg(13.5), col, r.width() - 36.0 - right);
+    p.galley(pos2(r.left() + 36.0, r.center().y - g.size().y / 2.0), g, col);
+    let nx = if checked { r.right() - 34.0 } else { r.right() - 10.0 };
+    p.text(pos2(nx, r.center().y), Align2::RIGHT_CENTER, count.to_string(), md(11.5), t.ink3);
+    if checked {
+        check_mark(p, pos2(r.right() - 16.0, r.center().y), 4.5, Stroke::new(1.8, t.accent));
+    }
+    resp.clicked()
 }
 
 fn danger_item(ui: &mut Ui, label: &str, key: &str) -> bool {

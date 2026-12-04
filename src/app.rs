@@ -256,6 +256,19 @@ pub enum Menu {
     Columns,
     /// Things that need attention, with fixes.
     Attention,
+    /// Whose cards the Board shows.
+    BoardPeople,
+}
+
+/// Whose cards the Board shows (a view filter, not saved in the project).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum BoardPeople {
+    #[default]
+    Everyone,
+    /// Cards assigned to the resource with this UID.
+    Person(u32),
+    /// Cards nobody is assigned to.
+    Nobody,
 }
 
 /// Settings kept between sessions (column layout).
@@ -402,6 +415,7 @@ pub struct PlanApp {
     pub grid_scroll_x: f32,
     pub board_scroll: f32,
     pub board_drag: Option<usize>,
+    pub board_people: BoardPeople,
     pub col_drag: Option<crate::grid::GCol>,
     /// The .mpp file the project came from and the project as it was read; saving back to
     /// .mpp updates a copy of that file with the changes.
@@ -495,6 +509,7 @@ impl PlanApp {
             grid_scroll_x: 0.0,
             board_scroll: 0.0,
             board_drag: None,
+            board_people: BoardPeople::Everyone,
             col_drag: None,
             mpp_base: None,
             prefs: Prefs::default(),
@@ -649,6 +664,7 @@ impl PlanApp {
         self.edit = None;
         self.drag = None;
         self.res_sel = None;
+        self.board_people = BoardPeople::Everyone;
         if self.sel.iter().any(|&i| i >= self.proj.tasks.len()) {
             self.sel.clear();
         }
@@ -708,6 +724,24 @@ impl PlanApp {
 
     pub fn filtering(&self) -> bool {
         !self.filter.trim().is_empty()
+    }
+
+    /// The Board's people filter, or Everyone once the chosen person has been removed.
+    pub fn board_people(&self) -> BoardPeople {
+        match self.board_people {
+            BoardPeople::Person(u) if !self.proj.resources.iter().any(|r| r.uid == u) => BoardPeople::Everyone,
+            f => f,
+        }
+    }
+
+    /// Whether task `i` passes the Board's people filter.
+    pub fn board_person_matches(&self, i: usize) -> bool {
+        let t = &self.proj.tasks[i];
+        match self.board_people() {
+            BoardPeople::Everyone => true,
+            BoardPeople::Person(u) => t.assignments.iter().any(|a| a.res == u),
+            BoardPeople::Nobody => t.assignments.is_empty(),
+        }
     }
 
     /// Whether task `i` is complete and the "hide completed tasks" option hides it.

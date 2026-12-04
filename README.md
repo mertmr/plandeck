@@ -37,7 +37,8 @@ A fast desktop project planner for Windows, macOS and Linux that opens and saves
 
 - **Grid**: a clean task list with people, links and due dates (late in red, due soon in yellow); drag
   columns to reorder them and show or hide any column, including custom fields
-- **Board**: cards in Not started / In progress / Completed; drag a card to change its progress
+- **Board**: cards in Not started / In progress / Completed; drag a card to change its progress, and
+  show only one person's cards
 - **Gantt** with a timeline strip, **Tracking Gantt** (against the baseline), **Task Sheet**, **Calendar**,
   **Network Diagram** and **Resource Sheet**
 - In the Gantt chart, drag a bar to move a task, drag its end to change its length, and drag from one bar

@@ -822,7 +822,7 @@ impl PlanApp {
         // leaf tasks grouped by progress
         let mut groups: [Vec<usize>; 3] = [vec![], vec![], vec![]];
         for (i, t) in self.proj.tasks.iter().enumerate() {
-            if t.summary || (filtering && !self.task_matches(i)) {
+            if t.summary || (filtering && !self.task_matches(i)) || !self.board_person_matches(i) {
                 continue;
             }
             let g = if t.percent >= 100 { 2 } else if t.percent > 0 { 1 } else { 0 };
@@ -991,7 +991,16 @@ impl PlanApp {
             }
         }
         if groups.iter().all(|g| g.is_empty()) {
-            p.text(full.center(), Align2::CENTER_CENTER, "No tasks yet. Add tasks in the Grid view.", rg(15.0), th().ink2);
+            let msg = match self.board_people() {
+                _ if !self.proj.tasks.iter().any(|t| !t.summary) => "No tasks yet. Add tasks in the Grid view.".to_string(),
+                BoardPeople::Person(u) if !filtering => {
+                    let name = self.proj.resources.iter().find(|r| r.uid == u).map(|r| r.name.as_str()).unwrap_or("");
+                    format!("No cards for {name}.")
+                }
+                BoardPeople::Nobody if !filtering => "Every task has someone assigned.".to_string(),
+                _ => "No cards match the search.".to_string(),
+            };
+            p.text(full.center(), Align2::CENTER_CENTER, msg, rg(15.0), th().ink2);
         }
     }
 
