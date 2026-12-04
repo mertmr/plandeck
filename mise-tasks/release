@@ -46,6 +46,18 @@ fi
 gh release edit "$tag" --draft=false
 git fetch -q --tags origin
 echo "Published $(gh release view "$tag" --json url --jq .url)"
-if [[ -d dist/store ]]; then
-  echo "Microsoft Store package to upload in Partner Center: $(ls dist/store/*.msix)"
+
+# Send the Store package to the Microsoft Store too, once the msstore CLI is set up on this Mac (see README).
+# SKIP_STORE=1 leaves it out.
+if [[ -d dist/store && "${SKIP_STORE:-}" != 1 ]]; then
+  msix="$(ls dist/store/*.msix)"
+  if MSSTORE_OUTPUT_STREAM=Stderr msstore info </dev/null >/dev/null 2>&1; then
+    store_id="$(plutil -extract storeId raw packaging/windows/store.json)"
+    echo "Submitting $msix to the Microsoft Store"
+    msstore publish "$msix" --appId "$store_id" </dev/null \
+      || die "$tag is on GitHub, but the Store submission failed: upload $msix in Partner Center"
+    echo "Submitted to the Microsoft Store; certification usually takes 1-3 days"
+  else
+    echo "Microsoft Store package to upload in Partner Center: $msix"
+  fi
 fi

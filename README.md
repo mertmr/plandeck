@@ -105,6 +105,19 @@ installed app. `mise run release` then downloads it to `dist/store/`, to upload 
 [Partner Center](https://partner.microsoft.com/dashboard) as a new submission. The package isn't attached to the
 GitHub release, because until the Store has signed it, Windows won't install it.
 
+After the first submission (made by hand in Partner Center), `mise run release` submits each new version to the
+Store itself with the [Microsoft Store Developer CLI](https://github.com/microsoft/msstore-cli) (`msstore`,
+installed by mise). Set it up once on the Mac that makes releases:
+
+1. In Partner Center → Account settings → User management → Microsoft Entra applications, add an application
+   with the **Manager** role and make a client secret for it.
+2. Run `mise x -- msstore reconfigure` and give it the tenant ID, seller ID, client ID and client secret. The
+   secret is kept in the macOS keychain.
+3. Optionally, `mise x -- msstore settings --enableTelemetry false` turns off the CLI's usage data.
+
+Until it's set up, the release only tells you where the package is. `SKIP_STORE=1 mise run release` leaves the
+Store out.
+
 [`packaging/windows/store.json`](packaging/windows/store.json) holds the app's Store identity, copied from
 Partner Center → PlanDeck → Product management → Product identity (`Package/Identity/Name`,
 `Package/Identity/Publisher` and `Package/Properties/PublisherDisplayName`). Its icons are made from

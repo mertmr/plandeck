@@ -10,6 +10,7 @@ zig = "0.17.1"
 "github:rust-cross/cargo-zigbuild" = "0.24.1"
 "github:rust-cross/cargo-xwin" = "0.24.2"
 gh = "2.106.0"
+"github:microsoft/msstore-cli" = "0.4.4"
 
 [tasks.test]
 description = "Run the tests"
