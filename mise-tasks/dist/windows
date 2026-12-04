@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#MISE description="Cross-compile the Windows x64 .exe (MSVC, static C runtime) with cargo-xwin into dist/"
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+target=x86_64-pc-windows-msvc
+rustup target add "$target" >/dev/null
+# Static C runtime: the .exe runs without the Visual C++ redistributable. 4099: Microsoft's
+# libraries reference debug files that aren't shipped; harmless.
+RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099" \
+  cargo xwin build --release --locked --target "$target"
+
+out="dist/PlanDeck-v$version-windows-x64"
+stage="dist/stage-windows/PlanDeck"
+rm -rf "$out.zip" "$out.exe" dist/stage-windows
+mkdir -p "$stage"
+cp "target/$target/release/plandeck.exe" "$stage/PlanDeck.exe"
+cp CREDITS.md assets/fonts/OFL.txt "$stage/"
+(cd dist/stage-windows && zip -qrX "../$(basename "$out").zip" PlanDeck)
+cp "target/$target/release/plandeck.exe" "$out.exe"
+rm -rf dist/stage-windows
+echo "Wrote $out.zip and $out.exe"

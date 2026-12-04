@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+#MISE description="Cross-compile the Linux x64 build with cargo-zigbuild (glibc 2.28+) into dist/"
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+target=x86_64-unknown-linux-gnu
+rustup target add "$target" >/dev/null
+# The .2.28 suffix links against glibc 2.28, so the binary runs on Ubuntu 20.04, Debian 10 and newer.
+cargo zigbuild --release --locked --target "$target.2.28"
+
+out="dist/PlanDeck-v$version-linux-x64.tar.gz"
+stage="dist/stage-linux/PlanDeck"
+rm -rf "$out" dist/stage-linux
+mkdir -p "$stage"
+cp "target/$target/release/plandeck" CREDITS.md assets/fonts/OFL.txt "$stage/"
+# No macOS metadata or local user names in the archive.
+COPYFILE_DISABLE=1 tar -C dist/stage-linux --uid 0 --gid 0 --uname root --gname root -czf "$out" PlanDeck
+rm -rf dist/stage-linux
+echo "Wrote $out"
