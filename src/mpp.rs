@@ -971,6 +971,10 @@ pub fn rtf_to_text(b: &[u8]) -> String {
     out.trim().to_string()
 }
 
+/// The longest custom field name read from a .mpp file; anything longer is taken for damaged data.
+/// Names written to .mpp files are cut to this length.
+pub(crate) const MAX_FIELD_NAME_CHARS: usize = 99;
+
 /// Custom field names: a block length, the block (its own length, a count, then
 /// field-type/offset pairs) and zero-terminated UTF-16 names at those offsets.
 fn parse_custom_aliases(d: &[u8]) -> Vec<(u16, String)> {
@@ -992,7 +996,7 @@ fn parse_custom_aliases(d: &[u8]) -> Vec<(u16, String)> {
             end += 2;
         }
         let name = utf16_string(&d[start..end]);
-        if !name.trim().is_empty() && name.chars().count() < 100 {
+        if !name.trim().is_empty() && name.chars().count() <= MAX_FIELD_NAME_CHARS {
             out.push(((ft & 0xFFFF) as u16, name));
         }
     }

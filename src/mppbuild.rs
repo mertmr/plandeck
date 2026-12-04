@@ -12,7 +12,7 @@
 
 use crate::calendar::Periods;
 use crate::model::*;
-use crate::mpp::{application_version, epoch, fixed_layout, i32_at, min_to_tenths, parse_props, u16_at, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK};
+use crate::mpp::{application_version, epoch, fixed_layout, i32_at, min_to_tenths, parse_props, u16_at, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK, MAX_FIELD_NAME_CHARS};
 use crate::mppwrite::{text_to_rtf, timestamp_bytes, utf16_bytes};
 use chrono::{NaiveDate, NaiveDateTime};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -718,11 +718,46 @@ pub enum Template<'a> {
     Fresh(&'a [u8], &'a Project),
 }
 
+/// Why a .mpp file wasn't built.
+#[derive(Debug)]
+pub enum BuildError {
+    /// The template can't be used as one (a file from before Project 2010, or a layout PlanDeck
+    /// can't write), so nothing was built from it. Building from another template may work.
+    Template(String),
+    /// The file was built but couldn't be written, or doesn't read back as the plan.
+    Failed(String),
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::Template(e) | BuildError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for BuildError {
+    fn from(e: String) -> Self {
+        BuildError::Failed(e)
+    }
+}
+
+impl From<BuildError> for String {
+    fn from(e: BuildError) -> Self {
+        e.to_string()
+    }
+}
+
+/// An error that means the template can't be used.
+fn unusable(e: impl Into<String>) -> BuildError {
+    BuildError::Template(e.into())
+}
+
 /// Build a complete .mpp file for `p`.
-pub fn build_mpp(template: Template, p: &Project) -> Result<Vec<u8>, String> {
+pub fn build_mpp(template: Template, p: &Project) -> Result<Vec<u8>, BuildError> {
     let (bytes, base, keep) = match template {
         Template::Seed => {
-            let base = crate::mpp::read_mpp_bytes(SEED.to_vec(), "Project1")?;
+            let base = crate::mpp::read_mpp_bytes(SEED.to_vec(), "Project1").map_err(unusable)?;
             (SEED.to_vec(), base, false)
         }
         Template::Original(b, base) => (b.to_vec(), base.clone(), true),
@@ -740,32 +775,32 @@ pub fn build_mpp(template: Template, p: &Project) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>, String> {
-    let cf = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).map_err(|e| format!("The template isn't a readable .mpp file ({e})."))?;
+fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>, BuildError> {
+    let cf = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).map_err(|e| unusable(format!("The template isn't a readable .mpp file ({e}).")))?;
     let dir = cf
         .read_root_storage()
         .find(|e| e.is_storage() && e.name().trim() == "114")
         .map(|e| e.name().to_string())
-        .ok_or("Only files in the format of Project 2010 or later can be used to save a .mpp file.")?;
+        .ok_or_else(|| unusable("Only files in the format of Project 2010 or later can be used to save a .mpp file."))?;
     let mut f = File { cf, dir };
     let app = f.read_root("/\u{1}CompObj").and_then(|b| application_version(&b)).unwrap_or(14);
-    let props_raw = f.read("Props").ok_or("The template has no project settings.")?;
+    let props_raw = f.read("Props").ok_or_else(|| unusable("The template has no project settings."))?;
     let props = parse_props(&props_raw);
-    let tlay = FIELD_MAP_TASK.iter().rev().find_map(|k| props.get(k)).map(|b| Layout::parse(b, 0x0B40)).ok_or("The template has no task layout.")?;
-    let rlay = FIELD_MAP_RES.iter().rev().find_map(|k| props.get(k)).map(|b| Layout::parse(b, 0x0C40)).ok_or("The template has no resource layout.")?;
-    let alay = FIELD_MAP_ASSN.iter().rev().find_map(|k| props.get(k)).map(|b| Layout::parse(b, 0x0F40)).ok_or("The template has no assignment layout.")?;
+    let tlay = FIELD_MAP_TASK.iter().rev().find_map(|k| props.get(k)).map(|b| Layout::parse(b, 0x0B40)).ok_or_else(|| unusable("The template has no task layout."))?;
+    let rlay = FIELD_MAP_RES.iter().rev().find_map(|k| props.get(k)).map(|b| Layout::parse(b, 0x0C40)).ok_or_else(|| unusable("The template has no resource layout."))?;
+    let alay = FIELD_MAP_ASSN.iter().rev().find_map(|k| props.get(k)).map(|b| Layout::parse(b, 0x0F40)).ok_or_else(|| unusable("The template has no assignment layout."))?;
     for (lay, need, what) in
         [(&tlay, [T_UID, T_ID, T_OUTLINE_LEVEL], "task"), (&rlay, [R_UID, R_ID, R_MAX_UNITS], "resource"), (&alay, [A_UID, A_TASK, A_RES], "assignment")]
     {
         if need.iter().any(|f| !lay.has(*f)) {
-            return Err(format!("The template's {what} layout isn't one PlanDeck can write."));
+            return Err(unusable(format!("The template's {what} layout isn't one PlanDeck can write.")));
         }
     }
     let now = chrono::Local::now().naive_local();
     let pcal = p.calendar();
 
     // ---------------- assignments as the template has them ----------------
-    let atab = read_table(&mut f, "TBkndAssn", &|r| alay.get_i32(r, A_UID), &|r| r.meta.first().is_some_and(|b| *b != 0))?;
+    let atab = read_table(&mut f, "TBkndAssn", &|r| alay.get_i32(r, A_UID), &|r| r.meta.first().is_some_and(|b| *b != 0)).map_err(unusable)?;
     let asg_by_key: HashMap<(i32, i32), &Rec> = atab.recs.iter().filter_map(|r| Some(((alay.get_i32(r, A_TASK)?, alay.get_i32(r, A_RES)?), r))).collect();
     let asg_proto = atab.recs.iter().find(|r| alay.get_i32(r, A_RES).is_some_and(|x| x >= 0));
     let template_asg: HashMap<(u32, u32), (f64, i64, NaiveDateTime, NaiveDateTime, u8)> =
@@ -790,7 +825,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         .collect();
 
     // ---------------- tasks ----------------
-    let ttab = read_table(&mut f, "TBkndTask", &|r| tlay.get_i32(r, T_UID), &|r| u32_at(&r.meta, 0).is_some_and(|m| m & 2 != 0))?;
+    let ttab = read_table(&mut f, "TBkndTask", &|r| tlay.get_i32(r, T_UID), &|r| u32_at(&r.meta, 0).is_some_and(|m| m & 2 != 0)).map_err(unusable)?;
     let template_roles: HashMap<u32, Role> = tp.tasks.iter().map(|t| (t.uid, role_of(t))).collect();
     let by_uid: HashMap<i32, &Rec> = ttab.recs.iter().filter_map(|r| r.uid.map(|u| (u, r))).collect();
     let proto = |role: Role| -> Option<&Rec> {
@@ -802,7 +837,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         }
     };
     let bits = task_bits(app);
-    let root = by_uid.get(&0).copied().cloned().ok_or("The template has no project summary task.")?;
+    let root = by_uid.get(&0).copied().cloned().ok_or_else(|| unusable("The template has no project summary task."))?;
     let parents = p.parents();
     let wbs = p.wbs_numbers();
     // GUIDs: kept for tasks that were in the template, new otherwise
@@ -977,7 +1012,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
                 r
             }
             None => {
-                let pr = proto(role).or_else(|| proto(Role::Normal)).ok_or("The template has no task to start new tasks from.")?;
+                let pr = proto(role).or_else(|| proto(Role::Normal)).ok_or_else(|| unusable("The template has no task to start new tasks from."))?;
                 let mut r = pr.clone();
                 // keep only the "no baseline" values a new task in Project has
                 r.var.retain(|k, _| [1u16, 6, T_BASELINE_DURATION, T_BASELINE_START, T_BASELINE_FINISH, T_BASELINE_DURATION_UNITS].contains(k));
@@ -988,7 +1023,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         r.uid = Some(uid);
         let parent_uid = parents[i].map(|pi| p.tasks[pi].uid).unwrap_or(0);
         let cal = p.task_calendar(t);
-        let dur = if t.summary || t.milestone { t.duration.max(0) } else { t.duration.max(0) };
+        let dur = t.duration.max(0);
         let pct = t.percent.min(100) as i64;
         let actual_dur = if pct >= 100 { dur } else { dur * pct / 100 };
         tlay.put(&mut r, T_UID, &i32b(uid));
@@ -1109,18 +1144,33 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
     }
     write_table(&mut f, &ttab, &out_tasks, 0x0B40)?;
     // the names of the custom columns; Project shows a custom field's values under its name
-    if let Some(props) = f.read("TBkndTask/Props") {
-        if let Some(old) = parse_props(&props).get(&TASK_FIELD_NAMES) {
-            let names = p.custom_fields.iter().filter(|c| c.field_id >> 16 == 0x0B40 && !c.name.trim().is_empty()).map(|c| (c.field_id, c.name.trim()));
-            if let Some(new) = with_field_names(old, names) {
-                f.write("TBkndTask/Props", &edit_props(&props, &HashMap::from([(TASK_FIELD_NAMES, new)]), None))?;
+    let names: Vec<(u32, String)> = p.custom_fields.iter().filter(|c| c.field_id >> 16 == 0x0B40).filter_map(|c| Some((c.field_id, stored_field_name(&c.name)?))).collect();
+    if !names.is_empty() {
+        let props = f.read("TBkndTask/Props");
+        // (the block as it is, the block with the names), when the file has one this understands
+        let block = props.as_deref().and_then(|b| {
+            let old = parse_props(b).remove(&TASK_FIELD_NAMES)?;
+            let new = with_field_names(&old, names.iter().map(|(id, n)| (*id, n.as_str())))?;
+            Some((old, new))
+        });
+        match (props, block) {
+            (Some(props), Some((old, new))) => {
+                if new != old {
+                    f.write("TBkndTask/Props", &edit_props(&props, &HashMap::from([(TASK_FIELD_NAMES, new)]), None))?;
+                }
+            }
+            _ => {
+                let list = names.iter().map(|(_, n)| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+                return Err(BuildError::Failed(format!(
+                    "The original file has no place PlanDeck can write the names of the custom columns ({list}) to, so it wasn't saved. Saving as Project XML (.xml) keeps them."
+                )));
             }
         }
     }
 
     // ---------------- calendars (uids and GUIDs are needed by resources) ----------------
     let cal_uid_at = if app >= 15 { 8 } else { 0 };
-    let ctab = read_table(&mut f, "TBkndCal", &|r| i32_at(&r.data, cal_uid_at), &|_| false)?;
+    let ctab = read_table(&mut f, "TBkndCal", &|r| i32_at(&r.data, cal_uid_at), &|_| false).map_err(unusable)?;
     let cal_fields = |r: &Rec| -> (i32, i32, i32) {
         let (a, b, c) = (i32_at(&r.data, 0).unwrap_or(-1), i32_at(&r.data, 4).unwrap_or(-1), i32_at(&r.data, 8).unwrap_or(-1));
         if app >= 15 {
@@ -1134,7 +1184,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
     let derived_proto = ctab.recs.iter().find(|r| cal_fields(r).1 > 0);
 
     // ---------------- resources ----------------
-    let rtab = read_table(&mut f, "TBkndRsc", &|r| rlay.get_i32(r, R_UID), &|_| false)?;
+    let rtab = read_table(&mut f, "TBkndRsc", &|r| rlay.get_i32(r, R_UID), &|_| false).map_err(unusable)?;
     let res_by_uid: HashMap<i32, &Rec> = rtab.recs.iter().filter_map(|r| r.uid.map(|u| (u, r))).collect();
     let template_kinds: HashMap<u32, ResKind> = tp.resources.iter().map(|r| (r.uid, r.kind)).collect();
     let res_proto = |kind: ResKind| -> Option<&Rec> { tp.resources.iter().find(|r| r.kind == kind).and_then(|r| res_by_uid.get(&(r.uid as i32)).copied()) };
@@ -1200,7 +1250,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
                 let pr = res_proto(r.kind)
                     .or_else(|| res_proto(ResKind::Work))
                     .or_else(|| rtab.recs.iter().find(|x| x.uid.is_some_and(|u| u > 0)))
-                    .ok_or("The template has no resource to start new resources from.")?;
+                    .ok_or_else(|| unusable("The template has no resource to start new resources from."))?;
                 let mut x = pr.clone();
                 x.var.clear();
                 x
@@ -1288,7 +1338,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
             Some(x) if (cal_fields(x).1 > 0) == derived => x.clone(),
             _ => {
                 let pr = if derived { derived_proto.or(base_proto) } else { base_proto.or(derived_proto) };
-                let mut x = pr.ok_or("The template has no calendar to start new calendars from.")?.clone();
+                let mut x = pr.ok_or_else(|| unusable("The template has no calendar to start new calendars from."))?.clone();
                 x.var.clear();
                 x
             }
@@ -1353,7 +1403,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
                     x
                 }
                 None => {
-                    let mut x = asg_proto.ok_or("The template has no assignment to start new assignments from.")?.clone();
+                    let mut x = asg_proto.ok_or_else(|| unusable("The template has no assignment to start new assignments from."))?.clone();
                     x.var.clear();
                     alay.put(&mut x, A_CREATED, &ts(Some(now)));
                     x
@@ -1414,7 +1464,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
     write_table(&mut f, &atab, &out_asg, 0x0F40)?;
 
     // ---------------- links ----------------
-    let ltab = read_table(&mut f, "TBkndCons", &|r| i32_at(&r.data, 0), &|_| false)?;
+    let ltab = read_table(&mut f, "TBkndCons", &|r| i32_at(&r.data, 0), &|_| false).map_err(unusable)?;
     let is_unit = |u: u16| (3..=12).contains(&u) || u == 19 || u == 20;
     let (mut old_votes, mut new_votes) = (0, 0);
     for r in ltab.recs.iter().filter(|r| r.data.len() >= 20) {
@@ -1646,10 +1696,18 @@ fn calendar_data(c: &WorkCalendar, derived: bool) -> Vec<u8> {
 /// TBkndTask/Props: the names given to custom task fields.
 const TASK_FIELD_NAMES: u32 = 0x0440_0001;
 
-/// The block of custom field names with `names` given to their fields, or None when nothing changes
-/// (or the block isn't one this understands). The block starts with its length less four bytes
-/// (twice) and a count of (field id, offset of the name from byte 4) entries, then the names, each
-/// ending with a zero; what follows it is kept as it is.
+/// A custom column's name as a .mpp file keeps it: trimmed, and no longer than the reader accepts.
+/// None for a column without a name.
+fn stored_field_name(name: &str) -> Option<String> {
+    let name: String = name.trim().chars().take(MAX_FIELD_NAME_CHARS).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The block of custom field names with `names` given to their fields (the block as it was when
+/// nothing changes), or None when the block isn't one this understands. The block starts with its
+/// length less four bytes (twice) and a count of (field id, offset of the name from byte 4)
+/// entries, then the names, each ending with a zero; what follows it is kept as it is.
 fn with_field_names<'a>(old: &[u8], names: impl Iterator<Item = (u32, &'a str)>) -> Option<Vec<u8>> {
     let len = u32_at(old, 4)? as usize;
     let end = (4 + len).min(old.len());
@@ -1669,7 +1727,7 @@ fn with_field_names<'a>(old: &[u8], names: impl Iterator<Item = (u32, &'a str)>)
         fields.insert(id, name.encode_utf16().flat_map(|u| u.to_le_bytes()).collect());
     }
     if fields == before {
-        return None;
+        return Some(old.to_vec());
     }
     let first = 8 + 8 * fields.len();
     let mut head = vec![];
@@ -1790,7 +1848,7 @@ fn check(bytes: &[u8], p: &Project) -> Result<(), String> {
                         _ => s.to_string(),
                     }
                 };
-                (c.field_id, c.name.trim().to_string(), q.tasks.iter().map(value).collect::<Vec<_>>())
+                (c.field_id, stored_field_name(&c.name).unwrap_or_default(), q.tasks.iter().map(value).collect::<Vec<_>>())
             })
             .filter(|(_, _, vals)| vals.iter().any(|s| !s.is_empty()))
             .collect();
@@ -1846,7 +1904,7 @@ pub fn make_seed(base: &[u8], donor: &[u8]) -> Result<Vec<u8>, String> {
     if !tp.tasks.iter().any(|t| t.summary) {
         return Err("The summary task didn't carry over.".into());
     }
-    build_mpp(Template::Fresh(&merged, &tp), &seed_project())
+    build_mpp(Template::Fresh(&merged, &tp), &seed_project()).map_err(String::from)
 }
 
 /// The plan the built-in empty project holds: one record of each kind for new records to start
@@ -1951,8 +2009,55 @@ mod tests {
         p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
         let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
         p.set_custom_value(leaf, 0, "not a number".into());
-        let e = build_mpp(Template::Seed, &p).unwrap_err();
+        let e = build_mpp(Template::Seed, &p).unwrap_err().to_string();
         assert!(e.contains("custom columns"), "{e}");
+    }
+
+    /// Only a template that can't be used is reported as one; saving then writes a new file
+    /// instead. Any other failure has to reach the person, since a new file would leave out what
+    /// the original holds that PlanDeck doesn't show.
+    #[test]
+    fn only_an_unusable_template_is_reported_as_one() {
+        let p = Project::sample(day());
+        assert!(matches!(build_mpp(Template::Original(b"not a .mpp file", &p), &p), Err(BuildError::Template(_))));
+
+        let mut p = Project::sample(day());
+        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.set_custom_value(leaf, 0, "3".into());
+        let first = build_mpp(Template::Seed, &p).unwrap();
+        let q = read_mpp_bytes(first.clone(), "first").unwrap();
+        let mut r = q.clone();
+        r.set_custom_value(leaf, 0, "not a number".into());
+        match build_mpp(Template::Original(&first, &q), &r) {
+            Err(BuildError::Failed(e)) => assert!(e.contains("custom columns"), "{e}"),
+            other => panic!("expected a failed save, got {:?}", other.map(|b| b.len())),
+        }
+    }
+
+    #[test]
+    fn a_long_custom_column_name_is_cut_to_what_reads_back() {
+        let long = "Name of a column ".repeat(10);
+        let mut p = Project::sample(day());
+        p.custom_fields.push(CustomField { name: long.clone(), field: "Text2".into(), field_id: 0x0B40_0000 + 54, numeric: false });
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.set_custom_value(leaf, 0, "Ann".into());
+        let back = read_mpp_bytes(build_mpp(Template::Seed, &p).unwrap(), "long").unwrap();
+        let name = &back.custom_fields[0].name;
+        assert!(name.chars().count() <= MAX_FIELD_NAME_CHARS && long.starts_with(name.as_str()) && name.len() > 50, "{name:?}");
+        assert_eq!(back.tasks[leaf].custom, ["Ann"]);
+    }
+
+    #[test]
+    fn custom_column_names_need_a_block_they_can_be_written_to() {
+        let names = [(0x0B40_0000 + 54, "Owner")];
+        assert!(with_field_names(&[1, 0], names.into_iter()).is_none());
+        // an empty block (as the built-in project has it) followed by other data, which is kept
+        let empty = [8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 9, 9];
+        let named = with_field_names(&empty, names.into_iter()).unwrap();
+        assert!(named.ends_with(&[9, 9]) && named.len() > empty.len());
+        // names it already has leave the block as it is
+        assert_eq!(with_field_names(&named, names.into_iter()).unwrap(), named);
     }
 
     #[test]

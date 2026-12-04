@@ -551,7 +551,7 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         if sel {
             ui.painter().rect(r, 7.0, if t.dark { t.line_strong } else { t.surface }, Stroke::new(1.0, if t.dark { Color32::TRANSPARENT } else { t.line }), StrokeKind::Inside);
         }
-        let c = if sel { t.ink } else if resp.hovered() { t.ink } else { t.ink2 };
+        let c = if sel || resp.hovered() { t.ink } else { t.ink2 };
         ui.painter().galley(r.center() - g.size() / 2.0, g, c);
     }
     changed
@@ -572,7 +572,7 @@ fn tabs(ui: &mut Ui, cur: &mut usize, items: &[(usize, &str)]) {
         if resp.clicked() {
             *cur = *k;
         }
-        let c = if sel { t.ink } else if resp.hovered() { t.ink } else { t.ink2 };
+        let c = if sel || resp.hovered() { t.ink } else { t.ink2 };
         ui.painter().galley(pos2(r.left() + 2.0, r.center().y - g.size().y / 2.0 - 2.0), g, c);
         if sel {
             ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - 2.5), pos2(r.right(), r.bottom())), 1.5, t.accent);

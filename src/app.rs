@@ -963,13 +963,19 @@ impl PlanApp {
                 })
             }
             _ => {
-                use crate::mppbuild::{build_mpp, Template};
-                let from_original = base.as_ref().map(|(src, base)| std::fs::read(src).map_err(|e| e.to_string()).and_then(|b| build_mpp(Template::Original(&b, base), &self.proj)));
+                use crate::mppbuild::{build_mpp, BuildError, Template};
+                let from_original = base.as_ref().map(|(src, base)| match std::fs::read(src) {
+                    Ok(b) => build_mpp(Template::Original(&b, base), &self.proj),
+                    Err(e) => Err(BuildError::Template(e.to_string())),
+                });
                 let (bytes, note) = match from_original {
                     Some(Ok(b)) => (Ok(b), "rebuilt from the original file"),
-                    // files from before Project 2010 can't be rebuilt; write a new file instead
-                    Some(Err(_)) => (build_mpp(Template::Seed, &self.proj), "written as a new Project 2010 file"),
-                    None => (build_mpp(Template::Seed, &self.proj), "new file"),
+                    // an original that can't be rebuilt (from before Project 2010, or a layout PlanDeck
+                    // can't write) gives way to a new file; any other failure is reported, since a new
+                    // file would leave out what PlanDeck doesn't show
+                    Some(Err(BuildError::Template(_))) => (build_mpp(Template::Seed, &self.proj).map_err(String::from), "written as a new Project 2010 file"),
+                    Some(Err(e)) => (Err(e.to_string()), ""),
+                    None => (build_mpp(Template::Seed, &self.proj).map_err(String::from), "new file"),
                 };
                 bytes.and_then(|b| {
                     let tmp = path.with_extension(format!("{ext}.saving"));

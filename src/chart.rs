@@ -223,7 +223,7 @@ impl PlanApp {
                     LinkType::FS => {
                         let tx = if gs.ms { gs.x0 } else { (ssx + 5.0).min((gs.x0 + gs.x1) / 2.0) };
                         if tx >= pfx + 4.0 {
-                            let off = if gs.ms { 7.0 } else { 7.0 };
+                            let off = 7.0;
                             let ey = if down { gs.cy - off } else { gs.cy + off };
                             (vec![pos2(pfx, gp.cy), pos2(tx, gp.cy), pos2(tx, ey)], if down { vec2(0.0, 1.0) } else { vec2(0.0, -1.0) })
                         } else {
