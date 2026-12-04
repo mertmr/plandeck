@@ -2,6 +2,7 @@
 //! pop-up menus and short notifications. Also the fonts and shared drawing helpers.
 
 use crate::app::*;
+use crate::commands::{key_label, search_glyph, shortcut_for};
 use crate::model::*;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::*;
@@ -22,7 +23,8 @@ pub const RAIL_SEL: Color32 = Color32::from_rgb(236, 235, 233);
 
 pub const HEADER_BAR_H: f32 = 48.0;
 pub const RAIL_W: f32 = 48.0;
-pub const PAGE_H: f32 = 92.0;
+pub const PAGE_H: f32 = 84.0;
+pub const TOOLBAR_H: f32 = 46.0;
 
 pub fn install_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
@@ -181,6 +183,26 @@ impl PlanApp {
             self.toggle_menu(Menu::Launcher, pos2(rect.left() + 4.0, rect.bottom() + 2.0));
         }
         p.text(pos2(lr.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, "PlanDeck", sb(17.0), Color32::WHITE);
+
+        // search box: opens the command palette
+        let free_l = lr.right() + 120.0;
+        let free_r = rect.right() - 4.0 * 52.0 - 16.0;
+        let sw = (free_r - free_l).min(480.0);
+        if sw > 160.0 {
+            let sx = (rect.center().x - sw / 2.0).clamp(free_l, free_r - sw);
+            let sr = Rect::from_min_size(pos2(sx, rect.center().y - 16.0), vec2(sw, 32.0));
+            let r = ui.interact(sr, Id::new("header_search"), Sense::click());
+            p.rect_filled(sr, 6.0, Color32::from_white_alpha(if r.hovered() { 56 } else { 36 }));
+            search_glyph(&p, pos2(sr.left() + 18.0, sr.center().y), Color32::WHITE);
+            let keys = key_label("Cmd+K");
+            let kg = p.layout_no_wrap(keys, rg(13.0), Color32::from_white_alpha(200));
+            let g = trunc(&p, "Search tasks and commands", rg(14.5), Color32::from_white_alpha(225), sw - 60.0 - kg.size().x);
+            put(&p, pos2(sr.left() + 34.0, sr.center().y), g, Color32::from_white_alpha(225));
+            p.galley(pos2(sr.right() - 12.0 - kg.size().x, sr.center().y - kg.size().y / 2.0), kg, Color32::from_white_alpha(200));
+            if r.on_hover_text("Find any task or command").clicked() {
+                self.actions.push(Action::CommandPalette);
+            }
+        }
 
         // right side: notifications, settings, help, user
         let mut x = rect.right();
@@ -379,6 +401,116 @@ impl PlanApp {
         }
     }
 
+    /// Buttons for the most used commands, so nobody has to hunt through menus.
+    pub fn toolbar(&mut self, ui: &mut Ui) {
+        let rect = ui.max_rect();
+        let p = ui.painter().clone();
+        p.rect_filled(rect, 0.0, Color32::WHITE);
+        p.line_segment([pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)], Stroke::new(1.0, LINE));
+        let cy = rect.center().y - 1.0;
+        type Btn = (&'static str, Action, &'static str);
+        let groups: Vec<Vec<Btn>> = if self.view == View::Resources {
+            vec![vec![
+                ("Add person", Action::AddResource, "Add a person (resource) to the project"),
+                ("Remove person", Action::DeleteResource, "Remove the selected person from the project"),
+            ]]
+        } else {
+            let all_done = !self.sel.is_empty() && self.sel.iter().all(|&i| self.proj.tasks.get(i).map(|t| t.percent >= 100).unwrap_or(false));
+            vec![
+                vec![
+                    ("New task", Action::InsertTask, "Insert a task above the selected one"),
+                    ("Milestone", Action::InsertMilestone, "Insert a milestone (a zero-length task that marks an event)"),
+                    ("Summary", Action::InsertSummary, "Group the selected tasks under a new summary task"),
+                ],
+                vec![
+                    ("Indent", Action::Indent, "Make the selected tasks subtasks of the task above"),
+                    ("Outdent", Action::Outdent, "Move the selected tasks one level up in the outline"),
+                ],
+                vec![
+                    ("Link", Action::Link, "Link the selected tasks in order (finish-to-start). Select two or more tasks first."),
+                    ("Unlink", Action::Unlink, "Remove the links of the selected tasks"),
+                ],
+                vec![
+                    ("Details", Action::TaskInfo, "Open the task's details: dates, links, people, notes"),
+                    if all_done {
+                        ("Not done", Action::Percent(0), "Set the selected tasks back to 0% complete")
+                    } else {
+                        ("Mark complete", Action::Percent(100), "Set the selected tasks to 100% complete")
+                    },
+                    ("Delete", Action::Delete, "Delete the selected tasks"),
+                ],
+            ]
+        };
+        // undo / redo on the right
+        let mut rx = rect.right() - 16.0;
+        let mut right_min = rx;
+        for (label, act, tip) in [("Redo", Action::Redo, "Redo the last undone change"), ("Undo", Action::Undo, "Undo the last change")] {
+            let w = p.layout_no_wrap(label.into(), rg(14.0), INK).size().x + 22.0;
+            let br = Rect::from_min_max(pos2(rx - w, cy - 15.0), pos2(rx, cy + 15.0));
+            self.tool_button(ui, &p, br, label, act, tip, false);
+            rx -= w + 4.0;
+            right_min = br.left();
+        }
+        let mut x = rect.left() + 24.0;
+        'outer: for (gi, g) in groups.into_iter().enumerate() {
+            if gi > 0 {
+                x += 8.0;
+                p.line_segment([pos2(x, cy - 11.0), pos2(x, cy + 11.0)], Stroke::new(1.0, LINE));
+                x += 9.0;
+            }
+            for (label, act, tip) in g {
+                let primary = gi == 0 && matches!(act, Action::InsertTask | Action::AddResource);
+                let extra = if primary { 20.0 } else { 0.0 };
+                let w = p.layout_no_wrap(label.into(), if primary { sb(14.0) } else { rg(14.0) }, INK).size().x + 22.0 + extra;
+                if x + w > right_min - 16.0 {
+                    break 'outer;
+                }
+                let br = Rect::from_min_max(pos2(x, cy - 15.0), pos2(x + w, cy + 15.0));
+                self.tool_button(ui, &p, br, label, act, tip, primary);
+                x += w + 4.0;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tool_button(&mut self, ui: &mut Ui, p: &Painter, br: Rect, label: &str, act: Action, tip: &str, primary: bool) {
+        let enabled = self.command_enabled(&act);
+        let r = ui.interact(br, Id::new(("tool", label)), if enabled { Sense::click() } else { Sense::hover() });
+        let hovered = r.hovered() && enabled;
+        let col = if !enabled {
+            Color32::from_rgb(178, 176, 174)
+        } else if primary {
+            Color32::WHITE
+        } else {
+            INK
+        };
+        if primary && enabled {
+            p.rect_filled(br, 4.0, if hovered { HDR_GREEN_HOVER } else { HDR_GREEN });
+        } else if hovered {
+            p.rect_filled(br, 4.0, HOVER);
+        }
+        let mut tx = br.left() + 11.0;
+        if primary {
+            let c = pos2(tx + 6.0, br.center().y);
+            p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.6, col));
+            p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], Stroke::new(1.6, col));
+            tx += 20.0;
+        }
+        let g = p.layout_no_wrap(label.into(), if primary { sb(14.0) } else { rg(14.0) }, col);
+        p.galley(pos2(tx, br.center().y - g.size().y / 2.0), g, col);
+        let keys = shortcut_for(&act);
+        let mut text = tip.to_string();
+        if let Some(k) = keys {
+            text = format!("{text}\n{k}");
+        }
+        if !enabled && !matches!(act, Action::Undo | Action::Redo) {
+            text = format!("{text}\n(Select a task first.)");
+        }
+        if r.on_hover_text(text).clicked() && enabled {
+            self.actions.push(act);
+        }
+    }
+
     pub fn toggle_menu(&mut self, m: Menu, at: Pos2) {
         if matches!(self.menu, Some((cur, _)) if cur == m) {
             self.menu = None;
@@ -398,6 +530,7 @@ impl PlanApp {
         let col_list: Vec<(crate::grid::GCol, String, bool)> =
             self.grid_movable_order().into_iter().map(|c| (c, self.gcol_title(c), !self.grid_col_hidden(c))).collect();
         let visible_cols: Vec<crate::grid::GCol> = col_list.iter().filter(|x| x.2).map(|x| x.0).collect();
+        let recent: Vec<std::path::PathBuf> = self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()).take(5).collect();
         let mut col_toggles: Vec<(crate::grid::GCol, bool)> = vec![];
         let area = Area::new(Id::new("chrome_menu")).order(Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
             Frame::NONE
@@ -410,16 +543,22 @@ impl PlanApp {
                     ui.set_width(250.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut item = |ui: &mut Ui, label: &str, enabled: bool, act: Action| {
-                        if menu_item(ui, label, enabled) {
+                        if menu_item(ui, label, enabled, shortcut_for(&act)) {
                             acts.push(act);
                             close = true;
                         }
                     };
                     match m {
                         Menu::Launcher => {
+                            item(ui, "Search tasks and commands…", true, Action::CommandPalette);
+                            separator(ui);
                             heading(ui, "File");
                             item(ui, "New project", true, Action::New);
                             item(ui, "Open…", true, Action::Open);
+                            for path in &recent {
+                                let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                item(ui, &format!("    {name}"), true, Action::OpenPath(path.clone()));
+                            }
                             item(ui, "Save", true, Action::Save);
                             item(ui, "Save as…", true, Action::SaveAs);
                             item(ui, "Export to project XML…", true, Action::ExportXml);
@@ -437,6 +576,7 @@ impl PlanApp {
                             item(ui, "Clear baseline", true, Action::ClearBaseline);
                             item(ui, "Add a person", true, Action::AddResource);
                             separator(ui);
+                            item(ui, "Find a task…", true, Action::FindTask);
                             item(ui, "Help and shortcuts", true, Action::About);
                         }
                         Menu::Settings => {
@@ -530,26 +670,51 @@ impl PlanApp {
         self.actions.extend(acts);
     }
 
-    /// Short message at the bottom of the window when something happened.
+    /// Short message at the bottom of the window when something happened; offers Undo after
+    /// deleting things.
     pub fn toast(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
-        if self.status != self.toast_text {
+        if self.status != self.toast_text || self.offer_undo {
             self.toast_text = self.status.clone();
             self.toast_at = now;
+            self.toast_undo = std::mem::take(&mut self.offer_undo);
         }
+        let life = if self.toast_undo { 8.0 } else { 5.0 };
         let age = now - self.toast_at;
-        if self.toast_text.is_empty() || self.toast_text == "Ready" || age > 5.0 {
+        if self.toast_text.is_empty() || self.toast_text == "Ready" || age > life {
             return;
         }
         ctx.request_repaint();
-        let alpha = if age > 4.5 { ((5.0 - age) / 0.5) as f32 } else { 1.0 };
+        let alpha = if age > life - 0.5 { ((life - age) / 0.5) as f32 } else { 1.0 };
         let screen = ctx.content_rect();
-        let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("toast")));
-        let g = p.layout(self.toast_text.clone(), rg(14.0), Color32::WHITE, 560.0);
-        let size = g.size() + vec2(32.0, 20.0);
+        let measure = ctx.fonts_mut(|f| f.layout(self.toast_text.clone(), rg(14.0), Color32::WHITE, 560.0));
+        let undo_w = if self.toast_undo { 70.0 } else { 0.0 };
+        let size = measure.size() + vec2(32.0 + undo_w, 20.0);
         let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 40.0 - size.y / 2.0), size);
-        p.rect_filled(r, 6.0, Color32::from_rgb(50, 49, 48).gamma_multiply(alpha));
-        p.galley(r.min + vec2(16.0, 10.0), g, Color32::WHITE.gamma_multiply(alpha));
+        let mut undo = false;
+        let area = Area::new(Id::new("toast")).order(Order::Tooltip).fixed_pos(r.min).interactable(self.toast_undo).show(ctx, |ui| {
+            let (rr, _) = ui.allocate_exact_size(size, Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rr, 6.0, Color32::from_rgb(50, 49, 48).gamma_multiply(alpha));
+            p.galley(rr.min + vec2(16.0, 10.0), measure, Color32::WHITE.gamma_multiply(alpha));
+            if self.toast_undo {
+                let br = Rect::from_min_max(pos2(rr.right() - undo_w - 6.0, rr.top() + 5.0), pos2(rr.right() - 6.0, rr.bottom() - 5.0));
+                let b = ui.interact(br, Id::new("toast_undo"), Sense::click());
+                if b.hovered() {
+                    p.rect_filled(br, 4.0, Color32::from_white_alpha(30));
+                }
+                p.text(br.center(), Align2::CENTER_CENTER, "Undo", sb(14.0), Color32::from_rgb(160, 220, 150).gamma_multiply(alpha));
+                undo = b.clicked();
+            }
+        });
+        if area.response.contains_pointer() {
+            self.toast_at = now - 1.0; // keep it up while the pointer is on it
+        }
+        if undo {
+            self.actions.push(Action::Undo);
+            self.toast_undo = false;
+            self.toast_at = now - life;
+        }
     }
 }
 
@@ -563,13 +728,18 @@ fn separator(ui: &mut Ui) {
     ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, LINE));
 }
 
-fn menu_item(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+fn menu_item(ui: &mut Ui, label: &str, enabled: bool, keys: Option<String>) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     if resp.hovered() && enabled {
         ui.painter().rect_filled(r, 0.0, HOVER);
     }
     let col = if enabled { INK } else { Color32::from_rgb(190, 188, 186) };
-    ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, label, rg(14.0), col);
+    let kw = keys.as_ref().map(|k| ui.painter().layout_no_wrap(k.clone(), rg(12.5), INK3).size().x + 12.0).unwrap_or(0.0);
+    let g = trunc(ui.painter(), label, rg(14.0), col, r.width() - 32.0 - kw);
+    put(ui.painter(), pos2(r.left() + 16.0, r.center().y), g, col);
+    if let Some(k) = keys {
+        ui.painter().text(pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, k, rg(12.5), INK3);
+    }
     enabled && resp.clicked()
 }
 

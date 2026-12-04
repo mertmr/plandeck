@@ -161,7 +161,7 @@ impl PlanApp {
         bp.rect_filled(Rect::from_min_max(pos2(xs[0].0, body.top()), pos2(xs[0].0 + xs[0].1, body.bottom())), 0.0, HEADER_BG);
 
         if let Some(hp) = ui.ctx().pointer_hover_pos() {
-            if area.contains(hp) {
+            if area.contains(hp) && self.palette.is_none() && self.dialog.is_none() {
                 let d = ui.input(|i| i.smooth_scroll_delta.y);
                 self.res_scroll_y -= d;
             }
@@ -342,7 +342,7 @@ impl PlanApp {
         if resp.dragged() {
             self.net_offset += resp.drag_delta();
         }
-        if resp.hovered() {
+        if resp.hovered() && self.palette.is_none() {
             let d = ui.input(|i| i.smooth_scroll_delta);
             self.net_offset += d;
         }

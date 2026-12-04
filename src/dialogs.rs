@@ -147,23 +147,27 @@ impl PlanApp {
                     ui.label("• Reads tasks, outline, dates, durations, % complete, links, resources, assignments, notes, custom fields and the project calendar's holidays.");
                     ui.label("• Saves as .plandeck, and exports Project XML (opens in Microsoft Project and others) or CSV.");
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Keys").strong());
-                    for (k, v) in [
-                        ("Enter / F2", "Edit the selected task's name"),
-                        ("Tab / Shift+Tab", "Indent / outdent (Alt+Shift+→ / ←)"),
-                        ("Cmd/Ctrl+L or Ctrl+F2", "Link selected tasks"),
-                        ("Insert or Cmd/Ctrl+I", "Insert a task"),
-                        ("Delete", "Delete selected tasks"),
-                        ("Shift+F2 / double-click", "Task Information"),
-                        ("Alt+Shift+↑ / ↓", "Move task up / down"),
-                        ("Cmd/Ctrl+Z / Y", "Undo / redo"),
-                        ("Cmd/Ctrl + / −", "Zoom the timescale"),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([170.0, 18.0], Label::new(RichText::new(k).monospace().size(11.5)));
-                            ui.label(v);
-                        });
-                    }
+                    ui.label(RichText::new("Getting around").strong());
+                    let palette = crate::commands::key_label("Cmd+K");
+                    ui.label(format!("• Press {palette} (or click the search box at the top) to find any command or task by typing."));
+                    ui.label("• Select a row and just start typing to rename it; Enter edits, Tab moves to the next cell.");
+                    ui.label("• Click the circle in front of a task to mark it complete. Right-click a task for more.");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Keyboard shortcuts").strong());
+                    ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        let mut group = "";
+                        for c in crate::commands::command_defs().into_iter().filter(|c| !c.keys.is_empty()) {
+                            if c.group != group {
+                                group = c.group;
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(group).color(MUTED).size(12.0));
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_sized([190.0, 18.0], Label::new(RichText::new(crate::commands::key_label(c.keys)).monospace().size(11.5)));
+                                ui.label(c.label);
+                            });
+                        }
+                    });
                     ui.add_space(8.0);
                     ui.button("   Close   ").clicked()
                 });

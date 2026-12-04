@@ -258,7 +258,7 @@ impl PlanApp {
         // scrolling
         let ctx = ui.ctx().clone();
         if let Some(hp) = ctx.pointer_hover_pos() {
-            if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() {
+            if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() && self.palette.is_none() {
                 let (d, shift) = ctx.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
                 if shift {
                     self.grid_scroll_x -= d.y + d.x;
@@ -724,7 +724,7 @@ impl PlanApp {
         let view_h = full.height() - 8.0;
         let ctx = ui.ctx().clone();
         if let Some(hp) = ctx.pointer_hover_pos() {
-            if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() {
+            if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() && self.palette.is_none() {
                 self.board_scroll -= ctx.input(|i| i.smooth_scroll_delta.y);
             }
         }

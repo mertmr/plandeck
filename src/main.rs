@@ -2,6 +2,7 @@
 
 mod app;
 mod chart;
+mod commands;
 mod dialogs;
 mod files;
 mod gantt;

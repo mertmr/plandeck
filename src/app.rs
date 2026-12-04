@@ -175,6 +175,23 @@ pub enum Action {
     MoveColumn(crate::grid::GCol, usize),
     ShowColumn(crate::grid::GCol, bool),
     ResetColumns,
+    /// Turn a display option on or off.
+    Toggle(Opt),
+    SelectAll,
+    /// Open the command palette in "find a task" mode.
+    FindTask,
+    CommandPalette,
+    /// Select a task (opening its collapsed parents) and scroll to it.
+    GoToTask(usize),
+}
+
+/// Display options that can be switched on and off.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Opt {
+    Critical,
+    Baseline,
+    Wbs,
+    Timeline,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -221,6 +238,9 @@ pub struct Prefs {
     pub grid_hidden: Vec<String>,
     #[serde(default)]
     pub table_order: Vec<Col>,
+    /// Recently opened or saved project files, newest first.
+    #[serde(default)]
+    pub recent: Vec<String>,
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
@@ -289,6 +309,11 @@ pub struct PlanApp {
     pub table_col_drag: Option<Col>,
     pub toast_text: String,
     pub toast_at: f64,
+    /// The current notification offers an Undo button.
+    pub toast_undo: bool,
+    /// Set by an action whose message should offer Undo.
+    pub offer_undo: bool,
+    pub palette: Option<crate::commands::Palette>,
 }
 
 pub const ZOOMS: [f32; 8] = [1.5, 3.0, 6.0, 10.0, 16.0, 24.0, 36.0, 56.0];
@@ -359,6 +384,9 @@ impl PlanApp {
             table_col_drag: None,
             toast_text: "Ready".into(),
             toast_at: 0.0,
+            toast_undo: false,
+            offer_undo: false,
+            palette: None,
         };
         app.sel = vec![6];
         app.prefs = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -396,6 +424,26 @@ impl PlanApp {
             self.proj.grid_order = self.prefs.grid_order.clone();
             self.proj.grid_hidden = self.prefs.grid_hidden.clone();
         }
+    }
+
+    /// Put a project file at the top of the recent files list.
+    pub fn remember_recent(&mut self, path: &std::path::Path) {
+        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string();
+        self.prefs.recent.retain(|x| *x != p);
+        self.prefs.recent.insert(0, p);
+        self.prefs.recent.truncate(8);
+        self.save_prefs();
+    }
+
+    /// Recent files that still exist.
+    pub fn recent_files(&self) -> Vec<PathBuf> {
+        self.prefs.recent.iter().map(PathBuf::from).filter(|p| p.exists()).collect()
+    }
+
+    /// Show a message with an Undo button.
+    pub fn notify_undoable(&mut self, msg: String) {
+        self.status = msg;
+        self.offer_undo = true;
     }
 
     pub fn save_prefs(&self) {
@@ -537,6 +585,9 @@ impl PlanApp {
                         self.table_w = self.table_w.max((w + 4.0).min(1100.0));
                     }
                 }
+                if self.path.is_some() {
+                    self.remember_recent(&path);
+                }
                 let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                 self.status = if src.is_empty() {
                     format!("Opened {fname} ({n} tasks)")
@@ -563,6 +614,7 @@ impl PlanApp {
         match res {
             Ok(()) => {
                 self.status = format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy());
+                self.remember_recent(&path);
                 self.path = Some(path);
                 self.dirty = false;
                 true
@@ -601,6 +653,7 @@ impl PlanApp {
                 };
                 self.status = format!("Saved {} ({what}).{backup_note}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.mpp_base = Some((path.clone(), self.proj.clone()));
+                self.remember_recent(&path);
                 self.path = Some(path);
                 self.dirty = false;
                 true
@@ -831,7 +884,7 @@ impl PlanApp {
                 let first = rows.iter().min().copied().unwrap_or(0);
                 self.changed();
                 self.sel = if self.proj.tasks.is_empty() { vec![] } else { vec![first.min(self.proj.tasks.len() - 1)] };
-                self.status = format!("Deleted {} task{}", cnt, if cnt == 1 { "" } else { "s" });
+                self.notify_undoable(format!("Deleted {} task{}", cnt, if cnt == 1 { "" } else { "s" }));
             }
             Action::Indent | Action::Outdent => {
                 let mut rows = self.sel.clone();
@@ -891,6 +944,7 @@ impl PlanApp {
                 if self.sel.is_empty() {
                     return;
                 }
+                self.notify_undoable("Removed the links".into());
                 self.checkpoint();
                 let uids: Vec<u32> = self.sel.iter().map(|&i| self.proj.tasks[i].uid).collect();
                 if uids.len() == 1 {
@@ -1002,7 +1056,7 @@ impl PlanApp {
                     t.baseline = None;
                 }
                 self.dirty = true;
-                self.status = "Baseline cleared".into();
+                self.notify_undoable("Baseline cleared".into());
             }
             Action::AddResource => {
                 self.checkpoint();
@@ -1026,6 +1080,7 @@ impl PlanApp {
                         }
                         self.changed();
                         self.res_sel = if self.proj.resources.is_empty() { None } else { Some(r.min(self.proj.resources.len() - 1)) };
+                        self.notify_undoable("Removed the person from the project".into());
                     }
                 } else {
                     self.status = "Select a resource in the Resource Sheet first.".into();
@@ -1048,11 +1103,41 @@ impl PlanApp {
                 self.table_order.clear();
                 self.proj.grid_order.clear();
                 self.proj.grid_hidden.clear();
-                self.prefs = Prefs::default();
+                self.prefs = Prefs { recent: std::mem::take(&mut self.prefs.recent), ..Prefs::default() };
                 self.save_prefs();
                 self.status = "Columns are back in their original order.".into();
             }
             Action::AssignResources => {}
+            Action::Toggle(o) => {
+                let v = match o {
+                    Opt::Critical => &mut self.show_critical,
+                    Opt::Baseline => &mut self.show_baseline,
+                    Opt::Wbs => &mut self.show_wbs,
+                    Opt::Timeline => &mut self.show_timeline,
+                };
+                *v = !*v;
+                let on = *v;
+                let what = match o {
+                    Opt::Critical => "Critical path",
+                    Opt::Baseline => "Baseline bars",
+                    Opt::Wbs => "Outline numbers",
+                    Opt::Timeline => "Summary timeline strip",
+                };
+                if on && matches!(o, Opt::Critical | Opt::Baseline | Opt::Timeline) && !matches!(self.view, View::Gantt | View::Tracking | View::TaskSheet | View::Calendar) {
+                    self.view = View::Gantt;
+                }
+                self.status = format!("{what} {}", if on { "shown" } else { "hidden" });
+            }
+            Action::SelectAll => {
+                if matches!(self.view, View::Resources) {
+                    return;
+                }
+                self.sel = self.visible_rows();
+                self.anchor = self.sel.first().copied();
+            }
+            Action::FindTask => self.open_palette(true),
+            Action::CommandPalette => self.open_palette(false),
+            Action::GoToTask(i) => self.go_to_task(i),
         }
     }
 

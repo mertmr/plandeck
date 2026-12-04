@@ -6,13 +6,25 @@ use egui::*;
 
 impl PlanApp {
     fn keyboard(&mut self, ctx: &Context) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.palette.is_some() {
             return;
         }
         let editing = self.edit.is_some() || ctx.memory(|m| m.focused().is_some());
+        let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet);
         let mut acts = vec![];
+        let menu_closed = self.menu.is_none();
+        let mut clear_sel = false;
         ctx.input_mut(|i| {
             let cmd = Modifiers::COMMAND;
+            if i.consume_key(cmd, Key::K) || i.consume_key(cmd | Modifiers::SHIFT, Key::P) {
+                acts.push(Action::CommandPalette);
+            }
+            if i.consume_key(cmd, Key::F) {
+                acts.push(Action::FindTask);
+            }
+            if i.consume_key(cmd | Modifiers::SHIFT, Key::S) {
+                acts.push(Action::SaveAs);
+            }
             if i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y) {
                 acts.push(Action::Redo);
             }
@@ -30,6 +42,32 @@ impl PlanApp {
             }
             if editing {
                 return;
+            }
+            if i.consume_key(Modifiers::NONE, Key::F1) {
+                acts.push(Action::About);
+            }
+            for (k, v) in [
+                (Key::Num1, View::Grid),
+                (Key::Num2, View::Board),
+                (Key::Num3, View::Gantt),
+                (Key::Num4, View::Tracking),
+                (Key::Num5, View::TaskSheet),
+                (Key::Num6, View::Calendar),
+                (Key::Num7, View::Network),
+                (Key::Num8, View::Resources),
+            ] {
+                if i.consume_key(cmd, k) {
+                    acts.push(Action::SetView(v));
+                }
+            }
+            if i.consume_key(cmd, Key::A) {
+                acts.push(Action::SelectAll);
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F5) {
+                acts.push(Action::ScrollToTask);
+            }
+            if menu_closed && i.consume_key(Modifiers::NONE, Key::Escape) {
+                clear_sel = true;
             }
             if i.consume_key(cmd | Modifiers::SHIFT, Key::F2) {
                 acts.push(Action::Unlink);
@@ -65,7 +103,34 @@ impl PlanApp {
                 acts.push(Action::ZoomOut);
             }
         });
-        if !editing && self.menu.is_none() && matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet) {
+        if clear_sel {
+            self.sel.clear();
+            self.res_sel = None;
+        }
+        // Start typing on a selected row to rename it (or to add a task when nothing is selected).
+        if !editing && self.menu.is_none() && task_view {
+            let typed = ctx.input_mut(|i| {
+                if i.modifiers.command || i.modifiers.ctrl {
+                    return None;
+                }
+                let k = i.events.iter().position(|e| matches!(e, Event::Text(t) if !t.trim().is_empty()))?;
+                match i.events.remove(k) {
+                    Event::Text(t) => Some(t),
+                    _ => None,
+                }
+            });
+            if let Some(t) = typed {
+                let row = self.primary().unwrap_or(self.proj.tasks.len());
+                self.start_edit(row, Col::Name);
+                if let Some(e) = &mut self.edit {
+                    e.text = t;
+                    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(Id::new("plandeck_cell_edit")));
+                }
+                self.actions.extend(acts);
+                return;
+            }
+        }
+        if !editing && self.menu.is_none() && task_view {
             let (up, down, f2, enter) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowUp) && i.modifiers.is_none(),
@@ -196,6 +261,12 @@ impl eframe::App for PlanApp {
             .resizable(false)
             .show_separator_line(false)
             .show(ui, |ui| self.page_header(ui));
+        Panel::top("toolbar")
+            .frame(Frame::NONE.fill(Color32::WHITE))
+            .exact_size(crate::modern::TOOLBAR_H)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| self.toolbar(ui));
         if self.show_timeline && matches!(self.view, View::Gantt | View::Tracking | View::TaskSheet) {
             Panel::top("timeline")
                 .frame(Frame::NONE.fill(Color32::WHITE))
@@ -215,6 +286,7 @@ impl eframe::App for PlanApp {
         self.toast(&ctx);
 
         self.show_dialogs(&ctx);
+        self.show_palette(&ctx);
 
         let acts = std::mem::take(&mut self.actions);
         for a in acts {

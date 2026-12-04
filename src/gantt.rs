@@ -151,7 +151,7 @@ impl PlanApp {
         // ---- scrolling with the wheel / trackpad ----
         let ctx = ui.ctx().clone();
         if let Some(hp) = ctx.pointer_hover_pos() {
-            if area.contains(hp) && self.dialog.is_none() {
+            if area.contains(hp) && self.dialog.is_none() && self.palette.is_none() {
                 let (d, zoom, shift) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
                 let over_gantt = gantt_rect.contains(hp);
                 if zoom != 1.0 && over_gantt {
