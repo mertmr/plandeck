@@ -8,6 +8,7 @@ use crate::icons::{draw as icon, Icon};
 use crate::modern::{button_width_sized, draw_button, md, rg, sb, Btn, BTN_FONT};
 use egui::*;
 use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 pub enum PState {
     Open,
@@ -24,20 +25,25 @@ pub struct Proposal {
     pub state: PState,
 }
 
+#[derive(Default)]
 pub struct Msg {
     pub user: bool,
     pub text: String,
     /// A message from PlanDeck itself (an error, "Stopped"), not from Claude.
     pub note: bool,
     pub proposal: Option<Proposal>,
+    /// Claude's thinking before this reply (a summary), shown folded.
+    pub thinking: String,
+    /// How long it thought, in seconds.
+    pub thought_secs: u64,
 }
 
 impl Msg {
     fn user(text: &str) -> Msg {
-        Msg { user: true, text: text.to_string(), note: false, proposal: None }
+        Msg { user: true, text: text.to_string(), ..Default::default() }
     }
     fn note(text: &str) -> Msg {
-        Msg { user: false, text: text.to_string(), note: true, proposal: None }
+        Msg { text: text.to_string(), note: true, ..Default::default() }
     }
 }
 
@@ -53,18 +59,55 @@ pub struct Assistant {
     asked: Option<Snapshot>,
     /// The reply so far, while it is being written.
     partial: String,
+    /// What Claude is doing, and its thinking so far, while it answers.
+    stage: ai::Stage,
+    thinking: String,
+    started: Option<Instant>,
+    /// When thinking began and when writing the answer began, for "Thought for 12s".
+    think_from: Option<Instant>,
+    think_to: Option<Instant>,
     pub focus_input: bool,
 }
 
 impl Default for Assistant {
     fn default() -> Assistant {
-        Assistant { setup: Setup::Unchecked, setup_rx: None, msgs: vec![], input: String::new(), session: None, turn: None, asked: None, partial: String::new(), focus_input: false }
+        Assistant {
+            setup: Setup::Unchecked,
+            setup_rx: None,
+            msgs: vec![],
+            input: String::new(),
+            session: None,
+            turn: None,
+            asked: None,
+            partial: String::new(),
+            stage: ai::Stage::Starting,
+            thinking: String::new(),
+            started: None,
+            think_from: None,
+            think_to: None,
+            focus_input: false,
+        }
     }
 }
 
 impl Assistant {
     pub fn busy(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// Forget the answer in progress (its stage, thinking and partial reply).
+    fn reset_turn(&mut self) {
+        self.partial.clear();
+        self.stage = ai::Stage::Starting;
+        self.thinking.clear();
+        self.started = None;
+        self.think_from = None;
+        self.think_to = None;
+    }
+
+    /// Seconds spent thinking: from the first thought to the start of the answer (or now).
+    fn thought_secs(&self) -> u64 {
+        self.think_from.map_or(0, |t0| self.think_to.unwrap_or_else(Instant::now).saturating_duration_since(t0).as_secs().max(1))
     }
 }
 
@@ -107,6 +150,16 @@ impl PlanApp {
         for ev in turn.poll() {
             match ev {
                 Event::Session(id) => a.session = Some(id),
+                Event::Stage(st) => {
+                    if st == ai::Stage::Thinking && a.think_from.is_none() {
+                        a.think_from = Some(Instant::now());
+                    }
+                    if matches!(st, ai::Stage::Writing | ai::Stage::Changes(_)) && a.think_from.is_some() {
+                        a.think_to.get_or_insert_with(Instant::now);
+                    }
+                    a.stage = st;
+                }
+                Event::Thinking(t) => a.thinking.push_str(&t),
                 Event::Partial(t) => a.partial = t,
                 Event::Done(Answer { reply, changes }) => {
                     let snap = a.asked.take().unwrap_or_default();
@@ -118,7 +171,9 @@ impl PlanApp {
                         state: PState::Open,
                     });
                     let reply = if reply.trim().is_empty() && proposal.is_some() { "Here's what I'd change:".to_string() } else { reply.trim().to_string() };
-                    a.msgs.push(Msg { user: false, text: reply, note: false, proposal });
+                    let thought_secs = a.thought_secs();
+                    let thinking = std::mem::take(&mut a.thinking).trim().to_string();
+                    a.msgs.push(Msg { text: reply, proposal, thinking, thought_secs, ..Default::default() });
                     answered = true;
                 }
                 Event::SignedOut(why) => {
@@ -152,7 +207,7 @@ impl PlanApp {
         }
         if answered {
             a.turn = None;
-            a.partial.clear();
+            a.reset_turn();
             if self.view != View::Assistant {
                 self.status = "The assistant has answered".into();
             }
@@ -172,7 +227,8 @@ impl PlanApp {
         let a = &mut self.assistant;
         a.msgs.push(Msg::user(question));
         a.asked = Some(snap);
-        a.partial.clear();
+        a.reset_turn();
+        a.started = Some(Instant::now());
         a.turn = Some(turn);
     }
 
@@ -190,9 +246,12 @@ impl PlanApp {
         if let Some(t) = a.turn.take() {
             t.stop();
             let so_far = std::mem::take(&mut a.partial);
-            if !so_far.trim().is_empty() {
-                a.msgs.push(Msg { user: false, text: so_far.trim().to_string(), note: false, proposal: None });
+            let thought_secs = a.thought_secs();
+            let thinking = std::mem::take(&mut a.thinking).trim().to_string();
+            if !so_far.trim().is_empty() || !thinking.is_empty() {
+                a.msgs.push(Msg { text: so_far.trim().to_string(), thinking, thought_secs, ..Default::default() });
             }
+            a.reset_turn();
             a.msgs.push(Msg::note("Stopped."));
         }
     }
@@ -204,7 +263,7 @@ impl PlanApp {
         let a = &mut self.assistant;
         a.msgs.clear();
         a.session = None;
-        a.partial.clear();
+        a.reset_turn();
         a.asked = None;
         a.focus_input = true;
     }
@@ -260,11 +319,21 @@ impl PlanApp {
         a.setup = Setup::Ready { claude: "claude".into(), how: "your Claude account".into(), models: Vec::new(), own_login: true, custom: false };
         a.msgs.push(Msg::user("Add a farewell lunch for the team after the move, and give unpacking an extra day."));
         a.msgs.push(Msg {
-            user: false,
             text: "Here's what I'd change:\n- Add a one-day \"Farewell lunch\" after the move is complete, with Alex Morgan organising it.\n- Give unpacking and desk setup four days instead of three.\n\nThat moves the finish by one working day.".into(),
-            note: false,
             proposal: Some(Proposal { lines: ai::describe_changes(&changes, &snap), keep: vec![true; changes.len()], changes, snap, state: PState::Open }),
+            thinking: "The move completes at #20, so the lunch goes right after it with #20 as its predecessor. Alex Morgan coordinates the move, a natural organiser.\n\nUnpacking (#17) is three days and sits on the critical path, so one more day pushes the finish by a day.".into(),
+            thought_secs: 9,
+            ..Default::default()
         });
+        // PLANDECK_ASSISTANT_DEMO=busy also shows a second question being answered.
+        if std::env::var("PLANDECK_ASSISTANT_DEMO").is_ok_and(|v| v == "busy") {
+            a.msgs.push(Msg::user("Who has too much work next week?"));
+            a.turn = Some(ai::Turn::idle());
+            a.stage = ai::Stage::Thinking;
+            a.started = Instant::now().checked_sub(std::time::Duration::from_secs(14));
+            a.think_from = Instant::now().checked_sub(std::time::Duration::from_secs(11));
+            a.thinking = "Looking at next week's tasks and who is assigned. Sam has the IT cutover and the network check overlapping on Tuesday and Wednesday, about 14 hours a day. Alex is free after the move.".into();
+        }
     }
 
     fn assistant_setup(&mut self, ui: &mut Ui, rect: Rect, setup: Setup) {
@@ -440,7 +509,13 @@ impl PlanApp {
                         } else if m.note {
                             text(ui, &m.text, rg(13.5), t.danger);
                         } else {
-                            text(ui, &m.text, rg(14.5), t.ink);
+                            if !m.thinking.is_empty() || m.thought_secs > 0 {
+                                thought_block(ui, Id::new(("assistant_thought", k)), &format!("Thought for {}", secs_text(m.thought_secs)), &m.thinking, false);
+                                ui.add_space(8.0);
+                            }
+                            if !m.text.is_empty() {
+                                text(ui, &m.text, rg(14.5), t.ink);
+                            }
                             if let Some(p) = &mut m.proposal {
                                 ui.add_space(10.0);
                                 if proposal_card(ui, k, p, col_w) {
@@ -451,15 +526,24 @@ impl PlanApp {
                         ui.add_space(18.0);
                     }
                     if busy {
-                        if self.assistant.partial.trim().is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.add(Spinner::new().size(14.0).color(t.accent));
-                                text(ui, "Thinking…", rg(14.0), t.ink3);
-                            });
-                        } else {
-                            text(ui, &self.assistant.partial, rg(14.5), t.ink);
+                        let a = &self.assistant;
+                        let writing = matches!(a.stage, ai::Stage::Writing | ai::Stage::Changes(_));
+                        if !a.thinking.trim().is_empty() {
+                            let head = if writing { format!("Thought for {}", secs_text(a.thought_secs())) } else { "Thoughts so far".to_string() };
+                            thought_block(ui, Id::new(("assistant_live_thought", a.msgs.len())), &head, a.thinking.trim(), !writing);
+                            ui.add_space(8.0);
                         }
+                        if !a.partial.trim().is_empty() {
+                            text(ui, &a.partial, rg(14.5), t.ink);
+                            ui.add_space(8.0);
+                        }
+                        let secs = a.started.map_or(0, |t0| t0.elapsed().as_secs());
+                        ui.horizontal(|ui| {
+                            ui.add(Spinner::new().size(14.0).color(t.accent));
+                            text(ui, &format!("{}…  {}", a.stage.label(), secs_text(secs)), rg(13.5), t.ink3);
+                        });
                         ui.add_space(18.0);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                     }
                 });
             });
@@ -626,7 +710,14 @@ fn choice_chip(ui: &mut Ui, id: &str, choices: &[Choice], cur: &str) -> Option<S
     ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, col);
     icon(ui.painter(), Icon::ChevronDown, pos2(rect.right() - 12.0, rect.center().y + 0.5), 11.0, col);
     let mut picked = None;
-    Popup::menu(&resp).show(|ui| {
+    // Older models fold out in place under their own row (a hover submenu covered the list
+    // and stayed open). The fold starts closed, or open when an older model is the choice.
+    let fold = Id::new(("choice_chip_older", id));
+    if resp.clicked() {
+        let cur_is_older = choices.iter().any(|c| c.older && c.value == cur);
+        ui.ctx().data_mut(|d| d.insert_temp(fold, cur_is_older));
+    }
+    Popup::menu(&resp).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(260.0);
         for c in choices.iter().filter(|c| !c.older) {
             if choice_row(ui, c, cur) {
@@ -634,18 +725,67 @@ fn choice_chip(ui: &mut Ui, id: &str, choices: &[Choice], cur: &str) -> Option<S
                 ui.close();
             }
         }
-        if choices.iter().any(|c| c.older) {
+        let older: Vec<&Choice> = choices.iter().filter(|c| c.older).collect();
+        if !older.is_empty() {
             ui.separator();
-            ui.menu_button(RichText::new("Older models").font(md(13.0)).color(t.ink2), |ui| {
-                ui.set_min_width(260.0);
-                for c in choices.iter().filter(|c| c.older) {
-                    if choice_row(ui, c, cur) {
-                        picked = Some(c.value.clone());
-                        ui.close();
+            let open = ui.ctx().data(|d| d.get_temp::<bool>(fold)).unwrap_or(false);
+            let (r, row) = ui.allocate_exact_size(vec2(ui.available_width().max(250.0), 30.0), Sense::click());
+            if row.hovered() {
+                ui.painter().rect_filled(r, 6.0, t.hover);
+            }
+            let col = if row.hovered() { t.ink } else { t.ink2 };
+            icon(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pos2(r.left() + 14.0, r.center().y), 12.0, col);
+            ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, format!("Older models ({})", older.len()), md(13.0), col);
+            if row.clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(fold, !open));
+            }
+            if open {
+                ScrollArea::vertical().id_salt(("choice_chip_older_list", id)).max_height(240.0).show(ui, |ui| {
+                    for c in older {
+                        if choice_row(ui, c, cur) {
+                            picked = Some(c.value.clone());
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
+            }
         }
     });
     picked.filter(|v| v != cur)
+}
+
+/// "12s" or "1m 5s".
+fn secs_text(s: u64) -> String {
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m {}s", s / 60, s % 60)
+    }
+}
+
+/// Claude's thinking: a header that folds and unfolds the text, set off by a rule on the left.
+/// While Claude is still thinking (`live`) it starts unfolded.
+fn thought_block(ui: &mut Ui, id: Id, head: &str, body: &str, live: bool) {
+    let t = th();
+    let open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(live);
+    let has_body = !body.trim().is_empty();
+    let g = ui.painter().layout_no_wrap(head.to_string(), md(13.0), Color32::PLACEHOLDER);
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 26.0, 24.0), if has_body { Sense::click() } else { Sense::hover() });
+    let col = if resp.hovered() && has_body { t.ink } else { t.ink3 };
+    if has_body {
+        icon(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pos2(r.left() + 7.0, r.center().y), 12.0, col);
+    } else {
+        icon(ui.painter(), Icon::Sparkle, pos2(r.left() + 7.0, r.center().y), 12.0, col);
+    }
+    ui.painter().galley(pos2(r.left() + 20.0, r.center().y - g.size().y / 2.0), g, col);
+    if resp.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+    }
+    if open && has_body {
+        let inner = Frame::NONE.inner_margin(Margin { left: 20, right: 0, top: 4, bottom: 2 }).show(ui, |ui| {
+            text(ui, body, rg(13.5), t.ink2);
+        });
+        let b = inner.response.rect;
+        ui.painter().line_segment([pos2(b.left() + 6.5, b.top() + 4.0), pos2(b.left() + 6.5, b.bottom())], Stroke::new(1.5, t.line_strong));
+    }
 }

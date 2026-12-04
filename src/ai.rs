@@ -465,13 +465,43 @@ pub struct Answer {
 pub enum Event {
     /// The conversation's id, for asking a follow-up (`--resume`).
     Session(String),
+    /// What Claude is doing now.
+    Stage(Stage),
+    /// More of Claude's thinking (a summary of its reasoning), to add to what came before.
+    Thinking(String),
     /// The reply so far, while it is being written.
     Partial(String),
     Done(Answer),
-    /// Claude Code isn't signed in (or its sign-in ran out).
     /// Claude Code couldn't sign in; the text is what it said.
     SignedOut(String),
     Failed(String),
+}
+
+/// The steps of answering, shown while the person waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Stage {
+    /// Claude Code is starting up.
+    #[default]
+    Starting,
+    /// The question and plan have been sent; waiting for the first word back.
+    Reading,
+    Thinking,
+    Writing,
+    /// Writing the proposed changes; the number written so far.
+    Changes(usize),
+}
+
+impl Stage {
+    pub fn label(self) -> String {
+        match self {
+            Stage::Starting => "Starting Claude Code".into(),
+            Stage::Reading => "Reading the plan".into(),
+            Stage::Thinking => "Thinking".into(),
+            Stage::Writing => "Writing the answer".into(),
+            Stage::Changes(1) => "Preparing 1 change".into(),
+            Stage::Changes(n) => format!("Preparing {n} changes"),
+        }
+    }
 }
 
 /// A question being answered.
@@ -481,6 +511,12 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// A turn with nothing behind it, for the screenshot demo of an answer in progress.
+    pub fn idle() -> Turn {
+        let (_, rx) = channel();
+        Turn { rx, child: Arc::new(Mutex::new(None)) }
+    }
+
     pub fn poll(&self) -> Vec<Event> {
         self.rx.try_iter().collect()
     }
@@ -491,8 +527,6 @@ impl Turn {
     }
 }
 
-/// Ask Claude Code, in the background. `dir` is the folder it runs in (it keeps the
-/// conversation there, so `session` can continue it).
 /// Which model and effort a question runs with; empty strings keep Claude Code's own settings.
 #[derive(Clone, Default)]
 pub struct Options {
@@ -500,6 +534,13 @@ pub struct Options {
     pub effort: String,
 }
 
+/// Whether to ask for Claude's thinking with `--thinking-display summarized`. Without it the
+/// newest models keep their reasoning to themselves. The flag isn't in `claude --help`, so if
+/// a Claude Code doesn't know it, the question is asked again without it and it isn't used again.
+static SHOW_THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Ask Claude Code, in the background. `dir` is the folder it runs in (it keeps the
+/// conversation there, so `session` can continue it).
 pub fn ask(ctx: egui::Context, claude: &Path, dir: &Path, session: Option<String>, opts: Options, prompt: String) -> Turn {
     let (tx, rx) = channel();
     let slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -512,59 +553,76 @@ pub fn ask(ctx: egui::Context, claude: &Path, dir: &Path, session: Option<String
             ctx.request_repaint();
         };
         let _ = std::fs::create_dir_all(&dir);
-        let mut cmd = command(&claude);
-        cmd.current_dir(&dir).args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
-        // No tools and no MCP servers: Claude reads the plan we send and can't touch anything.
-        cmd.args(["--tools", "", "--strict-mcp-config"]);
-        cmd.args(["--system-prompt", SYSTEM_PROMPT, "--json-schema", SCHEMA]);
-        if let Some(s) = &session {
-            cmd.args(["--resume", s]);
-        }
-        if !opts.model.is_empty() {
-            cmd.args(["--model", &opts.model]);
-        }
-        if !opts.effort.is_empty() {
-            cmd.args(["--effort", &opts.effort]);
-        }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return send(Event::Failed(format!("Couldn't start Claude Code ({e}).")))
-        };
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        if let Ok(mut g) = slot.lock() {
-            *g = Some(child);
-        }
-        std::thread::spawn(move || {
-            if let Some(mut s) = stdin {
-                let _ = s.write_all(prompt.as_bytes());
+        send(Event::Stage(Stage::Starting));
+        loop {
+            use std::sync::atomic::Ordering::Relaxed;
+            let thinking = SHOW_THINKING.load(Relaxed);
+            let mut cmd = command(&claude);
+            cmd.current_dir(&dir).args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+            // No tools and no MCP servers: Claude reads the plan we send and can't touch anything.
+            cmd.args(["--tools", "", "--strict-mcp-config"]);
+            cmd.args(["--system-prompt", SYSTEM_PROMPT, "--json-schema", SCHEMA]);
+            if let Some(s) = &session {
+                cmd.args(["--resume", s]);
             }
-        });
-        let errors = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut e) = stderr {
-                let _ = e.read_to_string(&mut s);
+            if !opts.model.is_empty() {
+                cmd.args(["--model", &opts.model]);
             }
-            s
-        });
-        let mut stream = Stream::default();
-        let mut finished = false;
-        if let Some(out) = stdout {
-            for line in BufReader::new(out).lines() {
-                let Ok(line) = line else { break };
-                for ev in stream.line(&line) {
-                    finished |= matches!(ev, Event::Done(_) | Event::Failed(_) | Event::SignedOut(_));
-                    send(ev);
+            if !opts.effort.is_empty() {
+                cmd.args(["--effort", &opts.effort]);
+            }
+            if thinking {
+                cmd.args(["--thinking-display", "summarized"]);
+            }
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return send(Event::Failed(format!("Couldn't start Claude Code ({e})."))),
+            };
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(child);
+            }
+            let prompt = prompt.clone();
+            std::thread::spawn(move || {
+                if let Some(mut s) = stdin {
+                    let _ = s.write_all(prompt.as_bytes());
+                }
+            });
+            let errors = std::thread::spawn(move || {
+                let mut s = String::new();
+                if let Some(mut e) = stderr {
+                    let _ = e.read_to_string(&mut s);
+                }
+                s
+            });
+            let mut stream = Stream::default();
+            let mut finished = false;
+            let mut any = false;
+            if let Some(out) = stdout {
+                for line in BufReader::new(out).lines() {
+                    let Ok(line) = line else { break };
+                    any = true;
+                    for ev in stream.line(&line) {
+                        finished |= matches!(ev, Event::Done(_) | Event::Failed(_) | Event::SignedOut(_));
+                        send(ev);
+                    }
                 }
             }
-        }
-        let child = slot.lock().ok().and_then(|mut g| g.take());
-        let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
-        let errors = errors.join().unwrap_or_default();
-        if !finished {
-            send(failure(&errors, code));
+            let child = slot.lock().ok().and_then(|mut g| g.take());
+            let stopped = child.is_none();
+            let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
+            let errors = errors.join().unwrap_or_default();
+            if !finished && !any && !stopped && thinking && errors.contains("--thinking-display") {
+                SHOW_THINKING.store(false, Relaxed);
+                continue;
+            }
+            if !finished {
+                send(failure(&errors, code));
+            }
+            return;
         }
     });
     turn
@@ -594,6 +652,10 @@ pub struct Stream {
     /// The structured answer as far as it has been written.
     json: String,
     in_answer: bool,
+    /// Thinking blocks seen, to put a blank line between them.
+    thoughts: usize,
+    /// Proposed changes begun in the answer so far.
+    changes: usize,
     /// Plain text written outside the structured answer (used if there is no answer).
     text: String,
 }
@@ -605,11 +667,11 @@ impl Stream {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("system") if s(&v, "subtype") == "init" => {
                 let id = s(&v, "session_id");
-                if id.is_empty() {
-                    vec![]
-                } else {
-                    vec![Event::Session(id)]
+                let mut out = vec![Event::Stage(Stage::Reading)];
+                if !id.is_empty() {
+                    out.insert(0, Event::Session(id));
                 }
+                out
             }
             Some("stream_event") => {
                 let ev = &v["event"];
@@ -619,15 +681,41 @@ impl Stream {
                         self.in_answer = s(b, "type") == "tool_use" && s(b, "name") == "StructuredOutput";
                         if self.in_answer {
                             self.json.clear();
+                            self.changes = 0;
                         }
-                        vec![]
+                        match s(b, "type").as_str() {
+                            "thinking" => {
+                                self.thoughts += 1;
+                                let mut out = vec![Event::Stage(Stage::Thinking)];
+                                if self.thoughts > 1 {
+                                    out.push(Event::Thinking("\n\n".into()));
+                                }
+                                out
+                            }
+                            "text" | "tool_use" => vec![Event::Stage(Stage::Writing)],
+                            _ => vec![],
+                        }
                     }
                     Some("content_block_delta") => {
                         let d = &ev["delta"];
                         match s(d, "type").as_str() {
                             "input_json_delta" if self.in_answer => {
                                 self.json.push_str(&s(d, "partial_json"));
-                                partial_reply(&self.json).map(Event::Partial).into_iter().collect()
+                                let mut out: Vec<Event> = partial_reply(&self.json).map(Event::Partial).into_iter().collect();
+                                let n = self.json.matches("\"action\"").count();
+                                if n > self.changes {
+                                    self.changes = n;
+                                    out.push(Event::Stage(Stage::Changes(n)));
+                                }
+                                out
+                            }
+                            "thinking_delta" => {
+                                let t = s(d, "thinking");
+                                if t.is_empty() {
+                                    vec![]
+                                } else {
+                                    vec![Event::Thinking(t)]
+                                }
                             }
                             "text_delta" => {
                                 self.text.push_str(&s(d, "text"));
@@ -1175,10 +1263,17 @@ mod tests {
     #[test]
     fn stream_reads_session_partial_and_answer() {
         let mut s = Stream::default();
-        assert_eq!(s.line(r#"{"type":"system","subtype":"init","session_id":"abc"}"#), vec![Event::Session("abc".into())]);
-        s.line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"StructuredOutput"}}}"#);
+        assert_eq!(s.line(r#"{"type":"system","subtype":"init","session_id":"abc"}"#), vec![Event::Session("abc".into()), Event::Stage(Stage::Reading)]);
+        assert_eq!(s.line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}}"#), vec![Event::Stage(Stage::Thinking)]);
+        assert_eq!(s.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"B is on the path."}}}"#), vec![Event::Thinking("B is on the path.".into())]);
+        // An empty delta (thinking that isn't shown) adds nothing; a second block starts a new paragraph.
+        assert!(s.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}}"#).is_empty());
+        assert_eq!(s.line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#), vec![Event::Stage(Stage::Thinking), Event::Thinking("\n\n".into())]);
+        assert_eq!(s.line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"StructuredOutput"}}}"#), vec![Event::Stage(Stage::Writing)]);
         let e = s.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"reply\": \"Hi th"}}}"#);
         assert_eq!(e, vec![Event::Partial("Hi th".into())]);
+        let e = s.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"ere\", \"changes\": [{\"action\": \"add\""}}}"#);
+        assert_eq!(e, vec![Event::Partial("Hi there".into()), Event::Stage(Stage::Changes(1))]);
         let e = s.line(r#"{"type":"result","is_error":false,"session_id":"abc","result":"","structured_output":{"reply":"Hi there","changes":[{"action":"update","id":2,"duration":"3d"}]}}"#);
         assert_eq!(e[1], Event::Done(Answer { reply: "Hi there".into(), changes: vec![Change { action: "update".into(), id: Some(2), duration: Some("3d".into()), ..Default::default() }] }));
         let e = s.line(r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#);
@@ -1316,6 +1411,38 @@ mod tests {
 
     /// Asks the installed Claude Code for real (uses the person's own sign-in and usage):
     /// `cargo test live_claude -- --ignored --nocapture`
+    /// A real question through `ask`, checking that stages and Claude's thinking come through.
+    /// Uses a little of the person's Claude usage: `cargo test live_thinking -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_thinking() {
+        let claude = find_claude().expect("Claude Code is installed");
+        let p = Project::sample(chrono::Local::now().date_naive());
+        let (plan, _) = describe_plan(&p, &[], chrono::Local::now().date_naive());
+        let q = "Which tasks are on the critical path, and which one has the most slack? Reason it through carefully.";
+        let opts = Options { model: "opus".into(), effort: "high".into() };
+        let turn = ask(egui::Context::default(), &claude, &std::env::temp_dir().join("plandeck-ai-test"), None, opts, format!("<plan>\n{plan}</plan>\n\n{q}"));
+        let (mut stages, mut thinking, mut done) = (Vec::new(), String::new(), None);
+        let t0 = Instant::now();
+        while done.is_none() && t0.elapsed() < Duration::from_secs(300) {
+            for ev in turn.poll() {
+                match ev {
+                    Event::Stage(s) if stages.last() != Some(&s) => stages.push(s),
+                    Event::Thinking(t) => thinking.push_str(&t),
+                    Event::Done(a) => done = Some(a.reply),
+                    Event::Failed(m) | Event::SignedOut(m) => panic!("{m}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("stages: {stages:?}\nthinking ({} chars): {thinking}\nreply: {}", thinking.len(), done.clone().unwrap_or_default());
+        assert!(done.is_some(), "no answer");
+        assert_eq!(stages.first(), Some(&Stage::Starting));
+        assert!(stages.contains(&Stage::Writing));
+        assert!(!thinking.trim().is_empty(), "no thinking came through");
+    }
+
     /// Asks the installed Claude Code for its models; no Claude usage. Run with
     /// `cargo test live_models -- --ignored --nocapture`.
     #[test]
@@ -1346,7 +1473,7 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(300), "timed out");
             match turn.rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(Event::Done(a)) => break a,
-                Ok(Event::Partial(_)) | Ok(Event::Session(_)) | Err(_) => {}
+                Ok(Event::Partial(_) | Event::Session(_) | Event::Stage(_) | Event::Thinking(_)) | Err(_) => {}
                 Ok(other) => panic!("{other:?}"),
             }
         };
