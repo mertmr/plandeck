@@ -1,0 +1,239 @@
+//! Keyboard shortcuts, screenshot support and the eframe entry point.
+
+use crate::app::*;
+use crate::dialogs::Dialog;
+use egui::*;
+
+impl PlanApp {
+    fn keyboard(&mut self, ctx: &Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let editing = self.edit.is_some() || ctx.memory(|m| m.focused().is_some());
+        let mut acts = vec![];
+        ctx.input_mut(|i| {
+            let cmd = Modifiers::COMMAND;
+            if i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y) {
+                acts.push(Action::Redo);
+            }
+            if i.consume_key(cmd, Key::Z) {
+                acts.push(Action::Undo);
+            }
+            if i.consume_key(cmd, Key::S) {
+                acts.push(Action::Save);
+            }
+            if i.consume_key(cmd, Key::O) {
+                acts.push(Action::Open);
+            }
+            if i.consume_key(cmd, Key::N) {
+                acts.push(Action::New);
+            }
+            if editing {
+                return;
+            }
+            if i.consume_key(cmd | Modifiers::SHIFT, Key::F2) {
+                acts.push(Action::Unlink);
+            }
+            if i.consume_key(cmd, Key::F2) || i.consume_key(cmd, Key::L) {
+                acts.push(Action::Link);
+            }
+            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                acts.push(Action::Indent);
+            }
+            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft) || i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                acts.push(Action::Outdent);
+            }
+            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp) {
+                acts.push(Action::MoveUp);
+            }
+            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown) {
+                acts.push(Action::MoveDown);
+            }
+            if i.consume_key(Modifiers::NONE, Key::Insert) || i.consume_key(cmd, Key::I) {
+                acts.push(Action::InsertTask);
+            }
+            if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
+                acts.push(Action::Delete);
+            }
+            if i.consume_key(Modifiers::SHIFT, Key::F2) {
+                acts.push(Action::TaskInfo);
+            }
+            if i.consume_key(cmd, Key::Plus) || i.consume_key(cmd, Key::Equals) {
+                acts.push(Action::ZoomIn);
+            }
+            if i.consume_key(cmd, Key::Minus) {
+                acts.push(Action::ZoomOut);
+            }
+        });
+        if !editing && self.menu.is_none() && matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet) {
+            let (up, down, f2, enter) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowUp) && i.modifiers.is_none(),
+                    i.key_pressed(Key::ArrowDown) && i.modifiers.is_none(),
+                    i.key_pressed(Key::F2) && i.modifiers.is_none(),
+                    i.key_pressed(Key::Enter) && i.modifiers.is_none(),
+                )
+            });
+            let vis = self.visible_rows();
+            if up || down {
+                let cur = self.primary().and_then(|p| vis.iter().position(|&v| v == p));
+                let next = match cur {
+                    Some(c) if up => Some(c.saturating_sub(1)),
+                    Some(c) => Some(c + 1),
+                    None => Some(0),
+                };
+                match next {
+                    Some(k) if k < vis.len() => {
+                        let r = vis[k];
+                        self.sel = vec![r];
+                        self.anchor = Some(r);
+                        self.pending_scroll_to = Some(r);
+                    }
+                    Some(_) if down => {
+                        // move onto the blank row to add a task
+                        self.sel.clear();
+                        self.start_edit(self.proj.tasks.len(), Col::Name);
+                    }
+                    _ => {}
+                }
+            }
+            if f2 || enter {
+                if let Some(p) = self.primary() {
+                    self.start_edit(p, Col::Name);
+                }
+            }
+        }
+        self.actions.extend(acts);
+    }
+
+    fn update_title(&mut self, ctx: &Context) {
+        let t = format!("{}{} - PlanDeck", self.display_name(), if self.dirty { " •" } else { "" });
+        if t != self.last_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(t.clone()));
+            self.last_title = t;
+        }
+    }
+
+    fn handle_screenshot(&mut self, ctx: &Context) {
+        let Some(s) = &mut self.shot else { return };
+        s.frames += 1;
+        ctx.request_repaint();
+        if s.frames >= 120 && !s.requested {
+            s.requested = true;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));
+        }
+        let img = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None })
+        });
+        if let Some(img) = img {
+            let [w, h] = img.size;
+            let mut buf = Vec::with_capacity(w * h * 4);
+            for c in &img.pixels {
+                buf.extend_from_slice(&c.to_srgba_unmultiplied());
+            }
+            if let Some(parent) = s.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match image::RgbaImage::from_raw(w as u32, h as u32, buf) {
+                Some(im) => {
+                    if let Err(e) = im.save(&s.path) {
+                        eprintln!("screenshot save failed: {e}");
+                    } else {
+                        println!("saved screenshot to {}", s.path.display());
+                    }
+                }
+                None => eprintln!("screenshot buffer mismatch"),
+            }
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            std::process::exit(0);
+        }
+        if s.frames > 3000 {
+            eprintln!("screenshot timed out");
+            std::process::exit(2);
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
+        if let Some(p) = dropped.into_iter().next() {
+            self.actions.push(Action::OpenPath(p));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe glue
+// ---------------------------------------------------------------------------
+
+impl eframe::App for PlanApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_screenshot(&ctx);
+        self.handle_drops(&ctx);
+        self.keyboard(&ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
+        }
+
+        Panel::top("app_header")
+            .frame(Frame::NONE.fill(crate::modern::HDR_GREEN))
+            .exact_size(crate::modern::HEADER_BAR_H)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| self.app_header(ui));
+        Panel::left("rail")
+            .frame(Frame::NONE.fill(Color32::WHITE))
+            .exact_size(crate::modern::RAIL_W)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| self.rail(ui));
+        Panel::top("page_header")
+            .frame(Frame::NONE.fill(Color32::WHITE))
+            .exact_size(crate::modern::PAGE_H)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| self.page_header(ui));
+        if self.show_timeline && matches!(self.view, View::Gantt | View::Tracking | View::TaskSheet) {
+            Panel::top("timeline")
+                .frame(Frame::NONE.fill(Color32::WHITE))
+                .exact_size(66.0)
+                .resizable(false)
+                .show(ui, |ui| self.timeline(ui));
+        }
+        CentralPanel::default().frame(Frame::NONE.fill(Color32::WHITE)).show(ui, |ui| match self.view {
+            View::Grid => self.grid_view(ui),
+            View::Board => self.board_view(ui),
+            View::Gantt | View::Tracking | View::TaskSheet => self.task_view(ui),
+            View::Resources => self.resource_sheet(ui),
+            View::Network => self.network(ui),
+            View::Calendar => self.calendar_view(ui),
+        });
+        self.show_menu(&ctx);
+        self.toast(&ctx);
+
+        self.show_dialogs(&ctx);
+
+        let acts = std::mem::take(&mut self.actions);
+        for a in acts {
+            if a == Action::AssignResources {
+                if self.primary().is_some() {
+                    self.apply(Action::TaskInfo, &ctx);
+                    if let Some(Dialog::TaskInfo(st)) = &mut self.dialog {
+                        st.tab = 2;
+                    }
+                } else {
+                    self.status = "Select a task first, then pick its resources.".into();
+                }
+                continue;
+            }
+            self.apply(a, &ctx);
+        }
+        if self.allow_close && self.shot.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        self.update_title(&ctx);
+    }
+}

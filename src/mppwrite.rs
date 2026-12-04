@@ -1,0 +1,433 @@
+//! Saving back into a .mpp file.
+//!
+//! The .mpp format can't be written from scratch here, so saving works by taking the .mpp file
+//! the project was opened from and updating, in a copy of it, the values that were changed:
+//! task names, durations, start and finish dates, % complete, custom field values and notes,
+//! and people's names, initials and groups. Everything else in the file (views, calendars,
+//! baselines, settings) stays exactly as it was. Changes to the structure of the plan (adding,
+//! removing or moving tasks, links, assignments) can't be written this way; those are reported
+//! so the person can save in another format instead.
+
+use crate::model::*;
+use crate::mpp::{epoch, fixed_ranges, i32_at, parse_field_map, parse_props, u32_at, FIELD_MAP_RES, FIELD_MAP_TASK};
+use chrono::NaiveDateTime;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+
+// Task field ids (low 16 bits).
+const F_UID: u16 = 86;
+const F_CONSTRAINT_TYPE: u16 = 17;
+const F_CONSTRAINT_DATE: u16 = 18;
+const F_ACTUAL_DURATION: u16 = 28;
+const F_DURATION: u16 = 29;
+const F_REMAINING_DURATION: u16 = 31;
+const F_PERCENT: u16 = 32;
+const F_PERCENT_WORK: u16 = 33;
+const F_START: u16 = 35;
+const F_FINISH: u16 = 36;
+const F_EARLY_START: u16 = 37;
+const F_EARLY_FINISH: u16 = 38;
+const F_ACTUAL_START: u16 = 41;
+const F_ACTUAL_FINISH: u16 = 42;
+const F_NAME: u16 = 14;
+const F_NOTES: u16 = 15;
+const F_RES_NAME: u16 = 1;
+const F_RES_INITIALS: u16 = 2;
+const F_RES_GROUP: u16 = 3;
+
+/// What changed between the project as opened and as it is now, in words, for things that
+/// can't be written into the .mpp file. Empty when everything can be saved.
+pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
+    let mut out = vec![];
+    if base.tasks.len() != cur.tasks.len() || base.tasks.iter().zip(&cur.tasks).any(|(a, b)| a.uid != b.uid) {
+        out.push("tasks were added, removed or moved".into());
+    } else {
+        let mut lv = false;
+        let mut ln = false;
+        let mut asg = false;
+        let mut md = false;
+        let mut bl = false;
+        for (a, b) in base.tasks.iter().zip(&cur.tasks) {
+            lv |= a.level != b.level;
+            let key = |t: &Task| {
+                let mut v: Vec<(u32, i64, i64)> = t.preds.iter().map(|l| (l.pred, l.kind.to_ms(), l.lag)).collect();
+                v.sort();
+                v
+            };
+            ln |= key(a) != key(b);
+            let mut ra = a.resources.clone();
+            let mut rb = b.resources.clone();
+            ra.sort();
+            rb.sort();
+            asg |= ra != rb;
+            md |= a.mode != b.mode || a.milestone != b.milestone;
+            bl |= a.baseline != b.baseline;
+        }
+        if lv {
+            out.push("tasks were indented or outdented".into());
+        }
+        if ln {
+            out.push("task links were changed".into());
+        }
+        if asg {
+            out.push("people were assigned to or removed from tasks".into());
+        }
+        if md {
+            out.push("a task was switched between manual and automatic scheduling or made a milestone".into());
+        }
+        if bl {
+            out.push("the baseline was set or cleared".into());
+        }
+    }
+    if base.resources.len() != cur.resources.len() || base.resources.iter().zip(&cur.resources).any(|(a, b)| a.uid != b.uid) {
+        out.push("people were added or removed".into());
+    } else if base.resources.iter().zip(&cur.resources).any(|(a, b)| a.kind != b.kind || a.max_units != b.max_units || a.rate != b.rate || a.cost_per_use != b.cost_per_use) {
+        out.push("people's rates, type or availability were changed".into());
+    }
+    if base.holidays != cur.holidays {
+        out.push("working time or holidays were changed".into());
+    }
+    if base.custom_fields != cur.custom_fields {
+        out.push("custom columns were changed".into());
+    }
+    if base.manager != cur.manager || base.status_date != cur.status_date || base.currency != cur.currency {
+        out.push("project information (manager, status date or currency) was changed".into());
+    }
+    out
+}
+
+fn timestamp_bytes(d: Option<NaiveDateTime>) -> [u8; 4] {
+    match d {
+        None => [0xFF; 4],
+        Some(d) => {
+            let days = (d.date() - epoch().date()).num_days().clamp(1, 65534) as u16;
+            let tenths = (d.time().signed_duration_since(chrono::NaiveTime::MIN).num_seconds() / 6).clamp(0, 14399) as u16;
+            let mut b = [0u8; 4];
+            b[..2].copy_from_slice(&tenths.to_le_bytes());
+            b[2..].copy_from_slice(&days.to_le_bytes());
+            b
+        }
+    }
+}
+
+fn utf16_bytes(s: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    v.extend([0, 0]);
+    v
+}
+
+/// A small RTF document for a note.
+pub fn text_to_rtf(s: &str) -> Vec<u8> {
+    let mut body = String::new();
+    for ch in s.chars() {
+        match ch {
+            '\\' => body.push_str("\\\\"),
+            '{' => body.push_str("\\{"),
+            '}' => body.push_str("\\}"),
+            '\n' => body.push_str("\\par\r\n"),
+            '\r' => {}
+            c if (c as u32) < 128 => body.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    body.push_str(&format!("\\u{}?", *u as i16));
+                }
+            }
+        }
+    }
+    let mut v = format!("{{\\rtf1\\ansi\\ansicpg1252\\deff0{{\\fonttbl{{\\f0\\fnil\\fcharset0 Segoe UI;}}}}\r\n\\viewkind4\\uc1\\pard\\f0\\fs20 {}\\par\r\n}}\r\n", body).into_bytes();
+    v.push(0);
+    v
+}
+
+/// Variable data of one table: entries in VarMeta order, sorted by (uid, field).
+struct VarTable {
+    header: Vec<u8>,
+    entries: Vec<(i32, u32, u32)>, // uid, offset, type (with table prefix in the high word)
+    tail: Vec<u8>,
+    data: Vec<u8>,
+    prefix: u32,
+    changed: bool,
+}
+
+impl VarTable {
+    fn parse(meta: &[u8], data: &[u8], default_prefix: u32) -> Result<VarTable, String> {
+        if meta.len() < 24 || u32_at(meta, 0) != Some(0xFADFADBA) {
+            return Err("unexpected variable data layout".into());
+        }
+        let n = u32_at(meta, 8).unwrap_or(0) as usize;
+        if meta.len() < 24 + n * 12 {
+            return Err("unexpected variable data layout".into());
+        }
+        let mut entries = Vec::with_capacity(n);
+        for k in 0..n {
+            let e = 24 + k * 12;
+            entries.push((i32_at(meta, e).unwrap(), u32_at(meta, e + 4).unwrap(), u32_at(meta, e + 8).unwrap()));
+        }
+        let prefix = entries.first().map(|e| e.2 >> 16).filter(|p| *p != 0).unwrap_or(default_prefix);
+        Ok(VarTable { header: meta[..24].to_vec(), entries, tail: meta[24 + n * 12..].to_vec(), data: data.to_vec(), prefix, changed: false })
+    }
+
+    fn get(&self, uid: i32, field: u16) -> Option<&[u8]> {
+        let e = self.entries.iter().find(|e| e.0 == uid && (e.2 & 0xFFFF) as u16 == field)?;
+        let off = e.1 as usize;
+        let size = i32_at(&self.data, off)?.max(0) as usize;
+        self.data.get(off + 4..off + 4 + size)
+    }
+
+    /// Set (or with `None` remove) a value. New values are appended to the data.
+    fn set(&mut self, uid: i32, field: u16, value: Option<&[u8]>) {
+        if self.get(uid, field) == value {
+            return;
+        }
+        let pos = self.entries.iter().position(|e| e.0 == uid && (e.2 & 0xFFFF) as u16 == field);
+        match value {
+            None => {
+                if let Some(p) = pos {
+                    self.entries.remove(p);
+                    self.changed = true;
+                }
+            }
+            Some(v) => {
+                if self.data.len() % 2 == 1 {
+                    self.data.push(0);
+                }
+                let off = self.data.len() as u32;
+                self.data.extend((v.len() as i32).to_le_bytes());
+                self.data.extend(v);
+                match pos {
+                    Some(p) => self.entries[p].1 = off,
+                    None => {
+                        let at = self.entries.iter().position(|e| (e.0, e.2 & 0xFFFF) > (uid, field as u32)).unwrap_or(self.entries.len());
+                        self.entries.insert(at, (uid, off, (self.prefix << 16) | field as u32));
+                    }
+                }
+                self.changed = true;
+            }
+        }
+    }
+
+    fn meta_bytes(&self) -> Vec<u8> {
+        let mut m = self.header.clone();
+        m[8..12].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        m[20..24].copy_from_slice(&(self.data.len() as u32).to_le_bytes());
+        for (u, o, t) in &self.entries {
+            m.extend(u.to_le_bytes());
+            m.extend(o.to_le_bytes());
+            m.extend(t.to_le_bytes());
+        }
+        m.extend(&self.tail);
+        m
+    }
+}
+
+fn read_stream(f: &mut cfb::CompoundFile<std::fs::File>, path: &str) -> Result<Vec<u8>, String> {
+    let mut s = f.open_stream(path).map_err(|e| format!("Couldn't read part of the .mpp file ({path}): {e}"))?;
+    let mut v = vec![];
+    s.read_to_end(&mut v).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
+fn write_stream(f: &mut cfb::CompoundFile<std::fs::File>, path: &str, data: &[u8]) -> Result<(), String> {
+    let mut s = f.create_stream(path).map_err(|e| format!("Couldn't write the .mpp file: {e}"))?;
+    s.write_all(data).map_err(|e| format!("Couldn't write the .mpp file: {e}"))?;
+    Ok(())
+}
+
+/// Write `cur` into a copy of the .mpp file `src` (opened as `base`) at `out`.
+/// Returns how many tasks and people were updated.
+pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Result<(usize, usize), String> {
+    let problems = unsupported_changes(base, cur);
+    if !problems.is_empty() {
+        return Err(format!(
+            "These changes can't be written into a .mpp file: {}.\n\nSaving into .mpp keeps the original file and updates task names, durations, dates, % complete, custom columns, notes and people's names. Use \"Save as\" and pick PlanDeck or Project XML to keep everything (Project XML opens in desktop project apps).",
+            problems.join("; ")
+        ));
+    }
+    // Work on a copy next to the target, then move it into place.
+    let tmp = out.with_extension("mpp.saving");
+    std::fs::copy(src, &tmp).map_err(|e| format!("Couldn't copy the original .mpp file: {e}"))?;
+    let result = (|| -> Result<(usize, usize), String> {
+        let mut f = cfb::open_rw(&tmp).map_err(|e| format!("The original .mpp file can't be updated ({e})."))?;
+        let dir = f
+            .read_root_storage()
+            .find(|e| e.is_storage() && e.name().trim() == "114")
+            .map(|e| e.name().to_string())
+            .ok_or("Saving back into .mpp works for files from Project 2010 or later. Use \"Save as\" and pick Project XML instead.")?;
+        let p = |s: &str| format!("/{}/{}", dir, s);
+        let props = parse_props(&read_stream(&mut f, &p("Props"))?);
+        let task_fm = FIELD_MAP_TASK.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0B40)).unwrap_or_default();
+        let _res_fm = FIELD_MAP_RES.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0C40)).unwrap_or_default();
+        let off = |id: u16| task_fm.fixed.get(&id).and_then(|(blk, o)| if *blk == 0 { Some(*o) } else { None });
+        let uid_off = off(F_UID).ok_or("This .mpp file has a layout that can't be updated.")?;
+
+        // ---- tasks: fixed data ----
+        let fmeta = read_stream(&mut f, &p("TBkndTask/FixedMeta"))?;
+        let mut fdata = read_stream(&mut f, &p("TBkndTask/FixedData"))?;
+        let mut rec_at: HashMap<i32, (usize, usize)> = HashMap::new();
+        for (a, b) in fixed_ranges(&fmeta, &fdata) {
+            if b - a >= uid_off + 4 {
+                if let Some(u) = i32_at(&fdata, a + uid_off) {
+                    rec_at.entry(u).or_insert((a, b));
+                }
+            }
+        }
+        let mut tvar = VarTable::parse(&read_stream(&mut f, &p("TBkndTask/VarMeta"))?, &read_stream(&mut f, &p("TBkndTask/Var2Data"))?, 0x0B40)?;
+        let mut fixed_changed = false;
+        let mut tasks_changed = 0;
+        let put = |data: &mut Vec<u8>, rec: (usize, usize), field: u16, bytes: &[u8]| -> bool {
+            if let Some(o) = off(field) {
+                let at = rec.0 + o;
+                if at + bytes.len() <= rec.1 && data[at..at + bytes.len()] != *bytes {
+                    data[at..at + bytes.len()].copy_from_slice(bytes);
+                    return true;
+                }
+            }
+            false
+        };
+        for (a, b) in base.tasks.iter().zip(&cur.tasks) {
+            let uid = b.uid as i32;
+            let mut touched = false;
+            if a.name != b.name {
+                tvar.set(uid, F_NAME, Some(&utf16_bytes(&b.name)));
+                touched = true;
+            }
+            if a.notes != b.notes {
+                let v = if b.notes.trim().is_empty() { None } else { Some(text_to_rtf(&b.notes)) };
+                tvar.set(uid, F_NOTES, v.as_deref());
+                touched = true;
+            }
+            for (k, cf) in cur.custom_fields.iter().enumerate() {
+                let (va, vb) = (a.custom.get(k).cloned().unwrap_or_default(), b.custom.get(k).cloned().unwrap_or_default());
+                if va == vb || cf.field_id >> 16 != 0x0B40 {
+                    continue;
+                }
+                let field = (cf.field_id & 0xFFFF) as u16;
+                let bytes = if vb.trim().is_empty() {
+                    None
+                } else if cf.numeric {
+                    vb.trim().trim_end_matches('%').replace(',', ".").parse::<f64>().ok().map(|n| n.to_le_bytes().to_vec())
+                } else {
+                    Some(utf16_bytes(&vb))
+                };
+                tvar.set(uid, field, bytes.as_deref());
+                touched = true;
+            }
+            let (dur_ch, start_ch, fin_ch, pct_ch) = (a.duration != b.duration, a.start != b.start, a.finish != b.finish, a.percent != b.percent);
+            if dur_ch || start_ch || fin_ch || pct_ch {
+                if let Some(&rec) = rec_at.get(&uid) {
+                    let mut c = false;
+                    // write only what changed, so values the file computed itself stay as they were
+                    if dur_ch {
+                        let dur = (b.duration * 10).clamp(0, i32::MAX as i64) as i32;
+                        c |= put(&mut fdata, rec, F_DURATION, &dur.to_le_bytes());
+                    }
+                    if start_ch {
+                        c |= put(&mut fdata, rec, F_START, &timestamp_bytes(Some(b.start)));
+                        c |= put(&mut fdata, rec, F_EARLY_START, &timestamp_bytes(Some(b.start)));
+                        if !b.summary && b.mode == TaskMode::Auto {
+                            // keep the new start when the file is recalculated: "start no earlier than"
+                            c |= put(&mut fdata, rec, F_CONSTRAINT_TYPE, &4u16.to_le_bytes());
+                            c |= put(&mut fdata, rec, F_CONSTRAINT_DATE, &timestamp_bytes(Some(b.start)));
+                        }
+                    }
+                    if fin_ch {
+                        c |= put(&mut fdata, rec, F_FINISH, &timestamp_bytes(Some(b.finish)));
+                        c |= put(&mut fdata, rec, F_EARLY_FINISH, &timestamp_bytes(Some(b.finish)));
+                    }
+                    if pct_ch || dur_ch || start_ch || fin_ch {
+                        // progress fields follow the (possibly updated) values stored in the record
+                        let pct = b.percent.min(100) as i64;
+                        let dur = off(F_DURATION).and_then(|o| i32_at(&fdata, rec.0 + o)).unwrap_or(0).max(0) as i64;
+                        let st = off(F_START).and_then(|o| fdata.get(rec.0 + o..rec.0 + o + 4)).map(|s| [s[0], s[1], s[2], s[3]]).unwrap_or([0xFF; 4]);
+                        let fi = off(F_FINISH).and_then(|o| fdata.get(rec.0 + o..rec.0 + o + 4)).map(|s| [s[0], s[1], s[2], s[3]]).unwrap_or([0xFF; 4]);
+                        let actual = dur * pct / 100;
+                        if pct_ch {
+                            c |= put(&mut fdata, rec, F_PERCENT, &(pct as u16).to_le_bytes());
+                            c |= put(&mut fdata, rec, F_PERCENT_WORK, &(pct as u16).to_le_bytes());
+                        }
+                        c |= put(&mut fdata, rec, F_ACTUAL_DURATION, &(actual as i32).to_le_bytes());
+                        c |= put(&mut fdata, rec, F_REMAINING_DURATION, &((dur - actual) as i32).to_le_bytes());
+                        c |= put(&mut fdata, rec, F_ACTUAL_START, &if pct > 0 { st } else { [0xFF; 4] });
+                        c |= put(&mut fdata, rec, F_ACTUAL_FINISH, &if pct >= 100 { fi } else { [0xFF; 4] });
+                    }
+                    fixed_changed |= c;
+                    touched |= c;
+                }
+            }
+            if touched {
+                tasks_changed += 1;
+            }
+        }
+        if base.name != cur.name && !cur.name.trim().is_empty() {
+            tvar.set(0, F_NAME, Some(&utf16_bytes(&cur.name)));
+        }
+
+        // ---- people ----
+        let mut rvar = VarTable::parse(&read_stream(&mut f, &p("TBkndRsc/VarMeta"))?, &read_stream(&mut f, &p("TBkndRsc/Var2Data"))?, 0x0C40)?;
+        let mut res_changed = 0;
+        for (a, b) in base.resources.iter().zip(&cur.resources) {
+            let uid = b.uid as i32;
+            let mut touched = false;
+            for (field, va, vb) in [(F_RES_NAME, &a.name, &b.name), (F_RES_INITIALS, &a.initials, &b.initials), (F_RES_GROUP, &a.group, &b.group)] {
+                if va != vb {
+                    let v = if vb.is_empty() { None } else { Some(utf16_bytes(vb)) };
+                    rvar.set(uid, field, v.as_deref());
+                    touched = true;
+                }
+            }
+            if touched {
+                res_changed += 1;
+            }
+        }
+
+        if fixed_changed {
+            write_stream(&mut f, &p("TBkndTask/FixedData"), &fdata)?;
+        }
+        if tvar.changed {
+            write_stream(&mut f, &p("TBkndTask/Var2Data"), &tvar.data)?;
+            write_stream(&mut f, &p("TBkndTask/VarMeta"), &tvar.meta_bytes())?;
+        }
+        if rvar.changed {
+            write_stream(&mut f, &p("TBkndRsc/Var2Data"), &rvar.data)?;
+            write_stream(&mut f, &p("TBkndRsc/VarMeta"), &rvar.meta_bytes())?;
+        }
+        f.flush().map_err(|e| format!("Couldn't write the .mpp file: {e}"))?;
+        drop(f);
+
+        // ---- read it back to make sure the file is sound ----
+        let back = crate::mpp::read_mpp(&tmp).map_err(|e| format!("The updated file didn't read back correctly, so nothing was saved ({e})."))?;
+        let mismatch = back.tasks.len() != cur.tasks.len()
+            || back.tasks.iter().zip(&cur.tasks).any(|(x, y)| {
+                let cv = |p: &Project, t: &Task, f: &CustomField| {
+                    p.custom_fields.iter().position(|g| g.field_id == f.field_id).and_then(|k| t.custom.get(k)).map(|s| s.trim().to_string()).unwrap_or_default()
+                };
+                x.uid != y.uid
+                    || x.name != y.name
+                    || x.percent != y.percent
+                    || x.duration != y.duration
+                    || x.notes.trim() != y.notes.trim()
+                    || cur.custom_fields.iter().any(|f| cv(&back, x, f) != cv(cur, y, f))
+            })
+            || back.resources.iter().zip(&cur.resources).any(|(x, y)| x.name != y.name);
+        if mismatch {
+            return Err("The updated file didn't read back the same as the plan, so nothing was saved. Use \"Save as\" and pick Project XML instead.".into());
+        }
+        Ok((tasks_changed, res_changed))
+    })();
+    match result {
+        Ok(r) => {
+            std::fs::rename(&tmp, out).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("Couldn't save: {e}")
+            })?;
+            Ok(r)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+

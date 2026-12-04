@@ -1,0 +1,881 @@
+//! The Grid view (a clean task list with people, dependencies and due dates)
+//! and the Board view (task cards grouped by progress).
+
+use crate::app::*;
+use crate::gantt::scrollbar;
+use crate::model::*;
+use crate::modern::*;
+use chrono::{NaiveDate, NaiveDateTime};
+use egui::*;
+
+pub const G_ROW_H: f32 = 40.0;
+pub const G_HEAD_H: f32 = 44.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GCol {
+    Num,
+    Check,
+    Name,
+    Assigned,
+    Depends,
+    Duration,
+    Effort,
+    Remaining,
+    Start,
+    Finish,
+    Pct,
+    Custom(u8),
+}
+
+impl GCol {
+    pub fn key(self) -> String {
+        match self {
+            GCol::Num => "num".into(),
+            GCol::Check => "check".into(),
+            GCol::Name => "name".into(),
+            GCol::Assigned => "assigned".into(),
+            GCol::Depends => "depends".into(),
+            GCol::Duration => "duration".into(),
+            GCol::Effort => "effort".into(),
+            GCol::Remaining => "remaining".into(),
+            GCol::Start => "start".into(),
+            GCol::Finish => "finish".into(),
+            GCol::Pct => "pct".into(),
+            GCol::Custom(k) => format!("custom:{k}"),
+        }
+    }
+    pub fn from_key(s: &str) -> Option<GCol> {
+        Some(match s {
+            "assigned" => GCol::Assigned,
+            "depends" => GCol::Depends,
+            "duration" => GCol::Duration,
+            "effort" => GCol::Effort,
+            "remaining" => GCol::Remaining,
+            "start" => GCol::Start,
+            "finish" => GCol::Finish,
+            "pct" => GCol::Pct,
+            _ => GCol::Custom(s.strip_prefix("custom:")?.parse().ok()?),
+        })
+    }
+    pub fn movable(self) -> bool {
+        !matches!(self, GCol::Num | GCol::Check | GCol::Name)
+    }
+    fn right(self) -> bool {
+        matches!(self, GCol::Duration | GCol::Effort | GCol::Remaining | GCol::Pct | GCol::Custom(_))
+    }
+    fn width(self) -> f32 {
+        match self {
+            GCol::Num => 44.0,
+            GCol::Check => 40.0,
+            GCol::Name => 300.0,
+            GCol::Assigned => 180.0,
+            GCol::Depends => 180.0,
+            GCol::Duration => 92.0,
+            GCol::Effort => 104.0,
+            GCol::Remaining => 148.0,
+            GCol::Start => 112.0,
+            GCol::Finish => 122.0,
+            GCol::Pct => 118.0,
+            GCol::Custom(_) => 170.0,
+        }
+    }
+    fn edit_col(self) -> Option<Col> {
+        Some(match self {
+            GCol::Name => Col::Name,
+            GCol::Assigned => Col::Res,
+            GCol::Depends => Col::Pred,
+            GCol::Duration => Col::Duration,
+            GCol::Start => Col::Start,
+            GCol::Finish => Col::Finish,
+            GCol::Pct => Col::Pct,
+            GCol::Custom(k) => Col::Custom(k),
+            _ => return None,
+        })
+    }
+}
+
+pub fn us_date(d: NaiveDateTime) -> String {
+    d.format("%-m/%-d/%Y").to_string()
+}
+
+fn hours(h: f64) -> String {
+    if h <= 0.0 {
+        return String::new();
+    }
+    let s = if (h - h.round()).abs() < 0.05 { format!("{}", h.round() as i64) } else { format!("{:.1}", h) };
+    format!("{} {}", s, if s == "1" { "hour" } else { "hours" })
+}
+
+/// Due-date highlight: late (red), today or within a week (yellow).
+pub fn due_state(finish: NaiveDateTime, percent: u8, today: NaiveDate) -> Option<(Color32, bool)> {
+    if percent >= 100 {
+        return None;
+    }
+    let f = finish.date();
+    if f < today {
+        Some((PILL_LATE, false))
+    } else if f == today {
+        Some((PILL_SOON, true))
+    } else if (f - today).num_days() <= 7 {
+        Some((PILL_SOON, false))
+    } else {
+        None
+    }
+}
+
+impl PlanApp {
+    /// All movable columns (everything after the name) in the user's order, hidden ones included.
+    pub fn grid_movable_order(&self) -> Vec<GCol> {
+        let mut defaults = vec![
+            GCol::Assigned,
+            GCol::Depends,
+            GCol::Duration,
+            GCol::Effort,
+            GCol::Remaining,
+            GCol::Start,
+            GCol::Finish,
+            GCol::Pct,
+        ];
+        for k in 0..self.proj.custom_fields.len().min(255) {
+            defaults.push(GCol::Custom(k as u8));
+        }
+        let mut out: Vec<GCol> = vec![];
+        for key in &self.proj.grid_order {
+            if let Some(c) = self.col_from_key(key) {
+                if defaults.contains(&c) && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        for c in defaults {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    pub fn grid_col_hidden(&self, c: GCol) -> bool {
+        let key = self.col_key(c);
+        self.proj.grid_hidden.iter().any(|k| *k == key || GCol::from_key(k) == Some(c))
+    }
+
+    /// Key of a column for saving; custom columns are named so the setting fits any file with that column.
+    pub fn col_key(&self, c: GCol) -> String {
+        match c {
+            GCol::Custom(k) => match self.proj.custom_fields.get(k as usize) {
+                Some(f) => format!("custom:{}", f.name),
+                None => c.key(),
+            },
+            _ => c.key(),
+        }
+    }
+
+    pub fn col_from_key(&self, key: &str) -> Option<GCol> {
+        if let Some(name) = key.strip_prefix("custom:") {
+            if let Some(k) = self.proj.custom_fields.iter().position(|f| f.name == name) {
+                return Some(GCol::Custom(k as u8));
+            }
+        }
+        GCol::from_key(key)
+    }
+
+    /// Remember the column layout for every project (also kept in PlanDeck files).
+    fn remember_columns(&mut self) {
+        self.prefs.grid_order = self.proj.grid_order.clone();
+        self.prefs.grid_hidden = self.proj.grid_hidden.clone();
+        self.prefs.table_order = self.table_order.clone();
+        self.save_prefs();
+    }
+
+    pub fn grid_columns(&self) -> Vec<GCol> {
+        let mut v = vec![GCol::Num, GCol::Check, GCol::Name];
+        v.extend(self.grid_movable_order().into_iter().filter(|c| !self.grid_col_hidden(*c)));
+        v
+    }
+
+    /// Put column `c` at position `to` among the visible movable columns.
+    pub fn move_grid_column(&mut self, c: GCol, to: usize) {
+        let order = self.grid_movable_order();
+        let mut visible: Vec<GCol> = order.iter().copied().filter(|x| *x != c && !self.grid_col_hidden(*x)).collect();
+        let hidden: Vec<GCol> = order.iter().copied().filter(|x| *x != c && self.grid_col_hidden(*x)).collect();
+        let old = order.iter().copied().filter(|x| !self.grid_col_hidden(*x)).position(|x| x == c);
+        visible.insert(to.min(visible.len()), c);
+        visible.extend(hidden);
+        self.proj.grid_order = visible.iter().map(|x| self.col_key(*x)).collect();
+        self.remember_columns();
+        if old != Some(to) {
+            self.status = format!("Moved the \"{}\" column.", self.gcol_title(c));
+        }
+    }
+
+    pub fn show_grid_column(&mut self, c: GCol, show: bool) {
+        let key = self.col_key(c);
+        self.proj.grid_hidden.retain(|k| *k != key && GCol::from_key(k) != Some(c));
+        if !show {
+            self.proj.grid_hidden.push(key);
+            self.status = format!("Hid the \"{}\" column. Show it again from the settings (gear) menu.", self.gcol_title(c));
+        }
+        self.remember_columns();
+    }
+
+    pub fn gcol_title(&self, c: GCol) -> String {
+        match c {
+            GCol::Num | GCol::Check => String::new(),
+            GCol::Name => "Name".into(),
+            GCol::Assigned => "Assigned to".into(),
+            GCol::Depends => "Depends on (before)".into(),
+            GCol::Duration => "Duration".into(),
+            GCol::Effort => "Effort".into(),
+            GCol::Remaining => "Effort remaining".into(),
+            GCol::Start => "Start".into(),
+            GCol::Finish => "Finish".into(),
+            GCol::Pct => "% complete".into(),
+            GCol::Custom(k) => self.col_title(Col::Custom(k)),
+        }
+    }
+
+    pub fn grid_view(&mut self, ui: &mut Ui) {
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let sb_w = 10.0;
+        let area = Rect::from_min_max(pos2(full.left() + 14.0, full.top()), pos2(full.right() - sb_w - 2.0, full.bottom() - sb_w));
+        let cols = self.grid_columns();
+        let vis = self.visible_rows();
+        let n = self.proj.tasks.len();
+
+        // column geometry: number, check and name stay put; the rest scroll sideways
+        let frozen_fixed = GCol::Num.width() + GCol::Check.width();
+        let rest: f32 = cols.iter().filter(|c| !matches!(c, GCol::Num | GCol::Check | GCol::Name)).map(|c| c.width()).sum();
+        let name_w = (area.width() - frozen_fixed - rest).clamp(300.0, 460.0);
+        let frozen_right = area.left() + frozen_fixed + name_w;
+        let scroll_view = (area.right() - frozen_right).max(50.0);
+        let max_sx = (rest - scroll_view).max(0.0);
+
+        let body = Rect::from_min_max(pos2(area.left(), area.top() + G_HEAD_H), area.max);
+        let content_h = (vis.len() as f32 + 2.0) * G_ROW_H;
+
+        // scrolling
+        let ctx = ui.ctx().clone();
+        if let Some(hp) = ctx.pointer_hover_pos() {
+            if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() {
+                let (d, shift) = ctx.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+                if shift {
+                    self.grid_scroll_x -= d.y + d.x;
+                } else {
+                    self.grid_scroll_y -= d.y;
+                    self.grid_scroll_x -= d.x;
+                }
+            }
+        }
+        if let Some(r) = self.pending_scroll_to.take() {
+            if let Some(k) = vis.iter().position(|&v| v == r) {
+                let y = k as f32 * G_ROW_H;
+                if y < self.grid_scroll_y {
+                    self.grid_scroll_y = y;
+                } else if y + G_ROW_H > self.grid_scroll_y + body.height() {
+                    self.grid_scroll_y = y + G_ROW_H - body.height();
+                }
+            }
+        }
+        self.grid_scroll_y = self.grid_scroll_y.clamp(0.0, (content_h - body.height()).max(0.0));
+        self.grid_scroll_x = self.grid_scroll_x.clamp(0.0, max_sx);
+
+        let mut col_x: Vec<(GCol, f32, f32)> = vec![];
+        let mut x = area.left();
+        let mut sx = frozen_right - self.grid_scroll_x;
+        for &c in &cols {
+            match c {
+                GCol::Num | GCol::Check => {
+                    col_x.push((c, x, c.width()));
+                    x += c.width();
+                }
+                GCol::Name => {
+                    col_x.push((c, x, name_w));
+                    x += name_w;
+                }
+                _ => {
+                    col_x.push((c, sx, c.width()));
+                    sx += c.width();
+                }
+            }
+        }
+        let frozen_clip = Rect::from_min_max(pos2(area.left(), full.top()), pos2(frozen_right, area.bottom()));
+        let scroll_clip = Rect::from_min_max(pos2(frozen_right, full.top()), pos2(area.right(), area.bottom()));
+        let clip_for = |c: GCol| if matches!(c, GCol::Num | GCol::Check | GCol::Name) { frozen_clip } else { scroll_clip };
+
+        let painter = ui.painter_at(full);
+        painter.rect_filled(full, 0.0, Color32::WHITE);
+
+        // header
+        for &(c, cx, cw) in &col_x {
+            let title = self.gcol_title(c);
+            if title.is_empty() {
+                continue;
+            }
+            let hp = painter.with_clip_rect(Rect::from_min_max(pos2(cx, area.top()), pos2(cx + cw, area.top() + G_HEAD_H)).intersect(clip_for(c)));
+            let cy = area.top() + G_HEAD_H / 2.0;
+            let g = trunc(&hp, &title, rg(14.0), INK2, cw - 34.0);
+            let gw = g.size().x;
+            let tx = if c.right() { cx + cw - 16.0 - gw - 14.0 } else if c == GCol::Name { cx + 30.0 } else { cx + 8.0 };
+            put(&hp, pos2(tx, cy), g, INK2);
+            chevron_down(&hp, pos2(tx + gw + 10.0, cy + 1.0), 4.0, INK2);
+        }
+        painter.line_segment([pos2(area.left(), body.top()), pos2(area.right(), body.top())], Stroke::new(1.0, LINE));
+
+        // ---- moving columns: drag a header, or click it for a menu ----
+        let head_top = area.top();
+        for &(c, cx, cw) in &col_x {
+            if !c.movable() {
+                continue;
+            }
+            let hr = Rect::from_min_max(pos2(cx, head_top), pos2(cx + cw, head_top + G_HEAD_H)).intersect(scroll_clip);
+            if hr.width() < 4.0 {
+                continue;
+            }
+            let r = ui.interact(hr, Id::new(("grid_head", c.key())), Sense::click_and_drag());
+            if r.hovered() && self.col_drag.is_none() {
+                painter.with_clip_rect(hr).rect_filled(hr.shrink2(vec2(2.0, 6.0)), 3.0, Color32::from_black_alpha(8));
+                ctx.set_cursor_icon(CursorIcon::Grab);
+            }
+            if r.drag_started() {
+                self.col_drag = Some(c);
+                self.menu = None;
+            }
+            if r.clicked() {
+                self.toggle_menu(Menu::Column(c), pos2(cx, head_top + G_HEAD_H));
+            }
+        }
+        if let Some(dc) = self.col_drag {
+            let (ptr, released, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.any_released(), i.pointer.primary_down()));
+            let movable: Vec<(GCol, f32, f32)> = col_x.iter().copied().filter(|x| x.0.movable()).collect();
+            if let Some(pp) = ptr {
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+                let others: Vec<&(GCol, f32, f32)> = movable.iter().filter(|x| x.0 != dc).collect();
+                let target = others.iter().filter(|x| x.1 + x.2 / 2.0 < pp.x).count();
+                // insertion marker
+                let gap_x = if target == 0 { others.first().map(|x| x.1).unwrap_or(frozen_right) } else { others[target - 1].1 + others[target - 1].2 };
+                let gap_x = gap_x.clamp(frozen_right, area.right());
+                let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("col_drag")));
+                lp.line_segment([pos2(gap_x, head_top + 4.0), pos2(gap_x, area.bottom())], Stroke::new(2.0, HDR_GREEN));
+                let title = self.gcol_title(dc);
+                let g = lp.layout_no_wrap(title, rg(14.0), INK);
+                let ghost = Rect::from_min_size(pos2(pp.x - 20.0, head_top + 6.0), vec2(g.size().x + 24.0, G_HEAD_H - 12.0));
+                lp.rect_filled(ghost, 4.0, Color32::WHITE);
+                lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, HDR_GREEN), StrokeKind::Inside);
+                lp.galley(pos2(ghost.left() + 12.0, ghost.center().y - g.size().y / 2.0), g, INK);
+                // scroll sideways near the edges
+                if pp.x > area.right() - 40.0 {
+                    self.grid_scroll_x = (self.grid_scroll_x + 10.0).min(max_sx);
+                } else if pp.x < frozen_right + 30.0 {
+                    self.grid_scroll_x = (self.grid_scroll_x - 10.0).max(0.0);
+                }
+                ctx.request_repaint();
+                if released || !down {
+                    self.actions.push(Action::MoveColumn(dc, target));
+                    self.col_drag = None;
+                }
+            } else if released || !down {
+                self.col_drag = None;
+            }
+        }
+
+        // rows
+        let bp = painter.with_clip_rect(body);
+        let hover = ctx.pointer_hover_pos().filter(|p| body.contains(*p) && self.menu.is_none());
+        let first = (self.grid_scroll_y / G_ROW_H).floor().max(0.0) as usize;
+        let count = (body.height() / G_ROW_H).ceil() as usize + 2;
+        let roll = self.proj.rollup_cost_work();
+        let today = self.today;
+        let editing_row = self.edit.as_ref().filter(|e| !e.resource).map(|e| e.row);
+        for k in first..(first + count).min(vis.len() + 1) {
+            let y = body.top() + k as f32 * G_ROW_H - self.grid_scroll_y;
+            let row = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + G_ROW_H));
+            if k == vis.len() {
+                // "add new task" row
+                let hovered = hover.map(|p| row.contains(p)).unwrap_or(false);
+                if hovered {
+                    bp.rect_filled(row, 0.0, HOVER);
+                }
+                if editing_row != Some(n) {
+                    let x0 = area.left() + frozen_fixed + 30.0;
+                    let c = pos2(x0 - 16.0, row.center().y);
+                    bp.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(1.4, ACCENT));
+                    bp.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], Stroke::new(1.4, ACCENT));
+                    bp.text(pos2(x0, row.center().y), Align2::LEFT_CENTER, "Add new task", rg(14.5), INK2);
+                }
+                continue;
+            }
+            let i = vis[k];
+            let t = &self.proj.tasks[i];
+            let selected = self.sel.contains(&i);
+            let hovered = hover.map(|p| row.contains(p)).unwrap_or(false);
+            if selected && self.sel.len() > 1 {
+                bp.rect_filled(row, 0.0, Color32::from_rgb(243, 249, 243));
+            } else if hovered {
+                bp.rect_filled(row, 0.0, HOVER);
+            }
+            bp.line_segment([pos2(area.left(), row.bottom()), pos2(area.right(), row.bottom())], Stroke::new(1.0, LINE));
+            let done = t.percent >= 100;
+            let bold = t.summary;
+            let font = |s: f32| if bold { sb(s) } else { rg(s) };
+            for &(c, cx, cw) in &col_x {
+                let cell = Rect::from_min_max(pos2(cx, y), pos2(cx + cw, y + G_ROW_H));
+                let p = bp.with_clip_rect(cell.intersect(clip_for(c)).intersect(body));
+                let cy = cell.center().y;
+                let right_text = |text: &str, f: FontId| {
+                    if !text.is_empty() {
+                        let g = trunc(&p, text, f, INK, cw - 20.0);
+                        let w = g.size().x;
+                        put(&p, pos2(cell.right() - 16.0 - w, cy), g, INK);
+                    }
+                };
+                match c {
+                    GCol::Num => {
+                        p.text(pos2(cell.center().x, cy), Align2::CENTER_CENTER, (i + 1).to_string(), rg(14.0), INK);
+                    }
+                    GCol::Check => {
+                        let cc = pos2(cell.center().x, cy);
+                        if done {
+                            p.circle_filled(cc, 9.5, ACCENT);
+                            check_mark(&p, cc, 4.5, Stroke::new(1.8, Color32::WHITE));
+                        } else {
+                            let ch = hover.map(|h| h.distance(cc) < 11.0).unwrap_or(false);
+                            p.circle_stroke(cc, 9.0, Stroke::new(1.2, INK));
+                            if ch {
+                                check_mark(&p, cc, 4.0, Stroke::new(1.3, INK2));
+                            }
+                        }
+                    }
+                    GCol::Name => {
+                        let indent = (t.level as f32 - 1.0) * 22.0;
+                        let x0 = cell.left() + 8.0 + indent;
+                        let is_parent = i + 1 < n && self.proj.tasks[i + 1].level > t.level;
+                        if is_parent {
+                            if t.collapsed {
+                                chevron_right(&p, pos2(x0 + 6.0, cy), 5.0, INK);
+                            } else {
+                                chevron_down(&p, pos2(x0 + 6.0, cy), 5.5, INK);
+                            }
+                        }
+                        let tx = x0 + 22.0;
+                        let selected_one = selected && self.sel.len() == 1;
+                        let reserve = if selected_one { 64.0 } else { 12.0 };
+                        let col = if done && !t.summary { INK2 } else { INK };
+                        if editing_row != Some(i) || self.edit.as_ref().map(|e| e.col != Col::Name).unwrap_or(true) {
+                            let g = trunc(&p, &t.name, font(15.0), col, cell.right() - tx - reserve);
+                            let gw = g.size().x;
+                            put(&p, pos2(tx, cy), g, col);
+                            if done && !t.summary {
+                                p.line_segment([pos2(tx, cy + 1.0), pos2(tx + gw, cy + 1.0)], Stroke::new(1.0, INK2));
+                            }
+                            if t.is_milestone() {
+                                let dx = tx + gw + 10.0;
+                                let r = 4.5;
+                                p.add(Shape::convex_polygon(
+                                    vec![pos2(dx, cy - r), pos2(dx + r, cy), pos2(dx, cy + r), pos2(dx - r, cy)],
+                                    INK2,
+                                    Stroke::NONE,
+                                ));
+                            }
+                        }
+                        if selected_one {
+                            let br = Rect::from_min_max(pos2(cell.left() + 2.0, y + 1.0), pos2(cell.right() - 2.0, y + G_ROW_H - 1.0));
+                            p.rect_stroke(br, 0.0, Stroke::new(1.5, HDR_GREEN), StrokeKind::Inside);
+                            let ic = pos2(cell.right() - 46.0, cy);
+                            p.circle_stroke(ic, 8.0, Stroke::new(1.2, ACCENT));
+                            p.text(ic + vec2(0.0, 0.5), Align2::CENTER_CENTER, "i", sb(11.0), ACCENT);
+                            let dc = pos2(cell.right() - 18.0, cy);
+                            for d in [-5.0, 0.0, 5.0] {
+                                p.circle_filled(dc + vec2(0.0, d), 1.4, INK);
+                            }
+                        } else if !t.notes.trim().is_empty() {
+                            p.text(pos2(cell.right() - 14.0, cy), Align2::CENTER_CENTER, "📝", rg(12.0), INK3);
+                        }
+                    }
+                    GCol::Assigned => {
+                        let names: Vec<String> = t.resources.iter().filter_map(|u| self.proj.resources.iter().find(|r| r.uid == *u)).map(|r| r.name.clone()).collect();
+                        let mut ax = cell.left() + 8.0 + 13.0;
+                        if names.len() == 1 {
+                            avatar(&p, pos2(ax, cy), 13.0, &names[0]);
+                            let g = trunc(&p, &names[0], rg(15.0), INK, cw - 52.0);
+                            put(&p, pos2(ax + 21.0, cy), g, INK);
+                        } else {
+                            let fit = (((cw - 16.0) / 32.0).floor() as usize).max(1);
+                            let shown = if names.len() > fit { fit - 1 } else { names.len() };
+                            for nm in names.iter().take(shown) {
+                                avatar(&p, pos2(ax, cy), 13.0, nm);
+                                ax += 32.0;
+                            }
+                            if names.len() > shown {
+                                p.circle_filled(pos2(ax, cy), 13.0, CHIP);
+                                p.text(pos2(ax, cy), Align2::CENTER_CENTER, format!("+{}", names.len() - shown), sb(11.0), INK);
+                            }
+                        }
+                    }
+                    GCol::Depends => {
+                        let mut dx = cell.left() + 8.0;
+                        let ids: Vec<usize> = t.preds.iter().filter_map(|l| self.proj.index_of_uid(l.pred)).map(|r| r + 1).collect();
+                        for (m, id) in ids.iter().enumerate() {
+                            let label = id.to_string();
+                            let g = p.layout_no_wrap(label, rg(14.0), INK);
+                            let w = (g.size().x + 16.0).max(28.0);
+                            if dx + w > cell.right() - 6.0 {
+                                let more = ids.len() - m;
+                                p.text(pos2(dx + 2.0, cy), Align2::LEFT_CENTER, format!("+{more}"), rg(13.0), INK2);
+                                break;
+                            }
+                            let chip = Rect::from_min_size(pos2(dx, cy - 14.0), vec2(w, 28.0));
+                            p.rect_filled(chip, 2.0, CHIP);
+                            p.galley(pos2(chip.center().x - g.size().x / 2.0, cy - g.size().y / 2.0), g, INK);
+                            dx += w + 6.0;
+                        }
+                    }
+                    GCol::Duration => right_text(&fmt_duration(t.duration), font(15.0)),
+                    GCol::Effort => right_text(&hours(roll[i].1), font(15.0)),
+                    GCol::Remaining => {
+                        let rem = roll[i].1 * (100.0 - t.percent as f64) / 100.0;
+                        right_text(&hours(rem), font(15.0));
+                    }
+                    GCol::Start => {
+                        p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, us_date(t.start), font(15.0), INK);
+                    }
+                    GCol::Finish => {
+                        let label = us_date(t.finish);
+                        match due_state(t.finish, t.percent, today) {
+                            Some((fill, is_today)) => {
+                                let text = if is_today { "Today".to_string() } else { label };
+                                let g = p.layout_no_wrap(text, font(15.0), INK);
+                                let pr = Rect::from_min_size(pos2(cell.left() + 2.0, cy - 14.0), vec2(g.size().x + 20.0, 28.0));
+                                p.rect_filled(pr, 14.0, fill);
+                                p.galley(pos2(pr.left() + 10.0, cy - g.size().y / 2.0), g, INK);
+                            }
+                            None => {
+                                p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, label, font(15.0), INK);
+                            }
+                        }
+                    }
+                    GCol::Pct => right_text(&format!("{}%", t.percent), font(15.0)),
+                    GCol::Custom(kk) => {
+                        let v = self.proj.custom_value(i, kk as usize).to_string();
+                        right_text(&v, font(15.0));
+                    }
+                }
+            }
+        }
+        // a thin divider where the side-scrolling columns start
+        if max_sx > 0.0 && self.grid_scroll_x > 0.0 {
+            painter.line_segment([pos2(frozen_right, area.top()), pos2(frozen_right, area.bottom())], Stroke::new(1.0, LINE));
+        }
+
+        // ---- interaction ----
+        let resp = ui.interact(body, ui.id().with("grid_body"), Sense::click_and_drag());
+        let scroll_y = self.grid_scroll_y;
+        let locate = |pos: Pos2| -> (usize, Option<(GCol, f32, f32)>) {
+            let k = ((pos.y - body.top() + scroll_y) / G_ROW_H).floor().max(0.0) as usize;
+            let hit = col_x.iter().copied().find(|(c, cx, cw)| pos.x >= *cx && pos.x < cx + cw && clip_for(*c).contains(pos));
+            (k, hit)
+        };
+        let mods = ui.input(|i| i.modifiers);
+        if resp.clicked() || resp.secondary_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (k, hit) = locate(pos);
+                if k < vis.len() {
+                    let i = vis[k];
+                    let t = &self.proj.tasks[i];
+                    let is_parent = i + 1 < n && self.proj.tasks[i + 1].level > t.level;
+                    let single_sel = self.sel.len() == 1 && self.sel[0] == i;
+                    match hit {
+                        Some((GCol::Check, _, _)) if resp.clicked() => {
+                            self.sel = vec![i];
+                            self.anchor = Some(i);
+                            let target = if t.percent >= 100 { 0 } else { 100 };
+                            self.actions.push(Action::Percent(target));
+                        }
+                        Some((GCol::Name, cx, cw)) if resp.clicked() && is_parent && {
+                            let x0 = cx + 8.0 + (t.level as f32 - 1.0) * 22.0;
+                            pos.x >= x0 - 4.0 && pos.x <= x0 + 18.0
+                        } => {
+                            let _ = cw;
+                            self.proj.tasks[i].collapsed = !self.proj.tasks[i].collapsed;
+                        }
+                        Some((GCol::Name, cx, cw)) if resp.clicked() && single_sel && pos.x >= cx + cw - 56.0 => {
+                            if pos.x >= cx + cw - 30.0 {
+                                self.toggle_menu(Menu::Row(i), pos2(cx + cw - 30.0, body.top() + (k as f32 + 1.0) * G_ROW_H - scroll_y));
+                            } else {
+                                self.actions.push(Action::TaskInfo);
+                            }
+                        }
+                        _ if resp.secondary_clicked() => {
+                            if !self.sel.contains(&i) {
+                                self.sel = vec![i];
+                                self.anchor = Some(i);
+                            }
+                            self.menu = Some((Menu::Row(i), pos));
+                        }
+                        _ => {
+                            if mods.shift {
+                                let a = self.anchor.and_then(|a| vis.iter().position(|&v| v == a)).unwrap_or(k);
+                                let (lo, hi) = (a.min(k), a.max(k));
+                                self.sel = vis[lo..=hi].to_vec();
+                            } else if mods.command {
+                                if let Some(p) = self.sel.iter().position(|&s| s == i) {
+                                    self.sel.remove(p);
+                                } else {
+                                    self.sel.push(i);
+                                }
+                                self.anchor = Some(i);
+                            } else {
+                                self.sel = vec![i];
+                                self.anchor = Some(i);
+                                if single_sel {
+                                    if let Some(col) = hit.and_then(|h| h.0.edit_col()) {
+                                        self.start_edit(i, col);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if k == vis.len() && resp.clicked() {
+                    self.sel.clear();
+                    self.start_edit(n, Col::Name);
+                } else {
+                    self.sel.clear();
+                }
+            }
+        }
+        if resp.double_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (k, hit) = locate(pos);
+                if k < vis.len() {
+                    let i = vis[k];
+                    match hit.and_then(|h| h.0.edit_col()) {
+                        Some(c) => self.start_edit(i, c),
+                        None => {
+                            self.sel = vec![i];
+                            self.actions.push(Action::TaskInfo);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- cell editor ----
+        if let Some(e) = self.edit.clone() {
+            if !e.resource {
+                let k = if e.row >= n { Some(vis.len()) } else { vis.iter().position(|&v| v == e.row) };
+                let gc = cols.iter().copied().find(|c| c.edit_col() == Some(e.col));
+                match (k, gc.and_then(|g| col_x.iter().find(|c| c.0 == g).copied())) {
+                    (Some(k), Some((g, cx, cw))) => {
+                        let y = body.top() + k as f32 * G_ROW_H - self.grid_scroll_y;
+                        let mut cell = Rect::from_min_size(pos2(cx, y + 3.0), vec2(cw, G_ROW_H - 6.0));
+                        if g == GCol::Name {
+                            let lvl = if e.row < n { self.proj.tasks[e.row].level } else { 1 };
+                            cell.min.x += 8.0 + (lvl as f32 - 1.0) * 22.0 + 16.0;
+                        }
+                        let cell = cell.intersect(clip_for(g));
+                        if cell.width() > 20.0 {
+                            self.run_cell_editor(ui, cell, e, 15.0);
+                        } else {
+                            self.edit = None;
+                        }
+                    }
+                    _ => self.edit = None,
+                }
+            }
+        }
+
+        // ---- scrollbars ----
+        let vr = Rect::from_min_max(pos2(full.right() - sb_w, body.top()), pos2(full.right(), area.bottom()));
+        self.grid_scroll_y = scrollbar(ui, vr, true, self.grid_scroll_y, content_h, body.height(), "grid_v");
+        if max_sx > 0.0 {
+            let hr = Rect::from_min_max(pos2(frozen_right, area.bottom()), pos2(area.right(), full.bottom()));
+            self.grid_scroll_x = scrollbar(ui, hr, false, self.grid_scroll_x, rest, scroll_view, "grid_h");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Board
+    // -----------------------------------------------------------------------
+
+    pub fn board_view(&mut self, ui: &mut Ui) {
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let p = ui.painter_at(full);
+        p.rect_filled(full, 0.0, Color32::from_rgb(250, 249, 248));
+        let n = self.proj.tasks.len();
+        // leaf tasks grouped by progress
+        let mut groups: [Vec<usize>; 3] = [vec![], vec![], vec![]];
+        for (i, t) in self.proj.tasks.iter().enumerate() {
+            if t.summary {
+                continue;
+            }
+            let g = if t.percent >= 100 { 2 } else if t.percent > 0 { 1 } else { 0 };
+            groups[g].push(i);
+        }
+        let titles = ["Not started", "In progress", "Completed"];
+        let col_w = 320.0;
+        let gap = 20.0;
+        let left = full.left() + 30.0;
+        let top = full.top() + 8.0;
+        let card_h = 112.0;
+        let max_len = groups.iter().map(|g| g.len()).max().unwrap_or(0) as f32;
+        let content_h = 52.0 + max_len * (card_h + 10.0) + 20.0;
+        let view_h = full.height() - 8.0;
+        let ctx = ui.ctx().clone();
+        if let Some(hp) = ctx.pointer_hover_pos() {
+            if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() {
+                self.board_scroll -= ctx.input(|i| i.smooth_scroll_delta.y);
+            }
+        }
+        self.board_scroll = self.board_scroll.clamp(0.0, (content_h - view_h).max(0.0));
+        let parents = self.parent_names();
+        let pointer = ctx.pointer_interact_pos();
+        let released = ctx.input(|i| i.pointer.any_released());
+        let mut drop_target: Option<usize> = None;
+        for (g, items) in groups.iter().enumerate() {
+            let cx = left + g as f32 * (col_w + gap);
+            let colr = Rect::from_min_max(pos2(cx, top), pos2(cx + col_w, full.bottom()));
+            if let (Some(_), Some(pp)) = (self.board_drag, pointer) {
+                if colr.contains(pp) {
+                    drop_target = Some(g);
+                    p.rect_filled(colr, 6.0, Color32::from_rgb(237, 244, 236));
+                }
+            }
+            p.text(pos2(cx + 4.0, top + 20.0), Align2::LEFT_CENTER, titles[g], sb(16.0), INK);
+            p.text(pos2(cx + col_w - 4.0, top + 20.0), Align2::RIGHT_CENTER, items.len().to_string(), rg(14.0), INK2);
+            let cp = p.with_clip_rect(Rect::from_min_max(pos2(cx - 4.0, top + 40.0), pos2(cx + col_w + 4.0, full.bottom())));
+            for (m, &i) in items.iter().enumerate() {
+                let y = top + 48.0 + m as f32 * (card_h + 10.0) - self.board_scroll;
+                if y > full.bottom() || y + card_h < top + 40.0 {
+                    continue;
+                }
+                let card = Rect::from_min_size(pos2(cx, y), vec2(col_w, card_h));
+                let t = &self.proj.tasks[i];
+                let selected = self.sel.contains(&i);
+                let dragging = self.board_drag == Some(i);
+                cp.rect_filled(card.translate(vec2(0.0, 1.5)), 4.0, Color32::from_black_alpha(14));
+                cp.rect_filled(card, 4.0, if dragging { Color32::from_rgb(244, 250, 243) } else { Color32::WHITE });
+                cp.rect_stroke(card, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { HDR_GREEN } else { Color32::from_rgb(225, 223, 221) }), StrokeKind::Inside);
+                // progress circle + name
+                let cc = pos2(card.left() + 22.0, card.top() + 24.0);
+                if t.percent >= 100 {
+                    cp.circle_filled(cc, 9.0, ACCENT);
+                    check_mark(&cp, cc, 4.3, Stroke::new(1.7, Color32::WHITE));
+                } else {
+                    cp.circle_stroke(cc, 8.5, Stroke::new(1.2, INK));
+                }
+                let col = if t.percent >= 100 { INK2 } else { INK };
+                let g = trunc(&cp, &t.name, rg(15.0), col, col_w - 54.0);
+                let gw = put(&cp, pos2(card.left() + 40.0, cc.y), g, col);
+                if t.percent >= 100 {
+                    cp.line_segment([pos2(card.left() + 40.0, cc.y + 1.0), pos2(card.left() + 40.0 + gw, cc.y + 1.0)], Stroke::new(1.0, INK2));
+                }
+                if let Some(pn) = parents.get(i).and_then(|x| x.as_ref()) {
+                    let g = trunc(&cp, pn, rg(13.0), INK2, col_w - 54.0);
+                    put(&cp, pos2(card.left() + 40.0, card.top() + 46.0), g, INK2);
+                }
+                // progress bar
+                let bar = Rect::from_min_size(pos2(card.left() + 40.0, card.top() + 62.0), vec2(col_w - 60.0, 4.0));
+                cp.rect_filled(bar, 2.0, LINE);
+                cp.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * t.percent as f32 / 100.0, 4.0)), 2.0, ACCENT);
+                // due date and people
+                let by = card.bottom() - 22.0;
+                let label = us_date(t.finish);
+                match due_state(t.finish, t.percent, self.today) {
+                    Some((fill, is_today)) => {
+                        let text = if is_today { "Today".to_string() } else { label };
+                        let g = cp.layout_no_wrap(text, rg(13.0), INK);
+                        let pr = Rect::from_min_size(pos2(card.left() + 34.0, by - 11.0), vec2(g.size().x + 16.0, 22.0));
+                        cp.rect_filled(pr, 11.0, fill);
+                        cp.galley(pos2(pr.left() + 8.0, by - g.size().y / 2.0), g, INK);
+                    }
+                    None => {
+                        cp.text(pos2(card.left() + 40.0, by), Align2::LEFT_CENTER, label, rg(13.0), INK2);
+                    }
+                }
+                let mut ax = card.right() - 22.0;
+                for u in t.resources.iter().rev().take(4) {
+                    if let Some(r) = self.proj.resources.iter().find(|r| r.uid == *u) {
+                        avatar(&cp, pos2(ax, by), 12.0, &r.name);
+                        ax -= 28.0;
+                    }
+                }
+                let resp = ui.interact(card.intersect(Rect::from_min_max(pos2(cx - 4.0, top + 40.0), full.max)), Id::new(("card", i)), Sense::click_and_drag());
+                if resp.clicked() {
+                    if (pointer.map(|pp| pp.distance(cc) < 12.0)).unwrap_or(false) {
+                        self.sel = vec![i];
+                        self.actions.push(Action::Percent(if t.percent >= 100 { 0 } else { 100 }));
+                    } else {
+                        self.sel = vec![i];
+                        self.anchor = Some(i);
+                    }
+                }
+                if resp.double_clicked() {
+                    self.sel = vec![i];
+                    self.actions.push(Action::TaskInfo);
+                }
+                if resp.secondary_clicked() {
+                    self.sel = vec![i];
+                    if let Some(pp) = pointer {
+                        self.menu = Some((Menu::Row(i), pp));
+                    }
+                }
+                if resp.drag_started() {
+                    self.board_drag = Some(i);
+                    self.sel = vec![i];
+                }
+            }
+        }
+        if let Some(i) = self.board_drag {
+            if let Some(pp) = pointer {
+                if i < n {
+                    let ghost = Rect::from_min_size(pp - vec2(40.0, 20.0), vec2(240.0, 40.0));
+                    let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("card_ghost")));
+                    lp.rect_filled(ghost, 4.0, Color32::WHITE);
+                    lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, HDR_GREEN), StrokeKind::Inside);
+                    let g = trunc(&lp, &self.proj.tasks[i].name, rg(14.0), INK, 220.0);
+                    put(&lp, pos2(ghost.left() + 10.0, ghost.center().y), g, INK);
+                }
+            }
+            if released {
+                if let Some(g) = drop_target {
+                    let cur = self.proj.tasks.get(i).map(|t| t.percent).unwrap_or(0);
+                    let target = match g {
+                        0 => 0,
+                        1 => {
+                            if cur > 0 && cur < 100 {
+                                cur
+                            } else {
+                                50
+                            }
+                        }
+                        _ => 100,
+                    };
+                    if target != cur {
+                        self.sel = vec![i];
+                        self.actions.push(Action::Percent(target));
+                    }
+                }
+                self.board_drag = None;
+            }
+        }
+        if groups.iter().all(|g| g.is_empty()) {
+            p.text(full.center(), Align2::CENTER_CENTER, "No tasks yet. Add tasks in the Grid view.", rg(15.0), INK2);
+        }
+    }
+
+    /// Name of each task's parent summary (for board cards).
+    fn parent_names(&self) -> Vec<Option<String>> {
+        let mut stack: Vec<(u32, String)> = vec![];
+        let mut out = vec![];
+        for t in &self.proj.tasks {
+            while stack.last().map(|(l, _)| *l >= t.level).unwrap_or(false) {
+                stack.pop();
+            }
+            out.push(stack.last().map(|(_, n)| n.clone()));
+            stack.push((t.level, t.name.clone()));
+        }
+        out
+    }
+}
