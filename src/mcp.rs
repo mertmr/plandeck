@@ -1,0 +1,392 @@
+//! `plandeck mcp`: a Model Context Protocol server over stdio, so AI assistants can read and
+//! change Microsoft Project files through PlanDeck. Messages are JSON-RPC 2.0, one per line.
+//!
+//! Plans are opened on first use and kept in memory; changes are written only by `save_plan`,
+//! which updates a .mpp file in place (keeping what PlanDeck doesn't show) or saves a copy.
+
+use crate::cli;
+use crate::model::Project;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+const PROTOCOL: &str = "2025-06-18";
+
+/// An open plan: as it is now, and as it was read (for saving back into the .mpp file).
+struct Open {
+    plan: Project,
+    read: Project,
+    changed: bool,
+}
+
+#[derive(Default)]
+pub struct Server {
+    plans: HashMap<PathBuf, Open>,
+}
+
+pub fn serve() -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut server = Server::default();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => server.handle(&msg),
+            Err(e) => Some(
+                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}}),
+            ),
+        };
+        if let Some(r) = reply {
+            writeln!(out, "{}", serde_json::to_string(&r).unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
+    json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": props, "required": required}})
+}
+
+fn path_prop() -> Value {
+    json!({"type": "string", "description": "Path of the plan file (.mpp, .mpt, .xml, .mpx or .plandeck)"})
+}
+
+fn task_prop() -> Value {
+    json!({"type": "string", "description": "The task: its ID (row number, e.g. \"12\"), \"uid:34\", or its name"})
+}
+
+pub fn tools() -> Value {
+    json!([
+        tool("open_plan", "Open a Microsoft Project (.mpp) or other plan file and describe it: dates, progress, health, people and what needs attention.", json!({"path": path_prop()}), &["path"]),
+        tool("list_tasks", "List the plan's tasks with ID, UID, outline, dates, duration, % complete, people, links, critical path and slack. Optionally only tasks whose name contains `search`, or only unfinished ones.", json!({"path": path_prop(), "search": {"type": "string"}, "open_only": {"type": "boolean"}}), &["path"]),
+        tool("get_task", "Everything about one task, including a plain-words explanation of what decides its dates.", json!({"path": path_prop(), "task": task_prop()}), &["path", "task"]),
+        tool(
+            "update_task",
+            "Change a task. Fields (all optional, as text): name, duration (\"3d\", \"2w\", \"4h\"), percent (0-100), start (date), deadline (date or \"none\"), notes, people (\"Ana, Sam[50%]\"), after (comma-separated tasks it comes after), best and worst (best/worst case in days, used by the forecast), or a custom column's name. The plan is rescheduled; call save_plan to write it.",
+            json!({"path": path_prop(), "task": task_prop(), "fields": {"type": "object", "additionalProperties": {"type": "string"}}}),
+            &["path", "task", "fields"]
+        ),
+        tool(
+            "add_task",
+            "Add a task typed as a sentence, e.g. \"Bake cake 2 days after Buy flour @Sam\" (length, links and people are understood; a plain name is left alone). Optionally as a subtask of `under`. Call save_plan to write it.",
+            json!({"path": path_prop(), "sentence": {"type": "string"}, "under": task_prop()}),
+            &["path", "sentence"]
+        ),
+        tool("delete_task", "Delete a task (and its subtasks). Call save_plan to write it.", json!({"path": path_prop(), "task": task_prop()}), &["path", "task"]),
+        tool(
+            "save_plan",
+            "Write the plan's changes. Without `to` the file is updated in place (a .mpp keeps everything PlanDeck doesn't show, and the original is kept as a backup the first time); with `to` a copy is saved in the format its extension says (.mpp, .xml, .mpx, .csv, .plandeck).",
+            json!({"path": path_prop(), "to": {"type": "string"}}),
+            &["path"]
+        ),
+        tool("compare_plans", "What changed between two versions of a plan: tasks added, removed and changed (field by field), people, and how far the finish moved.", json!({"older": path_prop(), "newer": path_prop()}), &["older", "newer"]),
+        tool(
+            "forecast",
+            "Odds of finishing on time (Monte Carlo): chance of meeting the planned finish, the 50/80/95% finish dates, chances of meeting each deadline and the tasks that drive the risk. Tasks without their own best/worst case get the `spread`.",
+            json!({"path": path_prop(), "runs": {"type": "integer", "minimum": 10, "maximum": 20000}, "spread": {"type": "string", "enum": ["exact", "some", "lots"]}}),
+            &["path"]
+        ),
+        tool(
+            "status_report",
+            "A status report in plain words: health, progress, finish date, what was done and what slipped since an earlier version (`since`, or the version from about a week ago that PlanDeck kept), what needs attention and what's coming up. With `pdf` it's also written as a PDF there.",
+            json!({"path": path_prop(), "since": {"type": "string", "description": "An older copy of the plan to compare with"}, "pdf": {"type": "string", "description": "Where to write a PDF of the report"}}),
+            &["path"]
+        ),
+    ])
+}
+
+impl Server {
+    pub fn handle(&mut self, msg: &Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        // notifications get no answer
+        let id = id?;
+        let result = match method {
+            "initialize" => {
+                let v = msg
+                    .pointer("/params/protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(PROTOCOL);
+                Ok(json!({
+                    "protocolVersion": v,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "plandeck", "title": "PlanDeck", "version": crate::update::CURRENT},
+                    "instructions": "Tools for Microsoft Project plans (.mpp and others). Open a plan with open_plan, find tasks with list_tasks, change them with update_task/add_task/delete_task, then save_plan. forecast gives the odds of finishing on time; status_report writes a report; compare_plans shows what changed between two files.",
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = msg
+                    .pointer("/params/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let args = msg
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or(json!({}));
+                Ok(match self.call(name, &args) {
+                    Ok(v) => {
+                        json!({"content": [{"type": "text", "text": text_of(&v)}], "structuredContent": v, "isError": false})
+                    }
+                    Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+                })
+            }
+            _ => Err(json!({"code": -32601, "message": format!("Unknown method {method}")})),
+        };
+        Some(match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+        })
+    }
+
+    fn plan(&mut self, args: &Value, key: &str) -> Result<(PathBuf, &mut Open), String> {
+        let raw = args
+            .get(key)
+            .and_then(|v| v.as_str())
+            .ok_or(format!("`{key}` is required"))?;
+        let path = PathBuf::from(raw);
+        let key = std::fs::canonicalize(&path).unwrap_or(path.clone());
+        if !self.plans.contains_key(&key) {
+            let p = cli::open(&path)?;
+            self.plans.insert(
+                key.clone(),
+                Open {
+                    read: p.clone(),
+                    plan: p,
+                    changed: false,
+                },
+            );
+        }
+        let o = self.plans.get_mut(&key).ok_or("plan not open")?;
+        Ok((key, o))
+    }
+
+    pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+        match name {
+            "open_plan" => {
+                let (_, o) = self.plan(args, "path")?;
+                let mut v = cli::info_json(&o.plan);
+                v["unsaved_changes"] = json!(o.changed);
+                Ok(v)
+            }
+            "list_tasks" => {
+                let (_, o) = self.plan(args, "path")?;
+                let search = s("search").map(|x| x.to_lowercase());
+                let open_only = args
+                    .get("open_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let p = &o.plan;
+                let list: Vec<Value> = (0..p.tasks.len())
+                    .filter(|&i| {
+                        search
+                            .as_ref()
+                            .is_none_or(|q| p.tasks[i].name.to_lowercase().contains(q))
+                    })
+                    .filter(|&i| !open_only || p.tasks[i].percent < 100)
+                    .map(|i| cli::task_json(p, i))
+                    .collect();
+                Ok(json!({"tasks": list}))
+            }
+            "get_task" => {
+                let (_, o) = self.plan(args, "path")?;
+                let i = cli::find_task(&o.plan, &s("task").unwrap_or_default())?;
+                let mut v = cli::task_json(&o.plan, i);
+                v["why_these_dates"] = json!(crate::easy::explain_dates(
+                    &o.plan,
+                    i,
+                    chrono::Local::now().date_naive()
+                ));
+                Ok(v)
+            }
+            "update_task" => {
+                let (_, o) = self.plan(args, "path")?;
+                let i = cli::find_task(&o.plan, &s("task").unwrap_or_default())?;
+                let fields: Vec<(String, String)> = args
+                    .get("fields")
+                    .and_then(|f| f.as_object())
+                    .ok_or("`fields` is required")?
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| v.to_string()),
+                        )
+                    })
+                    .collect();
+                let mut p = o.plan.clone();
+                let said = cli::set_fields(&mut p, i, &fields)?;
+                o.plan = p;
+                o.changed = true;
+                Ok(
+                    json!({"task": cli::task_json(&o.plan, i), "done": said, "project_finish": o.plan.finish_date().format("%Y-%m-%d").to_string()}),
+                )
+            }
+            "add_task" => {
+                let (_, o) = self.plan(args, "path")?;
+                let under = match s("under") {
+                    Some(u) => Some(cli::find_task(&o.plan, &u)?),
+                    None => None,
+                };
+                let mut p = o.plan.clone();
+                let (i, said) = cli::add_task(&mut p, &s("sentence").unwrap_or_default(), under)?;
+                o.plan = p;
+                o.changed = true;
+                Ok(json!({"task": cli::task_json(&o.plan, i), "understood": said}))
+            }
+            "delete_task" => {
+                let (_, o) = self.plan(args, "path")?;
+                let i = cli::find_task(&o.plan, &s("task").unwrap_or_default())?;
+                let name = o.plan.tasks[i].name.clone();
+                let n = o.plan.subtree_end(i) - i;
+                o.plan.delete_rows(&[i]);
+                o.plan.schedule();
+                o.changed = true;
+                Ok(json!({"deleted": name, "tasks_removed": n}))
+            }
+            "save_plan" => {
+                let raw = s("path").ok_or("`path` is required")?;
+                let (key, o) = self.plan(args, "path")?;
+                let to = s("to")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&raw));
+                let msg = cli::save(&o.plan, &to, Some((Path::new(&raw), &o.read)))?;
+                if cli_same(&to, &key) {
+                    o.read = o.plan.clone();
+                    o.changed = false;
+                }
+                Ok(json!({"saved": to.to_string_lossy(), "message": msg}))
+            }
+            "compare_plans" => {
+                let a = self.plan(args, "older")?.1.plan.clone();
+                let b = self.plan(args, "newer")?.1.plan.clone();
+                Ok(cli::comparison_json(&crate::diff::compare(&a, &b)))
+            }
+            "forecast" => {
+                let runs = args
+                    .get("runs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2000)
+                    .clamp(10, 20000) as usize;
+                let spread = cli::parse_spread(s("spread").as_deref());
+                let (_, o) = self.plan(args, "path")?;
+                let f = crate::forecast::run(&o.plan, runs, spread, |_| true);
+                Ok(cli::forecast_json(&f))
+            }
+            "status_report" => {
+                let raw = s("path").ok_or("`path` is required")?;
+                let since = s("since").map(PathBuf::from);
+                let pdf = s("pdf");
+                let (_, o) = self.plan(args, "path")?;
+                let r = cli::build_report(Path::new(&raw), &o.plan, since.as_deref(), true)?;
+                let mut v = json!({"report": r.text(), "health": r.health.label()});
+                if let Some(pdf) = pdf {
+                    std::fs::write(&pdf, r.pdf())
+                        .map_err(|e| format!("Couldn't write {pdf}: {e}"))?;
+                    v["pdf"] = json!(pdf);
+                }
+                Ok(v)
+            }
+            _ => Err(format!("Unknown tool {name}")),
+        }
+    }
+}
+
+fn cli_same(a: &Path, canon: &Path) -> bool {
+    std::fs::canonicalize(a)
+        .map(|x| x == canon)
+        .unwrap_or(false)
+}
+
+/// The text shown to the model for a tool result: the report itself for reports, else JSON.
+fn text_of(v: &Value) -> String {
+    if let Some(r) = v.get("report").and_then(|r| r.as_str()) {
+        return r.to_string();
+    }
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(s: &mut Server, id: i64, method: &str, params: Value) -> Value {
+        s.handle(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .unwrap()
+    }
+
+    #[test]
+    fn handshake_lists_tools_and_edits_a_plan() {
+        let _lock = crate::history::TEST_DATA_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("plandeck-mcp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("PLANDECK_DATA_DIR", &dir);
+        let file = dir.join("plan.xml");
+        let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        crate::files::save_xml(&p, &file).unwrap();
+        let mut s = Server::default();
+        let init = call(
+            &mut s,
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+        );
+        assert_eq!(init["result"]["serverInfo"]["name"], "plandeck");
+        assert!(s
+            .handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .is_none());
+        let list = call(&mut s, 2, "tools/list", json!({}));
+        assert!(list["result"]["tools"].as_array().unwrap().len() >= 9);
+        let path = file.to_string_lossy().to_string();
+        let r = call(
+            &mut s,
+            3,
+            "tools/call",
+            json!({"name": "update_task", "arguments": {"path": path, "task": "3", "fields": {"percent": "40", "notes": "via MCP"}}}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(
+            r["result"]["structuredContent"]["task"]["percent_complete"],
+            40
+        );
+        let r = call(
+            &mut s,
+            4,
+            "tools/call",
+            json!({"name": "save_plan", "arguments": {"path": path}}),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let back = crate::files::open_any(&file).unwrap();
+        assert_eq!(back.tasks[2].notes, "via MCP");
+        let r = call(
+            &mut s,
+            5,
+            "tools/call",
+            json!({"name": "forecast", "arguments": {"path": path, "runs": 50}}),
+        );
+        assert!(r["result"]["structuredContent"]["p80"].is_string(), "{r}");
+        let r = call(
+            &mut s,
+            6,
+            "tools/call",
+            json!({"name": "get_task", "arguments": {"path": path, "task": "no such task anywhere"}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let r = call(&mut s, 7, "nope", json!({}));
+        assert_eq!(r["error"]["code"], -32601);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

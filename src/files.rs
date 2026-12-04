@@ -52,6 +52,88 @@ pub fn save_native(p: &Project, path: &Path) -> Result<(), String> {
     std::fs::write(path, s).map_err(|e| format!("Couldn't save: {e}"))
 }
 
+/// Save as .mpp (or a .mpt template, which is the same format). With `base` (the .mpp file the
+/// plan came from and the plan as it was read) the file is written into a copy of that file: in
+/// place when only values changed, otherwise rebuilt from it so what PlanDeck doesn't show
+/// (views, custom fields, settings) carries over. Otherwise it's a new Project 2010 file.
+/// Returns what was done, in words.
+pub fn save_mpp(
+    p: &Project,
+    path: &Path,
+    base: Option<(&Path, &Project)>,
+) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "mpp".into());
+    match base {
+        Some((src, base)) if crate::mppwrite::unsupported_changes(base, p).is_empty() => {
+            crate::mppwrite::write_mpp(src, path, base, p).map(|(t, r)| match (t, r) {
+                (0, 0) => "no changes to write".to_string(),
+                (t, 0) => format!("{t} task{} updated", if t == 1 { "" } else { "s" }),
+                (t, r) => format!(
+                    "{t} task{} and {r} {} updated",
+                    if t == 1 { "" } else { "s" },
+                    if r == 1 { "resource" } else { "resources" }
+                ),
+            })
+        }
+        _ => {
+            use crate::mppbuild::{build_mpp, BuildError, Template};
+            let from_original = base.map(|(src, base)| match std::fs::read(src) {
+                Ok(b) => build_mpp(Template::Original(&b, base), p),
+                Err(e) => Err(BuildError::Template(e.to_string())),
+            });
+            let (bytes, note) = match from_original {
+                Some(Ok(b)) => (Ok(b), "rebuilt from the original file"),
+                // an original that can't be rebuilt (from before Project 2010, or a layout PlanDeck
+                // can't write) gives way to a new file; any other failure is reported, since a new
+                // file would leave out what PlanDeck doesn't show
+                Some(Err(BuildError::Template(_))) => (
+                    build_mpp(Template::Seed, p).map_err(String::from),
+                    "written as a new Project 2010 file",
+                ),
+                Some(Err(e)) => (Err(e.to_string()), ""),
+                None => (
+                    build_mpp(Template::Seed, p).map_err(String::from),
+                    "new file",
+                ),
+            };
+            bytes
+                .and_then(|b| {
+                    let tmp = path.with_extension(format!("{ext}.saving"));
+                    std::fs::write(&tmp, &b)
+                        .and_then(|_| std::fs::rename(&tmp, path))
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&tmp);
+                            format!("Couldn't save: {e}")
+                        })
+                })
+                .map(|_| note.to_string())
+        }
+    }
+}
+
+/// Save in the format the file name asks for (.mpp, .mpt, .xml, .mpx, .csv or .plandeck).
+/// `base` is as for `save_mpp`.
+pub fn save_any(
+    p: &Project,
+    path: &Path,
+    base: Option<(&Path, &Project)>,
+) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mpp" | "mpt" => save_mpp(p, path, base),
+        "xml" => save_xml(p, path).map(|_| "Project XML".into()),
+        "mpx" => save_mpx(p, path).map(|_| "MPX".into()),
+        "csv" => save_csv(p, path).map(|_| "CSV".into()),
+        _ => save_native(p, path).map(|_| "PlanDeck file".into()),
+    }
+}
+
 pub fn save_xml(p: &Project, path: &Path) -> Result<(), String> {
     std::fs::write(path, crate::xmlio::write_mspdi(p)).map_err(|e| format!("Couldn't save: {e}"))
 }

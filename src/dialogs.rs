@@ -13,6 +13,11 @@ pub enum Dialog {
     Message { title: String, text: String },
     ConfirmDiscard { then: Action },
     About,
+    Forecast(crate::power::ForecastState),
+    History(crate::power::HistoryState),
+    Compare(crate::power::CompareState),
+    Merge(crate::power::MergeState),
+    Report(crate::power::ReportState),
 }
 
 #[derive(Clone)]
@@ -299,7 +304,7 @@ use crate::icons::{draw as icon, Icon};
 use crate::modern::{display, md, rg, sb};
 
 /// Side padding of the dialog card.
-const PAD: f32 = 24.0;
+pub(crate) const PAD: f32 = 24.0;
 /// Width of the label column in forms.
 const LABEL_W: f32 = 128.0;
 /// Height of text boxes, drop-downs and buttons inside dialogs.
@@ -307,13 +312,13 @@ const ROW_H: f32 = 32.0;
 
 /// What a dialog's contents returned, and whether the user closed it (Esc, the close
 /// button or a click outside).
-struct Shown<R> {
-    inner: R,
-    closed: bool,
+pub(crate) struct Shown<R> {
+    pub inner: R,
+    pub closed: bool,
 }
 
 /// Show a dialog card `width` points wide (narrower on small windows).
-fn dialog<R>(ctx: &Context, id: &str, width: f32, title: &str, subtitle: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> Shown<R> {
+pub(crate) fn dialog<R>(ctx: &Context, id: &str, width: f32, title: &str, subtitle: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> Shown<R> {
     let t = th();
     let screen = ctx.content_rect();
     let width = width.min(screen.width() - 48.0).max(280.0);
@@ -357,7 +362,7 @@ fn dialog<R>(ctx: &Context, id: &str, width: f32, title: &str, subtitle: Option<
 }
 
 /// The padded middle of a dialog. Controls inside are ROW_H tall.
-fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(crate) fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let w = ui.max_rect().width();
     Frame::NONE
         .inner_margin(Margin { left: PAD as i8, right: PAD as i8, top: 2, bottom: 20 })
@@ -375,7 +380,7 @@ fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// The button bar at the bottom: buttons are laid out right to left, so add the main
 /// button first.
-fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(crate) fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = th();
     let w = ui.max_rect().width();
     let r = Frame::NONE
@@ -406,17 +411,17 @@ fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 /// A grey hint after a control.
-fn hint(ui: &mut Ui, text: &str) {
+pub(crate) fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(rg(12.5)).color(th().ink3));
 }
 
 /// Paragraph text in a dialog.
-fn para(ui: &mut Ui, text: &str) {
+pub(crate) fn para(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(rg(14.0)).color(th().ink2));
 }
 
 /// A section heading inside a dialog body, with an optional one-line description.
-fn section(ui: &mut Ui, title: &str, desc: Option<&str>) {
+pub(crate) fn section(ui: &mut Ui, title: &str, desc: Option<&str>) {
     ui.add_space(6.0);
     let r = ui.available_rect_before_wrap();
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, th().line));
@@ -434,7 +439,7 @@ fn col_head(ui: &mut Ui, text: &str) {
 }
 
 /// A single-line text box, ROW_H tall.
-fn input(text: &mut String) -> TextEdit<'_> {
+pub(crate) fn input(text: &mut String) -> TextEdit<'_> {
     TextEdit::singleline(text).font(rg(14.0)).margin(Margin::symmetric(10, 0)).min_size(vec2(0.0, ROW_H)).vertical_align(Align::Center)
 }
 
@@ -445,7 +450,7 @@ fn cell(text: &mut String, w: f32) -> TextEdit<'_> {
 }
 
 /// A red notice for a validation problem.
-fn error_banner(ui: &mut Ui, text: &str) {
+pub(crate) fn error_banner(ui: &mut Ui, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -461,7 +466,7 @@ fn error_banner(ui: &mut Ui, text: &str) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Btn {
+pub(crate) enum Btn {
     Primary,
     Secondary,
     /// Text-only button for in-form actions ("Add exception").
@@ -469,7 +474,7 @@ enum Btn {
 }
 
 /// A dialog button.
-fn btn(ui: &mut Ui, label: &str, kind: Btn) -> Response {
+pub(crate) fn btn(ui: &mut Ui, label: &str, kind: Btn) -> Response {
     let t = th();
     let font = md(14.0);
     let g = ui.painter().layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
@@ -507,7 +512,7 @@ fn icon_btn(ui: &mut Ui, ic: Icon, tip: &str) -> Response {
 }
 
 /// A checkbox drawn in the app's style (filled accent box when on).
-fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+pub(crate) fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let t = th();
     let g = ui.painter().layout_no_wrap(label.to_string(), rg(14.0), t.ink);
     let (rect, mut resp) = ui.allocate_exact_size(vec2(18.0 + 9.0 + g.size().x, 26.0), Sense::click());
@@ -530,7 +535,7 @@ fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
 }
 
 /// A row of mutually exclusive choices drawn as one pill (replaces radio buttons).
-fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+pub(crate) fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let t = th();
     let font = md(13.5);
     let gs: Vec<_> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), Color32::PLACEHOLDER)).collect();
@@ -583,7 +588,7 @@ fn tabs(ui: &mut Ui, cur: &mut usize, items: &[(usize, &str)]) {
 }
 
 /// A date text box with a calendar button that opens a picker.
-fn date_field(ui: &mut Ui, text: &mut String, id: &str, today: chrono::NaiveDate) {
+pub(crate) fn date_field(ui: &mut Ui, text: &mut String, id: &str, today: chrono::NaiveDate) {
     ui.spacing_mut().item_spacing.x = 6.0;
     ui.add(input(text).desired_width(170.0).hint_text("no date"));
     let t = th();
@@ -603,7 +608,7 @@ fn date_field(ui: &mut Ui, text: &mut String, id: &str, today: chrono::NaiveDate
 }
 
 /// A tinted box for read-only notes inside a dialog.
-fn note_box(ui: &mut Ui, ic: Icon, title: &str, lines: &[String]) {
+pub(crate) fn note_box(ui: &mut Ui, ic: Icon, title: &str, lines: &[String]) {
     let t = th();
     Frame::NONE.fill(t.sunken).stroke(Stroke::new(1.0, t.line)).corner_radius(10.0).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -623,7 +628,7 @@ fn note_box(ui: &mut Ui, ic: Icon, title: &str, lines: &[String]) {
 }
 
 /// A small read-only figure: a grey caption over a value.
-fn stat(ui: &mut Ui, w: f32, caption: &str, value: &str) {
+pub(crate) fn stat(ui: &mut Ui, w: f32, caption: &str, value: &str) {
     let t = th();
     Frame::NONE.fill(t.sunken).stroke(Stroke::new(1.0, t.line)).corner_radius(10.0).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_width(w - 26.0);
@@ -664,7 +669,11 @@ impl PlanApp {
     pub fn show_dialogs(&mut self, ctx: &Context) {
         let Some(mut d) = self.dialog.take() else { return };
         let mut keep = true;
+        if matches!(d, Dialog::Forecast(_) | Dialog::History(_) | Dialog::Compare(_) | Dialog::Merge(_) | Dialog::Report(_)) {
+            keep = self.show_power_dialog(ctx, &mut d);
+        }
         match &mut d {
+            Dialog::Forecast(_) | Dialog::History(_) | Dialog::Compare(_) | Dialog::Merge(_) | Dialog::Report(_) => {}
             Dialog::Message { title: t, text } => {
                 let r = dialog(ctx, "msg", 440.0, t, None, |ui| {
                     body(ui, |ui| para(ui, text));

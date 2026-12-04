@@ -82,9 +82,9 @@ pub fn install_fonts(ctx: &Context) {
     let add = |f: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
         f.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     };
-    add(&mut f, "inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+    add(&mut f, "inter", crate::pdf::REGULAR_TTF);
     add(&mut f, "inter-md", include_bytes!("../assets/fonts/Inter-Medium.ttf"));
-    add(&mut f, "inter-sb", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"));
+    add(&mut f, "inter-sb", crate::pdf::BOLD_TTF);
     add(&mut f, "inter-display", include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"));
     // egui's own fonts stay as fallbacks for symbols and emoji
     let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -1563,6 +1563,13 @@ impl PlanApp {
                             item(ui, None, "Clear baseline", "", true, Action::ClearBaseline);
                             item(ui, Some(Icon::People), "Add a person", "", true, Action::AddResource);
                             separator(ui);
+                            heading(ui, "Insights");
+                            item(ui, Some(Icon::Target), "Odds of finishing on time…", "", true, Action::ShowForecast);
+                            item(ui, Some(Icon::Note), "Status report…", "", true, Action::StatusReport);
+                            item(ui, Some(Icon::Clock), "Time machine…", "", true, Action::ShowHistory);
+                            item(ui, Some(Icon::Layers), "Compare with another file…", "", true, Action::CompareFile);
+                            item(ui, None, "Merge changes from another copy…", "", true, Action::MergeFile);
+                            separator(ui);
                             item(ui, Some(Icon::Command), "Command palette", "⌘K", true, Action::CommandPalette);
                             item(ui, Some(Icon::Help), "Help and shortcuts", "F1", true, Action::About);
                         }
@@ -1807,6 +1814,11 @@ impl PlanApp {
         }
         add("Go to", "People view", "⌘8", Icon::People, PalKind::Act(Action::SetView(View::Resources)), 20);
         let acts: Vec<(&str, &str, Icon, Action)> = vec![
+            ("Odds of finishing on time (forecast)", "", Icon::Target, Action::ShowForecast),
+            ("Status report (copy or PDF)", "", Icon::Note, Action::StatusReport),
+            ("Time machine: earlier versions", "", Icon::Clock, Action::ShowHistory),
+            ("Compare with another file", "", Icon::Layers, Action::CompareFile),
+            ("Merge changes from another copy", "", Icon::Layers, Action::MergeFile),
             ("New task", "⌘I", Icon::Plus, Action::InsertTask),
             ("New milestone", "", Icon::Milestone, Action::InsertMilestone),
             ("Group under a summary task", "", Icon::Layers, Action::InsertSummary),
