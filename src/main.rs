@@ -5,16 +5,24 @@ mod app;
 mod assistant;
 mod calendar;
 mod chart;
+mod cli;
 mod dialogs;
+mod diff;
 mod easy;
 mod files;
+mod forecast;
 mod gantt;
+mod history;
+mod mcp;
 mod model;
 mod modern;
 mod mpp;
 mod mppbuild;
 mod mppwrite;
 mod mpx;
+mod pdf;
+mod power;
+mod report;
 mod grid;
 mod icons;
 mod shell;
@@ -28,6 +36,20 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // Commands: `plandeck diff a.mpp b.mpp`, `plandeck mcp`, … (a file with that name opens instead)
+    if let Some(cmd) = args.get(1) {
+        let cmd = cmd.trim_start_matches("--");
+        let is_cmd = cli::COMMANDS.contains(&cmd) || cmd == "-h";
+        if is_cmd && !std::path::Path::new(&args[1]).exists() {
+            // MCP talks over the pipes it was started with
+            if cmd != "mcp" {
+                attach_console();
+            }
+            let mut rest = args[1..].to_vec();
+            rest[0] = if cmd == "-h" { "help".into() } else { cmd.to_string() };
+            std::process::exit(cli::run(&rest));
+        }
+    }
     if args.len() >= 3 && args[1] == "--dump" {
         match files::open_any(std::path::Path::new(&args[2])) {
             Ok(p) => print!("{}", files::dump(&p)),
@@ -289,3 +311,19 @@ fn main() -> eframe::Result<()> {
 
     eframe::run_native("PlanDeck", options, Box::new(move |cc| Ok(Box::new(app::PlanApp::new(cc, open, shot)))))
 }
+
+/// On Windows the app has no console of its own; print to the terminal it was started from.
+#[cfg(target_os = "windows")]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    // ATTACH_PARENT_PROCESS; fails harmlessly when there's no console (e.g. stdio pipes for MCP)
+    unsafe {
+        AttachConsole(u32::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_console() {}

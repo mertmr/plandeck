@@ -68,6 +68,25 @@ Dates are computed the way Microsoft Project computes them:
 - Light and dark themes that follow the system, adjustable text size
 - A single native app with no installer and no account; it goes online only to check GitHub for updates
 
+### Insights and working together
+
+Everything here is stored in fields Microsoft Project already has, so the files still open there.
+
+- **Odds of finishing on time**: runs the plan thousands of times with each unfinished task taking a little
+  more or less time, then gives the chance of making the planned date, the 50/80/95% dates, the tasks that
+  drive the risk and the odds for each deadline. Per-task ranges go in "Best case (days)" and
+  "Worst case (days)" columns, which are ordinary custom Number fields
+- **Time machine**: a copy is kept each time the plan is saved. See what changed since any version, see how
+  the finish date moved, name versions, go back to one, or use its dates as the baseline
+- **Compare and merge**: compare with another copy of the plan task by task, then take their changes. When
+  PlanDeck kept the version both copies started from, it takes changes from each side and flags only the
+  places where you both changed the same thing
+- **Status report**: what's done, what slipped, what needs attention and what's coming up, as text to paste
+  or a one-page PDF with a timeline
+- **Command line and AI agents**: `plandeck help` lists commands to read, convert, compare, merge,
+  forecast, report on and edit plans, e.g. `plandeck set plan.mpp 12 percent=50`.
+  `plandeck mcp` runs an MCP server, so AI assistants can read and edit .mpp files
+
 ## Download
 
 Get the latest build from the [Releases](../../releases/latest) page:

@@ -204,14 +204,43 @@ fn tail_duration(p: &Project, words: &[&str]) -> Option<(usize, i64)> {
 pub fn parse_quick_add(p: &Project, text: &str, today: NaiveDate, skip: Option<usize>) -> QuickAdd {
     let mut q = QuickAdd::default();
     let mut words: Vec<String> = vec![];
-    for w in text.split_whitespace() {
+    let all: Vec<&str> = text.split_whitespace().collect();
+    let mut k = 0;
+    while k < all.len() {
+        let w = all[k];
+        k += 1;
         match w.strip_prefix('@') {
             Some(n) => {
-                let n = n.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
+                let clean = |s: &str| {
+                    s.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+                        .to_string()
+                };
+                let n = clean(n);
                 if n.is_empty() {
                     words.push(w.to_string());
-                } else {
-                    q.people.push(known_person(p, n).unwrap_or_else(|| n.to_string()));
+                    continue;
+                }
+                // "@Serap Dinçer": the longest run of words that is someone's full name
+                let mut best: Option<(usize, String)> = None;
+                for extra in 1..=3.min(all.len() - k) {
+                    let full = std::iter::once(n.clone())
+                        .chain(all[k..k + extra].iter().map(|x| clean(x)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if let Some(r) = p
+                        .resources
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(&full))
+                    {
+                        best = Some((extra, r.name.clone()));
+                    }
+                }
+                match best {
+                    Some((extra, name)) => {
+                        k += extra;
+                        q.people.push(name);
+                    }
+                    None => q.people.push(known_person(p, &n).unwrap_or(n)),
                 }
             }
             None => words.push(w.to_string()),
@@ -500,6 +529,66 @@ impl PlanApp {
 }
 
 /// Why task `i` has the dates it has, in plain words.
+/// Apply what was understood in a typed sentence to task `row`; returns what was done, in words.
+pub fn apply_quick_add(
+    proj: &mut Project,
+    row: usize,
+    q: &QuickAdd,
+    today: NaiveDate,
+) -> Option<String> {
+    if !q.understood_anything() || row >= proj.tasks.len() {
+        return None;
+    }
+    let mut said: Vec<String> = vec![];
+    if let Some(d) = q.duration {
+        proj.set_duration(row, d);
+        said.push(proj.fmt_dur(d));
+    }
+    if let Some(day) = q.start {
+        let dt = proj.task_calendar(&proj.tasks[row]).day_start(day);
+        proj.set_start(row, dt);
+        said.push(format!("starting {}", friendly_date(day, today)));
+    }
+    let su = proj.tasks[row].uid;
+    let mut names = vec![];
+    for &a in &q.after {
+        let Some(pt) = proj.tasks.get(a) else {
+            continue;
+        };
+        let pu = pt.uid;
+        if pu == su
+            || proj.tasks[row].preds.iter().any(|l| l.pred == pu)
+            || proj.creates_cycle(pu, su)
+        {
+            continue;
+        }
+        names.push(format!("\"{}\"", pt.name));
+        proj.tasks[row].preds.push(crate::model::Link {
+            pred: pu,
+            kind: LinkType::FS,
+            lag: 0,
+        });
+    }
+    if !names.is_empty() {
+        said.push(format!("after {}", names.join(" and ")));
+    }
+    if !q.people.is_empty() {
+        let mut all: Vec<String> = proj.tasks[row]
+            .resource_uids()
+            .filter_map(|u| proj.res_by_uid(u))
+            .map(|r| r.name.clone())
+            .collect();
+        for n in &q.people {
+            if !all.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+                all.push(n.clone());
+            }
+        }
+        proj.set_resource_names(row, &all.join(", "));
+        said.push(format!("for {}", q.people.join(" and ")));
+    }
+    Some(said.join(", "))
+}
+
 pub fn explain_dates(p: &Project, i: usize, today: NaiveDate) -> Vec<String> {
         let Some(t) = p.tasks.get(i) else { return vec![] };
         let fd = |d: NaiveDateTime| friendly_date(d.date(), today);
@@ -650,44 +739,7 @@ impl PlanApp {
     /// Use what a typed sentence says about the task in row `row` (its name has already been set).
     /// Returns a description of what was understood, or None when it was just a name.
     pub fn apply_quick_add(&mut self, row: usize, q: &QuickAdd) -> Option<String> {
-        if !q.understood_anything() || row >= self.proj.tasks.len() {
-            return None;
-        }
-        let mut said: Vec<String> = vec![];
-        if let Some(d) = q.duration {
-            self.proj.set_duration(row, d);
-            said.push(self.proj.fmt_dur(d));
-        }
-        if let Some(day) = q.start {
-            let dt = self.proj.task_calendar(&self.proj.tasks[row]).day_start(day);
-            self.proj.set_start(row, dt);
-            said.push(format!("starting {}", friendly_date(day, self.today)));
-        }
-        let su = self.proj.tasks[row].uid;
-        let mut names = vec![];
-        for &a in &q.after {
-            let Some(pt) = self.proj.tasks.get(a) else { continue };
-            let pu = pt.uid;
-            if pu == su || self.proj.tasks[row].preds.iter().any(|l| l.pred == pu) || self.proj.creates_cycle(pu, su) {
-                continue;
-            }
-            names.push(format!("\"{}\"", pt.name));
-            self.proj.tasks[row].preds.push(crate::model::Link { pred: pu, kind: LinkType::FS, lag: 0 });
-        }
-        if !names.is_empty() {
-            said.push(format!("after {}", names.join(" and ")));
-        }
-        if !q.people.is_empty() {
-            let mut all: Vec<String> = self.proj.tasks[row].resource_uids().filter_map(|u| self.proj.res_by_uid(u)).map(|r| r.name.clone()).collect();
-            for n in &q.people {
-                if !all.iter().any(|x| x.eq_ignore_ascii_case(n)) {
-                    all.push(n.clone());
-                }
-            }
-            self.proj.set_resource_names(row, &all.join(", "));
-            said.push(format!("for {}", q.people.join(" and ")));
-        }
-        Some(said.join(", "))
+        apply_quick_add(&mut self.proj, row, q, self.today)
     }
 
     // ---- the helper under a cell being edited ----
@@ -1134,6 +1186,19 @@ mod tests {
         assert_eq!(q.duration, Some(2 * p.minutes_per_day));
         assert_eq!(q.after, vec![0]);
         assert_eq!(q.people, vec!["Sam Rivera".to_string()]);
+    }
+
+    #[test]
+    fn a_mention_takes_the_whole_name() {
+        let p = proj();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let q = parse_quick_add(&p, "Bake cake @Sam Rivera 2 days", today, None);
+        assert_eq!(q.name, "Bake cake");
+        assert_eq!(q.people, vec!["Sam Rivera".to_string()]);
+        assert_eq!(q.duration, Some(2 * p.minutes_per_day));
+        // a first name followed by an ordinary word keeps the word
+        let q = parse_quick_add(&p, "Bake @Sam cake", today, None);
+        assert_eq!(q.name, "Bake cake");
     }
 
     #[test]

@@ -14,6 +14,9 @@ rfd = "0.17"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Checksums of update downloads.
 sha2 = "0.10"
+# PDF export: reading the bundled fonts and compressing streams.
+ttf-parser = "0.25"
+miniz_oxide = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30", default-features = false }

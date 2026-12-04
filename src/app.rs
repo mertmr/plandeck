@@ -220,6 +220,13 @@ pub enum Action {
     DismissUpdate,
     OpenUpdatePage,
     ToggleAutoUpdate,
+    /// The odds of finishing on time.
+    ShowForecast,
+    /// Earlier versions of the plan.
+    ShowHistory,
+    CompareFile,
+    MergeFile,
+    StatusReport,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -599,6 +606,11 @@ impl PlanApp {
                 "projinfo" => app.dialog = Some(crate::dialogs::Dialog::ProjectInfo(crate::dialogs::ProjectInfoState::from(&app.proj))),
                 "about" => app.dialog = Some(crate::dialogs::Dialog::About),
                 "confirm" => app.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::New }),
+                "forecast" => app.open_forecast(&cc.egui_ctx),
+                "report" => app.open_report(),
+                "history" => app.open_history(),
+                "compare" => app.compare_with(PathBuf::from(parts[1..].join(":"))),
+                "merge" => app.open_merge(Some(PathBuf::from(parts[1..].join(":")))),
                 "message" => app.dialog = Some(crate::dialogs::Dialog::Message { title: "Couldn't open the file".into(), text: "The file isn't a Microsoft Project file I can read. It may be damaged or from a newer version.".into() }),
                 _ => {}
             }
@@ -940,6 +952,7 @@ impl PlanApp {
                 self.status = format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.clear_recovery();
                 self.remember_recent(&path);
+                self.keep_version(&path);
                 self.path = Some(path);
                 self.dirty = false;
                 true
@@ -967,45 +980,14 @@ impl PlanApp {
             }
         }
         let base = self.mpp_base.clone().filter(|(src, _)| src.exists());
-        let result: Result<String, String> = match &base {
-            Some((src, base)) if crate::mppwrite::unsupported_changes(base, &self.proj).is_empty() => {
-                crate::mppwrite::write_mpp(src, &path, base, &self.proj).map(|(t, r)| match (t, r) {
-                    (0, 0) => "no changes to write".to_string(),
-                    (t, 0) => format!("{t} task{} updated", if t == 1 { "" } else { "s" }),
-                    (t, r) => format!("{t} task{} and {r} {} updated", if t == 1 { "" } else { "s" }, if r == 1 { "resource" } else { "resources" }),
-                })
-            }
-            _ => {
-                use crate::mppbuild::{build_mpp, BuildError, Template};
-                let from_original = base.as_ref().map(|(src, base)| match std::fs::read(src) {
-                    Ok(b) => build_mpp(Template::Original(&b, base), &self.proj),
-                    Err(e) => Err(BuildError::Template(e.to_string())),
-                });
-                let (bytes, note) = match from_original {
-                    Some(Ok(b)) => (Ok(b), "rebuilt from the original file"),
-                    // an original that can't be rebuilt (from before Project 2010, or a layout PlanDeck
-                    // can't write) gives way to a new file; any other failure is reported, since a new
-                    // file would leave out what PlanDeck doesn't show
-                    Some(Err(BuildError::Template(_))) => (build_mpp(Template::Seed, &self.proj).map_err(String::from), "written as a new Project 2010 file"),
-                    Some(Err(e)) => (Err(e.to_string()), ""),
-                    None => (build_mpp(Template::Seed, &self.proj).map_err(String::from), "new file"),
-                };
-                bytes.and_then(|b| {
-                    let tmp = path.with_extension(format!("{ext}.saving"));
-                    std::fs::write(&tmp, &b).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp);
-                        format!("Couldn't save: {e}")
-                    })
-                })
-                .map(|_| note.to_string())
-            }
-        };
+        let result = crate::files::save_mpp(&self.proj, &path, base.as_ref().map(|(src, b)| (src.as_path(), b)));
         match result {
             Ok(what) => {
                 self.status = format!("Saved {} ({what}).{backup_note}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.mpp_base = Some((path.clone(), self.proj.clone()));
                 self.clear_recovery();
                 self.remember_recent(&path);
+                self.keep_version(&path);
                 self.path = Some(path);
                 self.dirty = false;
                 true
@@ -1015,6 +997,14 @@ impl PlanApp {
                 false
             }
         }
+    }
+
+    /// Keep a copy of the plan just saved, for the time machine (in the background).
+    fn keep_version(&self, path: &std::path::Path) {
+        let (path, p) = (path.to_path_buf(), self.proj.clone());
+        std::thread::spawn(move || {
+            let _ = crate::history::record(&path, &p);
+        });
     }
 
     pub fn save(&mut self) -> bool {
@@ -1562,6 +1552,11 @@ impl PlanApp {
             }
             Action::MoveUp | Action::MoveDown => self.move_block(a == Action::MoveUp),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::ShowForecast => self.open_forecast(ctx),
+            Action::ShowHistory => self.open_history(),
+            Action::CompareFile => self.open_compare(),
+            Action::MergeFile => self.open_merge(None),
+            Action::StatusReport => self.open_report(),
             Action::CheckForUpdates => {
                 self.updater.check_now();
                 self.status = "Checking for updates…".into();
