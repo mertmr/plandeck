@@ -26,8 +26,15 @@ Get the latest build from the [Releases](../../releases/latest) page:
 The builds aren't signed with a paid certificate yet, so the first launch needs one extra step:
 
 - **Windows:** if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
-- **macOS:** drag PlanDeck to Applications, then right-click it → **Open** → **Open**. If macOS says the app
-  is damaged, run `xattr -dr com.apple.quarantine /Applications/PlanDeck.app` in Terminal.
+- **macOS:** PlanDeck isn't notarized by Apple yet, so macOS refuses to open the download ("This Mac could not
+  verify the app"). After downloading, run this once in Terminal, then open the `.dmg` and drag PlanDeck to
+  Applications:
+
+  ```sh
+  xattr -d com.apple.quarantine ~/Downloads/PlanDeck-*-macos-universal.dmg
+  ```
+
+  If you already copied the app to Applications, run `xattr -dr com.apple.quarantine /Applications/PlanDeck.app`.
 
 ## Build from source
 

@@ -134,8 +134,9 @@ jobs:
           The builds aren't code-signed by a paid certificate yet, so the first launch needs one extra step:
 
           - **Windows:** if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
-          - **macOS:** open the `.dmg`, drag PlanDeck to Applications, then right-click PlanDeck → **Open** → **Open**.
-            If macOS says the app is damaged, run `xattr -dr com.apple.quarantine /Applications/PlanDeck.app` in Terminal.
+          - **macOS:** PlanDeck isn't notarized by Apple yet, so macOS refuses to open the download ("This Mac could not verify the app").
+            After downloading, run `xattr -d com.apple.quarantine ~/Downloads/PlanDeck-*-macos-universal.dmg` once in Terminal,
+            then open the `.dmg` and drag PlanDeck to Applications.
 
           Check a download against `SHA256SUMS.txt` if you want to be sure it wasn't altered.
           NOTES
