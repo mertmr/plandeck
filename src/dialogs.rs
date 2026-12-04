@@ -177,6 +177,7 @@ impl PlanApp {
                 let r = Modal::new(Id::new("about")).show(ctx, |ui| {
                     ui.set_max_width(520.0);
                     title(ui, "PlanDeck – project scheduling");
+                    ui.label(RichText::new(format!("Version {}", crate::update::CURRENT)).color(th().ink3));
                     ui.label("Plan tasks, link them, assign people and follow progress on a Gantt chart.");
                     ui.add_space(6.0);
                     ui.label(RichText::new("Files").strong());

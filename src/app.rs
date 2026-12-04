@@ -180,6 +180,15 @@ pub enum Action {
     GoToToday,
     /// Select a task, open its outline and bring it into view.
     RevealTask(usize),
+    CheckForUpdates,
+    /// Download and install the new version that was offered.
+    InstallUpdate,
+    /// Quit and start the installed new version.
+    RestartToUpdate,
+    SkipUpdate,
+    DismissUpdate,
+    OpenUpdatePage,
+    ToggleAutoUpdate,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -234,6 +243,12 @@ pub struct Prefs {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub hide_summary: bool,
+    /// Only tell about new versions instead of installing them in the background.
+    #[serde(default)]
+    pub manual_updates: bool,
+    /// A version the person chose to skip; it isn't offered again.
+    #[serde(default)]
+    pub skip_version: String,
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
@@ -312,6 +327,7 @@ pub struct PlanApp {
     pub palette: Option<crate::modern::Palette>,
     /// Whether the dark theme is currently applied (None before the first frame).
     pub dark_applied: Option<bool>,
+    pub updater: crate::update::Updater,
 }
 
 pub const ZOOMS: [f32; 8] = [1.5, 3.0, 6.0, 10.0, 16.0, 24.0, 36.0, 56.0];
@@ -374,9 +390,14 @@ impl PlanApp {
             focus_search: false,
             palette: None,
             dark_applied: None,
+            updater: crate::update::Updater::inert(ctx),
         };
         app.sel = vec![6];
         app.prefs = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // No update checks while taking screenshots.
+        if app.shot.is_none() {
+            app.updater = crate::update::Updater::start(ctx, !app.prefs.manual_updates, app.prefs.skip_version.clone());
+        }
         app.table_order = app.prefs.table_order.clone();
         app.apply_column_prefs();
         app.reset_view_for_project();
@@ -817,6 +838,10 @@ impl PlanApp {
             Action::Quit => {
                 self.allow_close = true;
             }
+            Action::RestartToUpdate => match crate::update::relaunch(self.path.as_deref()) {
+                Ok(()) => self.allow_close = true,
+                Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't restart".into(), text: format!("{e}\n\nQuit PlanDeck and open it again to use the new version.") }),
+            },
             _ => {}
         }
     }
@@ -1135,6 +1160,34 @@ impl PlanApp {
             }
             Action::MoveUp | Action::MoveDown => self.move_block(a == Action::MoveUp),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::CheckForUpdates => {
+                self.updater.check_now();
+                self.status = "Checking for updates…".into();
+            }
+            Action::InstallUpdate => {
+                if let Some(r) = self.updater.offered() {
+                    self.updater.install(r);
+                }
+            }
+            Action::RestartToUpdate => self.guarded(Action::RestartToUpdate),
+            Action::SkipUpdate => {
+                if let Some(r) = self.updater.offered() {
+                    self.prefs.skip_version = r.version.clone();
+                    self.save_prefs();
+                    self.status = format!("PlanDeck {} won't be offered again. Settings → Check for updates finds it.", r.version);
+                }
+                self.updater.dismiss();
+            }
+            Action::DismissUpdate => self.updater.dismiss(),
+            Action::OpenUpdatePage => {
+                let page = self.updater.offered().map(|r| r.page).unwrap_or_else(|| crate::update::RELEASES_PAGE.to_string());
+                crate::update::open_page(&page);
+            }
+            Action::ToggleAutoUpdate => {
+                self.prefs.manual_updates = !self.prefs.manual_updates;
+                self.save_prefs();
+                self.status = if self.prefs.manual_updates { "PlanDeck will tell you about new versions instead of installing them." } else { "New versions will be installed in the background." }.into();
+            }
             Action::MoveColumn(c, to) => self.move_grid_column(c, to),
             Action::ShowColumn(c, show) => self.show_grid_column(c, show),
             Action::ResetColumns => {

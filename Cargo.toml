@@ -12,9 +12,19 @@ serde_json = "1"
 cfb = "0.10"
 rfd = "0.17"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Checksums of update downloads.
+sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30", default-features = false }
+
+# Update checks over HTTPS, trusting the system's certificates. Windows and macOS use the system's own
+# TLS (nothing to compile in C); Linux uses rustls.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [profile.release]
 opt-level = 3

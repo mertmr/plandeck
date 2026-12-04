@@ -13,6 +13,7 @@ mod grid;
 mod icons;
 mod shell;
 mod theme;
+mod update;
 mod views;
 mod xmlio;
 
@@ -54,6 +55,16 @@ fn main() -> eframe::Result<()> {
         p.schedule();
         match mppwrite::write_mpp(src, std::path::Path::new(&args[3]), &base, &p) {
             Ok((t, r)) => println!("saved: {t} tasks, {r} people updated"),
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if args.len() >= 2 && args[1] == "--self-update" {
+        match update::self_update_cli() {
+            Ok(m) => println!("{m}"),
             Err(e) => {
                 eprintln!("ERROR: {e}");
                 std::process::exit(1);

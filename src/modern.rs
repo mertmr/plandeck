@@ -1180,6 +1180,7 @@ impl PlanApp {
         let mut close = false;
         let (mut crit, mut base, mut wbs, mut tl, mut cards) = (self.show_critical, self.show_baseline, self.show_wbs, self.show_timeline, !self.prefs.hide_summary);
         let theme_mode = self.prefs.theme;
+        let mut auto_update = !self.prefs.manual_updates;
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
         let has_sel = !self.sel.is_empty();
@@ -1278,6 +1279,12 @@ impl PlanApp {
                                 }
                             }
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
+                            separator(ui);
+                            heading(ui, &format!("Updates  ·  version {}", crate::update::CURRENT));
+                            item(ui, Some(Icon::Download), "Check for updates", "", true, Action::CheckForUpdates);
+                            if !crate::update::from_store() {
+                                check_item(ui, "Install updates automatically", &mut auto_update);
+                            }
                         }
                         Menu::Column(c) => {
                             let pos = visible_cols.iter().position(|x| *x == c).unwrap_or(0);
@@ -1336,6 +1343,9 @@ impl PlanApp {
         self.show_timeline = tl;
         if cards == self.prefs.hide_summary {
             acts.push(Action::ToggleSummaryCards);
+        }
+        if auto_update == self.prefs.manual_updates {
+            acts.push(Action::ToggleAutoUpdate);
         }
         for (c, on) in col_toggles {
             acts.push(Action::ShowColumn(c, on));
@@ -1407,6 +1417,7 @@ impl PlanApp {
             ("Add a person", "", Icon::People, Action::AddResource),
             ("Open the sample project", "", Icon::Sparkle, Action::LoadSample),
             ("Help and keyboard shortcuts", "F1", Icon::Help, Action::About),
+            ("Check for updates", "", Icon::Download, Action::CheckForUpdates),
             ("Select all tasks", "⌘A", Icon::Check, Action::SelectAll),
             ("Scroll to the selected task", "⌃⇧F5", Icon::Timeline, Action::ScrollToTask),
         ];
@@ -1639,6 +1650,110 @@ impl PlanApp {
                 self.toast_at = now - life;
             }
         }
+    }
+}
+
+impl PlanApp {
+    /// Card at the bottom right about a new version: downloading, ready to restart, or available.
+    pub fn update_card(&mut self, ctx: &Context) {
+        use crate::update::{Phase, CURRENT};
+        if self.dialog.is_some() || self.palette.is_some() {
+            return;
+        }
+        let t = th();
+        let mut buttons: Vec<(&str, Btn, Action)> = vec![];
+        let mut progress = None;
+        let mut closable = true;
+        let (ic, ic_col, title, body) = match self.updater.phase() {
+            Phase::Idle | Phase::Checking => return,
+            Phase::Downloading { version, got, total } => {
+                closable = false;
+                progress = Some(if total > 0 { (got as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 });
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                let size = if total > 0 { format!("{:.1} of {:.1} MB", mb(got), mb(total)) } else { format!("{:.1} MB", mb(got)) };
+                (Icon::Download, t.accent, format!("Downloading PlanDeck {version}"), size)
+            }
+            Phase::Installed(r) => {
+                buttons.push(("Restart now", Btn::Primary, Action::RestartToUpdate));
+                buttons.push(("Later", Btn::Ghost, Action::DismissUpdate));
+                buttons.push(("What's new", Btn::Ghost, Action::OpenUpdatePage));
+                let save = if self.dirty { " You'll be asked to save your changes first." } else { "" };
+                (Icon::Sparkle, t.success, format!("PlanDeck {} is ready", r.version), format!("Restart PlanDeck to start using the new version.{save}"))
+            }
+            Phase::Available(r) => {
+                if r.can_install {
+                    buttons.push(("Update", Btn::Primary, Action::InstallUpdate));
+                } else {
+                    buttons.push(("Download", Btn::Primary, Action::OpenUpdatePage));
+                }
+                buttons.push(("Skip this version", Btn::Ghost, Action::SkipUpdate));
+                (Icon::Download, t.accent, format!("PlanDeck {} is available", r.version), format!("You have version {CURRENT}."))
+            }
+            Phase::Failed { msg, .. } => {
+                buttons.push(("Download it yourself", Btn::Primary, Action::OpenUpdatePage));
+                (Icon::Alert, t.warn, "Couldn't update PlanDeck".to_string(), msg)
+            }
+        };
+        let w = 316.0;
+        let text_w = w - 44.0;
+        let mut acts = vec![];
+        Area::new(Id::new("update_card")).order(Order::Foreground).anchor(Align2::RIGHT_BOTTOM, vec2(-PAD, -PAD)).show(ctx, |ui| {
+            Frame::NONE
+                .fill(t.raised)
+                .stroke(Stroke::new(1.0, t.line))
+                .corner_radius(12.0)
+                .shadow(epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(if t.dark { 150 } else { 34 }) })
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    let p = ui.painter().clone();
+                    let tg = p.layout(title.clone(), sb(14.0), t.ink, text_w - if closable { 24.0 } else { 0.0 });
+                    let bg = p.layout(body.clone(), rg(12.5), t.ink2, text_w);
+                    let mut h = tg.size().y + 4.0 + bg.size().y;
+                    if progress.is_some() {
+                        h += 14.0;
+                    }
+                    if !buttons.is_empty() {
+                        h += 14.0 + 30.0;
+                    }
+                    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                    let ic_c = pos2(r.left() + 14.0, r.top() + 12.0);
+                    p.circle_filled(ic_c, 14.0, ic_col.gamma_multiply(0.16));
+                    icon(&p, ic, ic_c, 15.0, ic_col);
+                    let x = r.left() + 44.0;
+                    let mut y = r.top();
+                    let th_ = tg.size().y;
+                    p.galley(pos2(x, y), tg, t.ink);
+                    y += th_ + 4.0;
+                    let bh = bg.size().y;
+                    p.galley(pos2(x, y), bg, t.ink2);
+                    y += bh;
+                    if closable {
+                        let cr = Rect::from_center_size(pos2(r.right() - 10.0, r.top() + 9.0), vec2(24.0, 24.0));
+                        if draw_button(ui, cr, Id::new("update_close"), Btn::Ghost, Some(Icon::Close), "", true, false).on_hover_text("Hide").clicked() {
+                            acts.push(Action::DismissUpdate);
+                        }
+                    }
+                    if let Some(f) = progress {
+                        let pr = Rect::from_min_max(pos2(x, y + 8.0), pos2(r.right(), y + 14.0));
+                        p.rect_filled(pr, 3.0, t.line);
+                        p.rect_filled(Rect::from_min_max(pr.min, pos2(pr.left() + pr.width() * f, pr.bottom())), 3.0, t.accent);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    let mut bx = x;
+                    for (k, (label, kind, act)) in buttons.iter().enumerate() {
+                        let bw = button_width(&p, None, label, 30.0);
+                        if bx + bw > r.right() + 1.0 {
+                            break;
+                        }
+                        let br = Rect::from_min_size(pos2(bx, r.bottom() - 30.0), vec2(bw, 30.0));
+                        if draw_button(ui, br, Id::new(("update_btn", k)), *kind, None, label, true, false).clicked() {
+                            acts.push(act.clone());
+                        }
+                        bx += bw + 6.0;
+                    }
+                });
+        });
+        self.actions.extend(acts);
     }
 }
 

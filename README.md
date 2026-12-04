@@ -29,6 +29,18 @@ The macOS app is signed with a Developer ID and notarized by Apple, so it opens 
 The Windows build isn't code-signed yet: if SmartScreen says "Windows protected your PC", click
 **More info → Run anyway**.
 
+### Updates
+
+PlanDeck checks this page for a newer version a few seconds after it starts and every six hours. It downloads
+the build for your system, checks it against the release's `SHA256SUMS.txt` (on macOS, also that Apple accepts
+its signature and that it's signed by the same developer), puts it in place and offers to restart. To be asked
+before anything is downloaded instead, turn off **Settings → Install updates automatically**. If PlanDeck
+can't replace its own files (a folder you can't write to, or the app run straight from the disk image), it
+only tells you about the new version. Copies installed from the Microsoft Store are updated by the Store.
+
+`PLANDECK_NO_UPDATES=1` turns update checks off (for managed computers), and `plandeck --self-update` updates
+without opening a window.
+
 ## Build from source
 
 Install [Rust](https://rustup.rs), then:
@@ -51,6 +63,9 @@ mise install          # once
 mise run dist         # build everything into dist/ without publishing
 mise run release      # build everything and publish the release
 ```
+
+Installed copies update themselves from the latest published release, so keep its file names
+(`PlanDeck-v<version>-macos-universal.zip`, `-windows-x64.exe`, `-linux-x64.tar.gz`) and `SHA256SUMS.txt`.
 
 `mise run release` publishes the version in `Cargo.toml`: bump it, commit and push to `main`, then run it. It
 builds the three platforms in parallel (Windows and Linux are cross-compiled), signs, notarizes and staples the
