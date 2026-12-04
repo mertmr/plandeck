@@ -53,16 +53,17 @@ impl PlanApp {
     fn res_usage(&self) -> HashMap<u32, (f64, f64)> {
         let mut m: HashMap<u32, (f64, f64)> = HashMap::new();
         for t in self.proj.tasks.iter().filter(|t| !t.summary) {
-            let h = t.duration as f64 / 60.0;
-            for u in &t.resources {
-                if let Some(r) = self.proj.res_by_uid(*u) {
-                    let e = m.entry(*u).or_default();
+            for a in &t.assignments {
+                if let Some(r) = self.proj.res_by_uid(a.res) {
+                    let e = m.entry(a.res).or_default();
+                    let h = a.work as f64 / 60.0;
                     match r.kind {
                         ResKind::Work => {
                             e.0 += h;
                             e.1 += r.rate * h + r.cost_per_use;
                         }
-                        _ => e.1 += r.rate + r.cost_per_use,
+                        ResKind::Material => e.1 += r.rate * a.units + r.cost_per_use,
+                        ResKind::Cost => e.1 += r.rate + r.cost_per_use,
                     }
                 }
             }
@@ -79,6 +80,7 @@ impl PlanApp {
             self.checkpoint();
             let uid = self.proj.alloc_res_uid();
             self.proj.resources.push(Resource::new(uid, text));
+            self.proj.ensure_resource_calendar(uid);
             self.res_sel = Some(self.proj.resources.len() - 1);
             self.dirty = true;
             return true;
@@ -94,7 +96,13 @@ impl PlanApp {
                 if text.is_empty() {
                     return false;
                 }
-                r.name = text.into();
+                // the resource's own calendar carries its name, as in Project
+                let old = std::mem::replace(&mut r.name, text.into());
+                if let Some(c) = r.calendar.and_then(|c| self.proj.calendars.iter_mut().find(|x| x.uid == c)) {
+                    if c.name == old {
+                        c.name = text.into();
+                    }
+                }
             }
             2 => {
                 let l = text.to_lowercase();
@@ -423,7 +431,7 @@ impl PlanApp {
                 crate::modern::put(&cp, r.left_top() + vec2(x + kw, y), g, th().ink);
             };
             field(14.0, 40.0, 40.0, "Start", t.start.format("%b %-d").to_string());
-            field(116.0, 30.0, 40.0, "Dur", fmt_duration(t.duration));
+            field(116.0, 30.0, 40.0, "Dur", self.proj.fmt_dur(t.duration));
             field(14.0, 40.0, 58.0, "Finish", t.finish.format("%b %-d").to_string());
             let res = self.proj.resource_names(t);
             field(116.0, 30.0, 58.0, "Res", if res.is_empty() { "–".to_string() } else { res });
@@ -499,7 +507,7 @@ impl PlanApp {
         let weeks = (((next_month - first).num_days() + 6) / 7) as usize;
         let wh = (grid.height() - day_h) / weeks as f32;
         let cal = self.proj.calendar();
-        let tasks: Vec<usize> = (0..self.proj.tasks.len()).filter(|&i| !self.proj.tasks[i].summary && (!filtering || self.task_matches(i))).collect();
+        let tasks: Vec<usize> = (0..self.proj.tasks.len()).filter(|&i| !self.proj.tasks[i].summary && (!filtering || self.task_matches(i)) && !self.done_hidden(i)).collect();
         let resp = ui.interact(grid, ui.id().with("calgrid"), Sense::click());
         let pointer = resp.interact_pointer_pos();
         let mut clicked = None;

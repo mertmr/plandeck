@@ -83,52 +83,125 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-/// Non-working weekdays of the project calendar: its exceptions and those of the calendars it
-/// is based on (an exception in a calendar wins over one in its base calendar).
-fn calendar_holidays(p: &Node) -> Vec<NaiveDate> {
-    let Some(cals) = p.child("Calendars") else { return vec![] };
-    let cals: Vec<&Node> = cals.all("Calendar").collect();
-    let by_uid = |u: i64| cals.iter().copied().find(|c| c.int("UID") == Some(u));
-    let mut cur = p
-        .int("CalendarUID")
-        .and_then(by_uid)
-        .or_else(|| cals.iter().copied().find(|c| c.int("IsBaseCalendar") == Some(1)))
-        .or_else(|| cals.first().copied());
-    let mut off: HashSet<NaiveDate> = HashSet::new();
-    let mut on: HashSet<NaiveDate> = HashSet::new();
-    let mut seen = HashSet::new();
-    while let Some(c) = cur {
-        if !seen.insert(c.int("UID").unwrap_or(-1)) {
-            break;
-        }
-        let mut found: Vec<(Vec<NaiveDate>, bool)> = vec![];
-        if let Some(ex) = c.child("Exceptions") {
-            for e in ex.all("Exception") {
-                found.push((exception_days(e), e.int("DayWorking") == Some(1)));
-            }
-        }
-        // older files keep exceptions as WeekDay entries with DayType 0
-        if let Some(wd) = c.child("WeekDays") {
-            for w in wd.all("WeekDay").filter(|w| w.int("DayType") == Some(0)) {
-                found.push((exception_days(w), w.int("DayWorking") == Some(1)));
-            }
-        }
-        for (days, working) in found {
-            for d in days {
-                if !off.contains(&d) && !on.contains(&d) {
-                    if working {
-                        on.insert(d);
-                    } else {
-                        off.insert(d);
-                    }
+/// "08:00:00" -> minutes from midnight ("24:00:00" and "00:00:00" as an end mean midnight).
+fn parse_time(s: &str, end: bool) -> Option<u16> {
+    let mut it = s.trim().split(':');
+    let h: u16 = it.next()?.trim().parse().ok()?;
+    let m: u16 = it.next().unwrap_or("0").trim().parse().ok()?;
+    let v = h * 60 + m;
+    Some(if end && v == 0 { 1440 } else { v.min(1440) })
+}
+
+fn working_times(n: &Node) -> Periods {
+    let mut out: Periods = vec![];
+    if let Some(wt) = n.child("WorkingTimes") {
+        for w in wt.all("WorkingTime") {
+            if let (Some(a), Some(b)) = (parse_time(&w.txt("FromTime"), false), parse_time(&w.txt("ToTime"), true)) {
+                if b > a {
+                    out.push((a, b));
                 }
             }
         }
-        cur = c.int("BaseCalendarUID").filter(|u| *u >= 0).and_then(by_uid);
     }
-    let mut v: Vec<NaiveDate> = off.into_iter().filter(|d| !is_weekend(*d)).collect();
-    v.sort();
-    v
+    crate::calendar::normalize(&mut out);
+    out
+}
+
+/// Exceptions as runs of consecutive days with the same working time.
+fn exception_runs(name: &str, mut days: Vec<NaiveDate>, periods: &Periods, out: &mut Vec<CalException>) {
+    days.sort();
+    days.dedup();
+    for d in days {
+        match out.last_mut() {
+            Some(e) if e.name == name && e.periods == *periods && e.to.succ_opt() == Some(d) => e.to = d,
+            _ => out.push(CalException { name: name.to_string(), from: d, to: d, periods: periods.clone() }),
+        }
+    }
+}
+
+/// All calendars of the file: base calendars and the calendars derived from them.
+fn read_calendars(p: &Node) -> Vec<WorkCalendar> {
+    let Some(cals) = p.child("Calendars") else { return vec![] };
+    let mut out = vec![];
+    for c in cals.all("Calendar") {
+        let Some(uid) = c.int("UID").filter(|u| *u >= 0) else { continue };
+        let base = c.int("BaseCalendarUID").filter(|b| *b >= 0 && *b != uid).map(|b| b as u32);
+        let is_base = c.int("IsBaseCalendar").map(|v| v == 1).unwrap_or(base.is_none());
+        let mut cal = WorkCalendar {
+            uid: uid as u32,
+            name: c.txt("Name"),
+            base: if is_base { None } else { base },
+            week: Default::default(),
+            exceptions: vec![],
+        };
+        let mut found: Vec<(String, Vec<NaiveDate>, Periods)> = vec![];
+        if let Some(wd) = c.child("WeekDays") {
+            for w in wd.all("WeekDay") {
+                let day = w.int("DayType").unwrap_or(-1);
+                let working = w.int("DayWorking") == Some(1);
+                let periods = if working { working_times(w) } else { vec![] };
+                if (1..=7).contains(&day) {
+                    cal.week[(day - 1) as usize] = Some(if working && periods.is_empty() { crate::calendar::standard_day() } else { periods });
+                } else if day == 0 {
+                    // older files keep exceptions as WeekDay entries with DayType 0
+                    found.push(("Exception".into(), exception_days(w), if working && periods.is_empty() { crate::calendar::standard_day() } else { periods }));
+                }
+            }
+        }
+        if let Some(ex) = c.child("Exceptions") {
+            for e in ex.all("Exception") {
+                let working = e.int("DayWorking") == Some(1);
+                let periods = if working { working_times(e) } else { vec![] };
+                let periods = if working && periods.is_empty() { crate::calendar::standard_day() } else { periods };
+                let name = e.txt("Name");
+                found.push((if name.is_empty() { "Exception".into() } else { name }, exception_days(e), periods));
+            }
+        }
+        // other work weeks (Project 2007 and later): their days become exceptions for their dates
+        if let Some(ww) = c.child("WorkWeeks") {
+            for w in ww.all("WorkWeek") {
+                let Some(tp) = w.child("TimePeriod") else { continue };
+                let (Some(from), Some(to)) = (parse_dt(&tp.txt("FromDate")), parse_dt(&tp.txt("ToDate"))) else { continue };
+                let mut days_of: [Option<Periods>; 7] = Default::default();
+                if let Some(wd) = w.child("WeekDays") {
+                    for d in wd.all("WeekDay") {
+                        let day = d.int("DayType").unwrap_or(0);
+                        if (1..=7).contains(&day) {
+                            let working = d.int("DayWorking") == Some(1);
+                            days_of[(day - 1) as usize] = Some(if working { working_times(d) } else { vec![] });
+                        }
+                    }
+                }
+                let name = w.txt("Name");
+                let (from, to) = (from.date(), to.date().min(from.date() + chrono::Duration::days(366 * 20)));
+                let mut d = from;
+                while d <= to {
+                    if let Some(p) = &days_of[d.weekday().num_days_from_sunday() as usize] {
+                        found.push((name.clone(), vec![d], p.clone()));
+                    }
+                    d += chrono::Duration::days(1);
+                }
+            }
+        }
+        // a date listed twice keeps its first entry, as Microsoft Project does
+        let mut seen = HashSet::new();
+        for (name, days, periods) in found {
+            let days: Vec<NaiveDate> = days.into_iter().filter(|d| seen.insert(*d)).collect();
+            exception_runs(&name, days, &periods, &mut cal.exceptions);
+        }
+        cal.exceptions.sort_by_key(|e| e.from);
+        out.push(cal);
+    }
+    // a base calendar leaves no day unset
+    let std = WorkCalendar::standard(0);
+    for c in out.iter_mut().filter(|c| c.base.is_none()) {
+        for d in 0..7 {
+            if c.week[d].is_none() {
+                c.week[d] = std.week[d].clone();
+            }
+        }
+    }
+    out
 }
 
 /// The days a calendar exception covers between its first and last day: every day for a plain
@@ -333,17 +406,28 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
         proj.currency = cur;
     }
     proj.status_date = parse_dt(&p.txt("StatusDate")).map(|d| d.date());
-    proj.holidays = calendar_holidays(p);
-    // Durations are stored in working time; keep the same day counts when the file uses
-    // another length of day than PlanDeck's 8 hours.
-    let mpd = p.int("MinutesPerDay").filter(|m| (60..=1440).contains(m)).unwrap_or(DAY_MIN);
-    let scale = |min: i64| -> i64 {
-        if mpd == DAY_MIN {
-            min
-        } else {
-            (min as f64 * DAY_MIN as f64 / mpd as f64).round() as i64
+    let cals = read_calendars(p);
+    if !cals.is_empty() {
+        proj.calendars = cals;
+        proj.calendar_uid = p
+            .int("CalendarUID")
+            .map(|u| u as u32)
+            .filter(|u| proj.calendars.iter().any(|c| c.uid == *u && c.is_base()))
+            .or_else(|| proj.calendars.iter().find(|c| c.is_base()).map(|c| c.uid))
+            .unwrap_or(proj.calendars[0].uid);
+        if !proj.calendars.iter().any(|c| c.is_base()) {
+            let uid = proj.alloc_cal_uid();
+            proj.calendars.push(WorkCalendar::standard(uid));
+            proj.calendar_uid = uid;
         }
-    };
+    }
+    // Durations are kept in working minutes; these say how many make a day, week or month.
+    proj.minutes_per_day = p.int("MinutesPerDay").filter(|m| (60..=1440).contains(m)).unwrap_or(DAY_MIN);
+    proj.minutes_per_week = p.int("MinutesPerWeek").filter(|m| (60..=10080).contains(m)).unwrap_or(proj.minutes_per_day * 5);
+    proj.days_per_month = p.int("DaysPerMonth").filter(|m| (1..=31).contains(m)).unwrap_or(20);
+    let mpw = proj.minutes_per_week;
+    let cal_uids: HashSet<u32> = proj.calendars.iter().map(|c| c.uid).collect();
+    let cal_ref = |n: &Node| n.int("CalendarUID").filter(|u| *u >= 0 && cal_uids.contains(&(*u as u32))).map(|u| u as u32);
     // custom task fields (extended attributes) with their names
     let mut ext_ids: Vec<u32> = vec![];
     if let Some(ea) = p.child("ExtendedAttributes") {
@@ -370,6 +454,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
         }
     }
     let mut pct_lags: Vec<(usize, usize, f64)> = vec![];
+    let mut file_starts: HashMap<u32, NaiveDateTime> = HashMap::new();
     for t in &raw {
         let uid = t.int("UID").unwrap_or(0) as u32;
         if uid == 0 {
@@ -378,21 +463,31 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
             }
             continue;
         }
-        let dur = scale(parse_iso_dur(&t.txt("Duration")).unwrap_or(0));
+        let dur = parse_iso_dur(&t.txt("Duration")).unwrap_or(0);
         let mut task = Task::new(uid, &t.txt("Name"), dur);
         task.level = t.int("OutlineLevel").unwrap_or(1).max(1) as u32;
         task.percent = t.int("PercentComplete").unwrap_or(0).clamp(0, 100) as u8;
         task.milestone = t.int("Milestone") == Some(1);
         task.notes = t.txt("Notes");
+        task.task_type = TaskType::from_ms(t.int("Type").unwrap_or(0));
+        task.effort_driven = t.int("EffortDriven") == Some(1);
+        task.calendar = cal_ref(t);
+        task.ignore_resource_calendar = t.int("IgnoreResourceCalendar") == Some(1);
+        task.priority = t.int("Priority").filter(|p| (0..=1000).contains(p)).unwrap_or(500) as u32;
+        task.constraint_type = ConstraintType::from_ms(t.int("ConstraintType").unwrap_or(0));
+        task.constraint = if task.constraint_type.needs_date() { parse_dt(&t.txt("ConstraintDate")) } else { None };
+        task.deadline = parse_dt(&t.txt("Deadline"));
+        task.actual_start = parse_dt(&t.txt("ActualStart"));
+        task.actual_finish = parse_dt(&t.txt("ActualFinish")).filter(|_| task.actual_start.is_some());
         let st = parse_dt(&t.txt("Start"));
         if t.int("Manual") == Some(1) {
             task.mode = TaskMode::Manual;
             task.manual_start = parse_dt(&t.txt("ManualStart")).or(st);
             if let Some(md) = parse_iso_dur(&t.txt("ManualDuration")) {
-                task.duration = scale(md);
+                task.duration = md;
             }
-        } else {
-            task.constraint = st;
+        } else if let Some(st) = st {
+            file_starts.insert(uid, st);
         }
         for l in t.all("PredecessorLink") {
             let pu = l.int("PredecessorUID").unwrap_or(-1);
@@ -407,8 +502,8 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
                     0
                 }
                 // elapsed time runs through nights and weekends: count only its working share
-                4 | 6 | 8 | 10 | 12 | 36 | 38 | 40 | 42 | 44 => (raw_lag * WEEK_MIN as f64 / (7.0 * 1440.0)).round() as i64,
-                _ => scale(raw_lag.round() as i64),
+                4 | 6 | 8 | 10 | 12 | 36 | 38 | 40 | 42 | 44 => (raw_lag * mpw as f64 / (7.0 * 1440.0)).round() as i64,
+                _ => raw_lag.round() as i64,
             };
             task.preds.push(Link { pred: pu as u32, kind: LinkType::from_ms(l.int("Type").unwrap_or(1)), lag });
         }
@@ -477,41 +572,102 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
             res.max_units = r.num("MaxUnits").unwrap_or(1.0);
             res.rate = r.num("StandardRate").unwrap_or(0.0);
             res.cost_per_use = r.num("CostPerUse").unwrap_or(0.0);
+            res.calendar = cal_ref(r).filter(|_| res.kind == ResKind::Work);
             proj.resources.push(res);
         }
     }
-    let ruids: HashSet<u32> = proj.resources.iter().map(|r| r.uid).collect();
+    let kinds: HashMap<u32, ResKind> = proj.resources.iter().map(|r| (r.uid, r.kind)).collect();
     if let Some(an) = p.child("Assignments") {
         let idx: HashMap<u32, usize> = proj.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
         for a in an.all("Assignment") {
             let tu = a.int("TaskUID").unwrap_or(-1);
             let ru = a.int("ResourceUID").unwrap_or(-1);
-            if tu < 1 || ru < 1 || !ruids.contains(&(ru as u32)) {
+            let Some(&kind) = kinds.get(&(ru.max(0) as u32)) else { continue };
+            if tu < 1 || ru < 1 {
                 continue;
             }
             if let Some(&i) = idx.get(&(tu as u32)) {
-                if !proj.tasks[i].resources.contains(&(ru as u32)) {
-                    proj.tasks[i].resources.push(ru as u32);
+                let t = &mut proj.tasks[i];
+                if t.has_resource(ru as u32) {
+                    continue;
                 }
+                let units = a.num("Units").unwrap_or(1.0).max(0.0);
+                let work = if kind == ResKind::Work {
+                    parse_iso_dur(&a.txt("Work")).unwrap_or((t.duration as f64 * units).round() as i64)
+                } else {
+                    0
+                };
+                t.assignments.push(Assignment::new(ru as u32, units, work));
             }
         }
     }
     proj.next_uid = proj.tasks.iter().map(|t| t.uid).max().unwrap_or(0) + 1;
     proj.next_res_uid = proj.resources.iter().map(|r| r.uid).max().unwrap_or(0) + 1;
-    proj.relax_import_constraints();
+    proj.schedule();
     for t in proj.tasks.iter_mut() {
         if t.summary {
             t.milestone = false;
         }
     }
-    proj.schedule();
+    proj.keep_file_starts(&file_starts);
     Ok(proj)
+}
+
+fn write_periods(s: &mut String, p: &Periods) {
+    if p.is_empty() {
+        return;
+    }
+    let t = |m: u16| if m >= 1440 { "00:00:00".to_string() } else { format!("{:02}:{:02}:00", m / 60, m % 60) };
+    let _ = write!(s, "<WorkingTimes>");
+    for &(a, b) in p {
+        let _ = write!(s, "<WorkingTime><FromTime>{}</FromTime><ToTime>{}</ToTime></WorkingTime>", t(a), t(b));
+    }
+    let _ = write!(s, "</WorkingTimes>");
+}
+
+fn write_calendar(s: &mut String, c: &WorkCalendar) {
+    let _ = write!(
+        s,
+        "<Calendar><UID>{}</UID><Name>{}</Name><IsBaseCalendar>{}</IsBaseCalendar><IsBaselineCalendar>0</IsBaselineCalendar><BaseCalendarUID>{}</BaseCalendarUID>",
+        c.uid,
+        escape(&c.name),
+        if c.is_base() { 1 } else { 0 },
+        c.base.map(|b| b as i64).unwrap_or(-1)
+    );
+    if c.week.iter().any(|w| w.is_some()) {
+        let _ = write!(s, "<WeekDays>");
+        for (d, w) in c.week.iter().enumerate() {
+            if let Some(p) = w {
+                let _ = write!(s, "<WeekDay><DayType>{}</DayType><DayWorking>{}</DayWorking>", d + 1, if p.is_empty() { 0 } else { 1 });
+                write_periods(s, p);
+                let _ = write!(s, "</WeekDay>");
+            }
+        }
+        let _ = write!(s, "</WeekDays>");
+    }
+    if !c.exceptions.is_empty() {
+        let _ = write!(s, "<Exceptions>");
+        for e in &c.exceptions {
+            let _ = write!(
+                s,
+                "<Exception><EnteredByOccurrences>0</EnteredByOccurrences><TimePeriod><FromDate>{}T00:00:00</FromDate><ToDate>{}T23:59:00</ToDate></TimePeriod><Occurrences>{}</Occurrences><Name>{}</Name><Type>1</Type><DayWorking>{}</DayWorking>",
+                e.from.format("%Y-%m-%d"),
+                e.to.format("%Y-%m-%d"),
+                (e.to - e.from).num_days() + 1,
+                escape(if e.name.is_empty() { "Exception" } else { &e.name }),
+                if e.working() { 1 } else { 0 }
+            );
+            write_periods(s, &e.periods);
+            let _ = write!(s, "</Exception>");
+        }
+        let _ = write!(s, "</Exceptions>");
+    }
+    let _ = writeln!(s, "</Calendar>");
 }
 
 /// Project XML (MSPDI) as Microsoft Project writes it. Elements follow the order of the
 /// MSPDI schema, which Microsoft Project expects.
 pub fn write_mspdi(p: &Project) -> String {
-    let cal = p.calendar();
     let mut s = String::new();
     let _ = writeln!(s, r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     let _ = writeln!(s, r#"<Project xmlns="http://schemas.microsoft.com/project">"#);
@@ -521,19 +677,22 @@ pub fn write_mspdi(p: &Project) -> String {
     if !p.manager.is_empty() {
         let _ = writeln!(s, "<Manager>{}</Manager>", escape(&p.manager));
     }
+    let pcal = p.calendar();
     let _ = writeln!(s, "<ScheduleFromStart>1</ScheduleFromStart>");
     let _ = writeln!(s, "<StartDate>{}</StartDate>", xdt(p.start_moment()));
     let _ = writeln!(s, "<FinishDate>{}</FinishDate>", xdt(p.finish_date()));
     let _ = writeln!(s, "<CurrencySymbol>{}</CurrencySymbol>", escape(&p.currency));
-    let _ = writeln!(s, "<CalendarUID>1</CalendarUID>");
-    let _ = writeln!(s, "<DefaultStartTime>08:00:00</DefaultStartTime>");
-    let _ = writeln!(s, "<DefaultFinishTime>17:00:00</DefaultFinishTime>");
-    let _ = writeln!(s, "<MinutesPerDay>{DAY_MIN}</MinutesPerDay>");
-    let _ = writeln!(s, "<MinutesPerWeek>{WEEK_MIN}</MinutesPerWeek>");
-    let _ = writeln!(s, "<DaysPerMonth>20</DaysPerMonth>");
+    let _ = writeln!(s, "<CalendarUID>{}</CalendarUID>", p.calendar_uid);
+    let day_start = pcal.day_start(p.start).format("%H:%M:%S");
+    let day_end = pcal.day_end(p.start).format("%H:%M:%S");
+    let _ = writeln!(s, "<DefaultStartTime>{day_start}</DefaultStartTime>");
+    let _ = writeln!(s, "<DefaultFinishTime>{day_end}</DefaultFinishTime>");
+    let _ = writeln!(s, "<MinutesPerDay>{}</MinutesPerDay>", p.minutes_per_day);
+    let _ = writeln!(s, "<MinutesPerWeek>{}</MinutesPerWeek>", p.minutes_per_week);
+    let _ = writeln!(s, "<DaysPerMonth>{}</DaysPerMonth>", p.days_per_month);
     let _ = writeln!(s, "<DurationFormat>7</DurationFormat>");
     if let Some(sd) = p.status_date {
-        let _ = writeln!(s, "<StatusDate>{}T17:00:00</StatusDate>", sd.format("%Y-%m-%d"));
+        let _ = writeln!(s, "<StatusDate>{}</StatusDate>", xdt(pcal.day_end(sd)));
     }
     let _ = writeln!(s, "<NewTasksAreManual>0</NewTasksAreManual>");
     let ext: Vec<(usize, &CustomField)> = p.custom_fields.iter().enumerate().filter(|(_, f)| f.field_id >> 16 == 0x0B40).collect();
@@ -551,41 +710,12 @@ pub fn write_mspdi(p: &Project) -> String {
         }
         let _ = writeln!(s, "</ExtendedAttributes>");
     }
-    // calendar
-    let _ = writeln!(s, "<Calendars><Calendar><UID>1</UID><Name>Standard</Name><IsBaseCalendar>1</IsBaseCalendar><BaseCalendarUID>-1</BaseCalendarUID><WeekDays>");
-    for day in 1..=7 {
-        if day == 1 || day == 7 {
-            let _ = writeln!(s, "<WeekDay><DayType>{day}</DayType><DayWorking>0</DayWorking></WeekDay>");
-        } else {
-            let _ = writeln!(s, "<WeekDay><DayType>{day}</DayType><DayWorking>1</DayWorking><WorkingTimes><WorkingTime><FromTime>08:00:00</FromTime><ToTime>12:00:00</ToTime></WorkingTime><WorkingTime><FromTime>13:00:00</FromTime><ToTime>17:00:00</ToTime></WorkingTime></WorkingTimes></WeekDay>");
-        }
+    // calendars: base calendars first, as derived ones refer to them
+    let _ = writeln!(s, "<Calendars>");
+    for c in p.calendars.iter().filter(|c| c.is_base()).chain(p.calendars.iter().filter(|c| !c.is_base())) {
+        write_calendar(&mut s, c);
     }
-    let _ = writeln!(s, "</WeekDays>");
-    // one exception per run of consecutive days off (as Microsoft Project shows them)
-    let mut days = p.holidays.clone();
-    days.sort();
-    days.dedup();
-    let mut runs: Vec<(NaiveDate, NaiveDate)> = vec![];
-    for d in days {
-        match runs.last_mut() {
-            Some((_, end)) if end.succ_opt() == Some(d) => *end = d,
-            _ => runs.push((d, d)),
-        }
-    }
-    if !runs.is_empty() {
-        let _ = writeln!(s, "<Exceptions>");
-        for (a, b) in &runs {
-            let _ = writeln!(
-                s,
-                "<Exception><EnteredByOccurrences>0</EnteredByOccurrences><TimePeriod><FromDate>{}T00:00:00</FromDate><ToDate>{}T23:59:00</ToDate></TimePeriod><Occurrences>{}</Occurrences><Name>Holiday</Name><Type>1</Type><DayWorking>0</DayWorking></Exception>",
-                a.format("%Y-%m-%d"),
-                b.format("%Y-%m-%d"),
-                (*b - *a).num_days() + 1
-            );
-        }
-        let _ = writeln!(s, "</Exceptions>");
-    }
-    let _ = writeln!(s, "</Calendar></Calendars>");
+    let _ = writeln!(s, "</Calendars>");
 
     let wbs = p.wbs_numbers();
     let rollup = p.rollup_cost_work();
@@ -600,37 +730,48 @@ pub fn write_mspdi(p: &Project) -> String {
     );
     for (i, t) in p.tasks.iter().enumerate() {
         let manual = t.mode == TaskMode::Manual;
+        let tcal = p.task_calendar(t);
         let _ = write!(s, "<Task><UID>{}</UID><ID>{}</ID><Name>{}</Name>", t.uid, i + 1, escape(&t.name));
-        let _ = write!(s, "<Type>1</Type><IsNull>0</IsNull>");
+        let _ = write!(s, "<Type>{}</Type><IsNull>0</IsNull>", if t.summary { 1 } else { t.task_type.to_ms() });
         let _ = write!(s, "<WBS>{}</WBS><OutlineNumber>{}</OutlineNumber><OutlineLevel>{}</OutlineLevel>", wbs[i], wbs[i], t.level);
-        let _ = write!(s, "<Priority>500</Priority><Start>{}</Start><Finish>{}</Finish>", xdt(t.start), xdt(t.finish));
+        let _ = write!(s, "<Priority>{}</Priority><Start>{}</Start><Finish>{}</Finish>", t.priority, xdt(t.start), xdt(t.finish));
         let _ = write!(s, "<Duration>{}</Duration>", iso_dur(t.duration));
         if manual {
             let _ = write!(s, "<ManualStart>{}</ManualStart><ManualFinish>{}</ManualFinish><ManualDuration>{}</ManualDuration>", xdt(t.start), xdt(t.finish), iso_dur(t.duration));
         }
         let _ = write!(s, "<DurationFormat>7</DurationFormat>");
         let _ = write!(s, "<Work>{}</Work>", iso_dur((rollup[i].1 * 60.0).round() as i64));
+        let _ = write!(s, "<EffortDriven>{}</EffortDriven>", if t.effort_driven { 1 } else { 0 });
         let _ = write!(s, "<Estimated>0</Estimated>");
         let _ = write!(s, "<Milestone>{}</Milestone><Summary>{}</Summary>", if t.is_milestone() { 1 } else { 0 }, if t.summary { 1 } else { 0 });
         let _ = write!(s, "<Critical>{}</Critical>", if t.critical { 1 } else { 0 });
+        let _ = write!(s, "<LateStart>{}</LateStart><LateFinish>{}</LateFinish>", xdt(t.late_start), xdt(t.late_finish));
+        let _ = write!(s, "<TotalSlack>{}</TotalSlack>", t.slack * 10);
         let _ = write!(s, "<PercentComplete>{}</PercentComplete>", t.percent);
         let _ = write!(s, "<Cost>{:.2}</Cost>", rollup[i].0);
         if !t.summary {
             // progress as actual and remaining time, which is what Microsoft Project schedules from
-            let actual = t.duration * t.percent.min(100) as i64 / 100;
-            if t.percent > 0 {
-                let _ = write!(s, "<ActualStart>{}</ActualStart>", xdt(t.start));
+            let actual = t.actual_duration();
+            let a_start = t.actual_start.or((t.percent > 0).then_some(t.start));
+            let a_finish = t.actual_finish.or((t.percent >= 100).then_some(t.finish));
+            if let Some(a) = a_start {
+                let _ = write!(s, "<ActualStart>{}</ActualStart>", xdt(a));
             }
-            if t.percent >= 100 {
-                let _ = write!(s, "<ActualFinish>{}</ActualFinish>", xdt(t.finish));
+            if let Some(f) = a_finish {
+                let _ = write!(s, "<ActualFinish>{}</ActualFinish>", xdt(f));
             }
             let _ = write!(s, "<ActualDuration>{}</ActualDuration><RemainingDuration>{}</RemainingDuration>", iso_dur(actual), iso_dur(t.duration - actual));
         }
-        if let (Some(c), false) = (t.constraint, manual) {
-            let _ = write!(s, "<ConstraintType>4</ConstraintType><ConstraintDate>{}</ConstraintDate>", xdt(c));
-        } else {
-            let _ = write!(s, "<ConstraintType>0</ConstraintType>");
+        let kind = t.constraint_kind();
+        let _ = write!(s, "<ConstraintType>{}</ConstraintType>", kind.to_ms());
+        let _ = write!(s, "<CalendarUID>{}</CalendarUID>", t.calendar.map(|c| c as i64).unwrap_or(-1));
+        if let (true, Some(c)) = (kind.needs_date(), t.constraint) {
+            let _ = write!(s, "<ConstraintDate>{}</ConstraintDate>", xdt(c));
         }
+        if let Some(d) = t.deadline {
+            let _ = write!(s, "<Deadline>{}</Deadline>", xdt(d));
+        }
+        let _ = write!(s, "<IgnoreResourceCalendar>{}</IgnoreResourceCalendar>", if t.ignore_resource_calendar { 1 } else { 0 });
         if !t.notes.is_empty() {
             let _ = write!(s, "<Notes>{}</Notes>", escape(&t.notes));
         }
@@ -650,7 +791,7 @@ pub fn write_mspdi(p: &Project) -> String {
             }
         }
         if let Some((bs, bf)) = t.baseline {
-            let bd = (cal.to_w(bf) - cal.to_w(bs)).max(0);
+            let bd = tcal.work_between(bs, bf).max(0);
             let _ = write!(
                 s,
                 "<Baseline><Number>0</Number><Start>{}</Start><Finish>{}</Finish><Duration>{}</Duration><DurationFormat>7</DurationFormat><EstimatedDuration>0</EstimatedDuration></Baseline>",
@@ -666,9 +807,9 @@ pub fn write_mspdi(p: &Project) -> String {
     let _ = writeln!(s, "<Resources>");
     let _ = writeln!(s, "<Resource><UID>0</UID><ID>0</ID><Type>1</Type><IsNull>0</IsNull></Resource>");
     for (i, r) in p.resources.iter().enumerate() {
-        let _ = writeln!(
+        let _ = write!(
             s,
-            "<Resource><UID>{}</UID><ID>{}</ID><Name>{}</Name><Type>{}</Type><IsNull>0</IsNull><Initials>{}</Initials><Group>{}</Group><MaxUnits>{:.2}</MaxUnits><StandardRate>{:.2}</StandardRate><StandardRateFormat>2</StandardRateFormat><CostPerUse>{:.2}</CostPerUse></Resource>",
+            "<Resource><UID>{}</UID><ID>{}</ID><Name>{}</Name><Type>{}</Type><IsNull>0</IsNull><Initials>{}</Initials><Group>{}</Group><MaxUnits>{:.2}</MaxUnits><StandardRate>{:.2}</StandardRate><StandardRateFormat>2</StandardRateFormat><CostPerUse>{:.2}</CostPerUse>",
             r.uid,
             i + 1,
             escape(&r.name),
@@ -683,22 +824,26 @@ pub fn write_mspdi(p: &Project) -> String {
             r.rate,
             r.cost_per_use
         );
+        if let Some(c) = r.calendar.filter(|c| p.calendar_by_uid(*c).is_some()) {
+            let _ = write!(s, "<CalendarUID>{c}</CalendarUID>");
+        }
+        let _ = writeln!(s, "</Resource>");
     }
     let _ = writeln!(s, "</Resources>");
     let _ = writeln!(s, "<Assignments>");
     let mut auid = 1;
     for t in &p.tasks {
-        for r in &t.resources {
+        for a in &t.assignments {
             let pct = t.percent.min(100) as i64;
-            let _ = write!(s, "<Assignment><UID>{}</UID><TaskUID>{}</TaskUID><ResourceUID>{}</ResourceUID><PercentWorkComplete>{}</PercentWorkComplete>", auid, t.uid, r, pct);
-            if pct >= 100 {
-                let _ = write!(s, "<ActualFinish>{}</ActualFinish>", xdt(t.finish));
+            let _ = write!(s, "<Assignment><UID>{}</UID><TaskUID>{}</TaskUID><ResourceUID>{}</ResourceUID><PercentWorkComplete>{}</PercentWorkComplete>", auid, t.uid, a.res, pct);
+            if let Some(f) = t.actual_finish.or((pct >= 100).then_some(t.finish)) {
+                let _ = write!(s, "<ActualFinish>{}</ActualFinish>", xdt(f));
             }
-            if pct > 0 {
-                let _ = write!(s, "<ActualStart>{}</ActualStart>", xdt(t.start));
+            if let Some(st) = t.actual_start.or((pct > 0).then_some(t.start)) {
+                let _ = write!(s, "<ActualStart>{}</ActualStart>", xdt(st));
             }
             // only people (work resources) carry hours of work
-            let work = if p.res_by_uid(*r).map_or(true, |x| x.kind == ResKind::Work) { Some(t.duration) } else { None };
+            let work = if p.res_by_uid(a.res).map_or(true, |x| x.kind == ResKind::Work) { Some(a.work) } else { None };
             if let Some(w) = work {
                 let _ = write!(s, "<ActualWork>{}</ActualWork>", iso_dur(w * pct / 100));
             }
@@ -706,7 +851,7 @@ pub fn write_mspdi(p: &Project) -> String {
             if let Some(w) = work {
                 let _ = write!(s, "<RemainingWork>{}</RemainingWork>", iso_dur(w - w * pct / 100));
             }
-            let _ = write!(s, "<Start>{}</Start><Units>1</Units>", xdt(t.start));
+            let _ = write!(s, "<Start>{}</Start><Units>{}</Units>", xdt(t.start), fmt_num(a.units));
             if let Some(w) = work {
                 let _ = write!(s, "<Work>{}</Work>", iso_dur(w));
             }
@@ -776,31 +921,57 @@ mod tests {
 
     const TASK: &str = "<Task><UID>1</UID><ID>1</ID><Name>A</Name><Start>2026-01-05T08:00:00</Start><Duration>PT40H0M0S</Duration><OutlineLevel>1</OutlineLevel></Task>";
 
+    /// Weekdays the project calendar has off, between two dates.
+    fn days_off(p: &Project, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
+        let cal = p.calendar();
+        let mut out = vec![];
+        let mut x = from;
+        while x <= to {
+            if !is_weekend(x) && !cal.is_work_day(x) {
+                out.push(x);
+            }
+            x += chrono::Duration::days(1);
+        }
+        out
+    }
+
     #[test]
     fn recurring_exceptions_pick_only_their_days() {
-        let cal = r#"<Calendar><UID>1</UID><BaseCalendarUID>2</BaseCalendarUID><Exceptions>
+        let cal = r#"<Calendar><UID>1</UID><BaseCalendarUID>2</BaseCalendarUID><IsBaseCalendar>1</IsBaseCalendar><Exceptions>
             <Exception><TimePeriod><FromDate>2026-12-25T00:00:00</FromDate><ToDate>2028-12-25T23:59:00</ToDate></TimePeriod><Occurrences>3</Occurrences><Type>2</Type><Month>11</Month><MonthDay>25</MonthDay><DayWorking>0</DayWorking></Exception>
             <Exception><TimePeriod><FromDate>2026-01-06T00:00:00</FromDate><ToDate>2026-01-20T23:59:00</ToDate></TimePeriod><Type>6</Type><Period>1</Period><DaysOfWeek>4</DaysOfWeek><DayWorking>0</DayWorking></Exception>
             <Exception><TimePeriod><FromDate>2026-05-25T00:00:00</FromDate><ToDate>2027-05-31T23:59:00</ToDate></TimePeriod><Type>3</Type><MonthPosition>4</MonthPosition><MonthItem>4</MonthItem><Month>4</Month><DayWorking>0</DayWorking></Exception>
             <Exception><TimePeriod><FromDate>2026-03-02T00:00:00</FromDate><ToDate>2026-03-02T23:59:00</ToDate></TimePeriod><Type>1</Type><DayWorking>1</DayWorking></Exception>
-            </Exceptions></Calendar>
-            <Calendar><UID>2</UID><Exceptions>
-            <Exception><TimePeriod><FromDate>2026-03-02T00:00:00</FromDate><ToDate>2026-03-03T23:59:00</ToDate></TimePeriod><Type>1</Type><DayWorking>0</DayWorking></Exception>
             </Exceptions></Calendar>"#;
         let p = read_mspdi(&project(cal, "", TASK), "x").unwrap();
         assert_eq!(
-            p.holidays,
-            vec![
-                d(2026, 1, 6),
-                d(2026, 1, 13),
-                d(2026, 1, 20),
-                d(2026, 3, 3), // from the base calendar; Mar 2 is made working in the project calendar
-                d(2026, 5, 25),
-                d(2026, 12, 25),
-                d(2027, 5, 31),
-                d(2028, 12, 25)
-            ]
+            days_off(&p, d(2026, 1, 1), d(2028, 12, 31)),
+            vec![d(2026, 1, 6), d(2026, 1, 13), d(2026, 1, 20), d(2026, 5, 25), d(2026, 12, 25), d(2027, 5, 31), d(2028, 12, 25)]
         );
+    }
+
+    #[test]
+    fn derived_calendars_inherit_from_their_base() {
+        let cal = r#"<Calendar><UID>2</UID><Name>Std</Name><IsBaseCalendar>1</IsBaseCalendar><BaseCalendarUID>-1</BaseCalendarUID><Exceptions>
+            <Exception><TimePeriod><FromDate>2026-03-02T00:00:00</FromDate><ToDate>2026-03-03T23:59:00</ToDate></TimePeriod><Type>1</Type><DayWorking>0</DayWorking></Exception>
+            </Exceptions></Calendar>
+            <Calendar><UID>3</UID><Name>Ana</Name><IsBaseCalendar>0</IsBaseCalendar><BaseCalendarUID>2</BaseCalendarUID>
+            <WeekDays><WeekDay><DayType>6</DayType><DayWorking>1</DayWorking><WorkingTimes><WorkingTime><FromTime>08:00:00</FromTime><ToTime>12:00:00</ToTime></WorkingTime></WorkingTimes></WeekDay></WeekDays>
+            <Exceptions><Exception><TimePeriod><FromDate>2026-03-02T00:00:00</FromDate><ToDate>2026-03-02T23:59:00</ToDate></TimePeriod><Type>1</Type><DayWorking>1</DayWorking>
+            <WorkingTimes><WorkingTime><FromTime>22:00:00</FromTime><ToTime>00:00:00</ToTime></WorkingTime></WorkingTimes></Exception></Exceptions></Calendar>"#;
+        let res = "<Resources><Resource><UID>1</UID><ID>1</ID><Name>Ana</Name><Type>1</Type><CalendarUID>3</CalendarUID></Resource></Resources>";
+        let xml = project(cal, "", TASK).replace("<CalendarUID>1</CalendarUID>", "<CalendarUID>2</CalendarUID>").replace("</Tasks>", &format!("</Tasks>{res}"));
+        let p = read_mspdi(&xml, "x").unwrap();
+        assert_eq!(p.calendar_uid, 2);
+        assert_eq!(p.resources[0].calendar, Some(3));
+        let ana = p.cal(3);
+        assert_eq!(ana.day_minutes(d(2026, 3, 6)), 240); // Friday
+        assert_eq!(ana.day_minutes(d(2026, 3, 2)), 120); // her own exception wins
+        assert_eq!(ana.day_minutes(d(2026, 3, 3)), 0); // the base calendar's holiday
+        // and it all comes back the same
+        let back = read_mspdi(&write_mspdi(&p), "x").unwrap();
+        assert_eq!(back.calendars, p.calendars);
+        assert_eq!(back.resources[0].calendar, Some(3));
     }
 
     #[test]
@@ -818,17 +989,51 @@ mod tests {
             <Task><UID>3</UID><ID>3</ID><Name>C</Name><Start>2026-01-05T08:00:00</Start><Duration>PT7H30M0S</Duration>
               <PredecessorLink><PredecessorUID>1</PredecessorUID><Type>1</Type><LinkLag>100800</LinkLag><LagFormat>8</LagFormat></PredecessorLink></Task>";
         let p = read_mspdi(&project("", "<MinutesPerDay>450</MinutesPerDay>", tasks), "x").unwrap();
-        assert_eq!(p.tasks[0].duration, 5 * DAY_MIN);
-        assert_eq!(p.tasks[1].duration, DAY_MIN);
-        assert_eq!(p.tasks[1].preds[0].lag, 5 * DAY_MIN / 2); // 50 % of 5 days
-        assert_eq!(p.tasks[2].preds[0].lag, WEEK_MIN); // 7 elapsed days = 1 working week
+        assert_eq!(p.minutes_per_day, 450);
+        assert_eq!(p.tasks[0].duration, 5 * 450);
+        assert_eq!(p.fmt_dur(p.tasks[0].duration), "5 days");
+        assert_eq!(p.tasks[1].duration, 450);
+        assert_eq!(p.tasks[1].preds[0].lag, 5 * 450 / 2); // 50 % of 5 days
+        assert_eq!(p.tasks[2].preds[0].lag, 5 * 450); // 7 elapsed days = 1 working week
+    }
+
+    #[test]
+    fn constraints_deadlines_actuals_and_assignments() {
+        let tasks = "<Task><UID>1</UID><ID>1</ID><Name>A</Name><Start>2026-01-05T08:00:00</Start><Duration>PT16H0M0S</Duration><Type>2</Type><EffortDriven>1</EffortDriven>
+              <PercentComplete>50</PercentComplete><ActualStart>2026-01-05T10:00:00</ActualStart><Deadline>2026-01-09T17:00:00</Deadline><Priority>700</Priority></Task>
+            <Task><UID>2</UID><ID>2</ID><Name>B</Name><Start>2026-01-14T08:00:00</Start><Duration>PT8H0M0S</Duration><ConstraintType>2</ConstraintType><ConstraintDate>2026-01-14T08:00:00</ConstraintDate></Task>
+            <Task><UID>3</UID><ID>3</ID><Name>C</Name><Start>2026-01-08T08:00:00</Start><Duration>PT8H0M0S</Duration><ConstraintType>7</ConstraintType><ConstraintDate>2026-01-08T17:00:00</ConstraintDate>
+              <PredecessorLink><PredecessorUID>1</PredecessorUID><Type>1</Type></PredecessorLink></Task>
+            </Tasks><Resources><Resource><UID>1</UID><ID>1</ID><Name>R</Name><Type>1</Type><MaxUnits>1</MaxUnits></Resource>
+              <Resource><UID>2</UID><ID>2</ID><Name>Steel</Name><Type>0</Type></Resource></Resources>
+            <Assignments><Assignment><UID>1</UID><TaskUID>1</TaskUID><ResourceUID>1</ResourceUID><Units>0.5</Units><Work>PT8H0M0S</Work></Assignment>
+              <Assignment><UID>2</UID><TaskUID>1</TaskUID><ResourceUID>2</ResourceUID><Units>12</Units></Assignment></Assignments><Tasks>";
+        let p = read_mspdi(&project("", "", tasks), "x").unwrap();
+        let a = &p.tasks[0];
+        assert_eq!((a.task_type, a.effort_driven, a.priority), (TaskType::FixedWork, true, 700));
+        assert_eq!(a.actual_start, Some(d(2026, 1, 5).and_hms_opt(10, 0, 0).unwrap()));
+        assert_eq!(a.start, d(2026, 1, 5).and_hms_opt(10, 0, 0).unwrap());
+        assert_eq!(a.deadline, Some(d(2026, 1, 9).and_hms_opt(17, 0, 0).unwrap()));
+        assert_eq!(a.assignments, vec![Assignment::new(1, 0.5, 480), Assignment::new(2, 12.0, 0)]);
+        assert_eq!(p.resource_names(a), "R[50%], Steel[12]");
+        assert_eq!((p.tasks[1].constraint_kind(), p.tasks[1].start), (ConstraintType::Mso, d(2026, 1, 14).and_hms_opt(8, 0, 0).unwrap()));
+        assert_eq!(p.tasks[2].constraint_kind(), ConstraintType::Fnlt);
+        // everything survives a round trip
+        let back = read_mspdi(&write_mspdi(&p), "x").unwrap();
+        for (x, y) in p.tasks.iter().zip(&back.tasks) {
+            assert_eq!((x.constraint_kind(), x.constraint, x.deadline, x.actual_start, x.actual_finish), (y.constraint_kind(), y.constraint, y.deadline, y.actual_start, y.actual_finish));
+            assert_eq!((x.task_type, x.effort_driven, x.priority, &x.assignments), (y.task_type, y.effort_driven, y.priority, &y.assignments));
+            assert_eq!((x.start, x.finish), (y.start, y.finish), "{}", x.name);
+        }
     }
 
     #[test]
     fn export_reads_back() {
         let mut p = Project::sample(d(2026, 12, 4));
         p.tasks[1].notes = "bad\u{1}char & <tag>".into();
-        p.holidays = vec![d(2026, 12, 24), d(2026, 12, 25), d(2026, 12, 31)];
+        for (a, b) in [(d(2026, 12, 24), d(2026, 12, 25)), (d(2026, 12, 31), d(2026, 12, 31))] {
+            p.calendars[0].exceptions.push(CalException { name: "Holiday".into(), from: a, to: b, periods: vec![] });
+        }
         p.status_date = Some(d(2026, 12, 1));
         p.custom_fields.push(CustomField { name: "Owner".into(), field: "Text2".into(), field_id: 0x0B40_0000 + 54, numeric: false });
         p.set_custom_value(2, 0, "Ops".into());
@@ -837,12 +1042,13 @@ mod tests {
         assert!(xml.contains("<FromDate>2026-12-24T00:00:00</FromDate><ToDate>2026-12-25T23:59:00</ToDate></TimePeriod><Occurrences>2</Occurrences>"));
         assert!(xml.contains("<FieldName>Text2</FieldName>"));
         let back = read_mspdi(&xml, "x").unwrap();
-        assert_eq!(back.holidays, p.holidays);
+        assert_eq!(back.calendars, p.calendars);
         assert_eq!(back.status_date, p.status_date);
         assert_eq!(back.tasks[1].notes, "badchar & <tag>");
         assert_eq!(back.custom_value(2, 0), "Ops");
         for (a, b) in p.tasks.iter().zip(&back.tasks) {
             assert_eq!((a.start, a.finish, a.percent), (b.start, b.finish, b.percent), "{}", a.name);
+            assert_eq!(a.constraint_kind(), b.constraint_kind(), "{}", a.name);
         }
     }
 }

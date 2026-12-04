@@ -1,17 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod calendar;
 mod chart;
 mod dialogs;
+mod easy;
 mod files;
 mod gantt;
 mod model;
 mod modern;
 mod mpp;
+mod mppbuild;
 mod mppwrite;
+mod mpx;
 mod grid;
 mod icons;
 mod shell;
+mod templates;
 mod theme;
 mod views;
 mod xmlio;
@@ -30,6 +35,132 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    // Make the built-in empty project from Microsoft Project's samples: base, donor, output.
+    if args.len() >= 5 && args[1] == "--make-seed" {
+        let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| {
+            eprintln!("ERROR: {p}: {e}");
+            std::process::exit(1)
+        });
+        match mppbuild::make_seed(&read(&args[2]), &read(&args[3])) {
+            Ok(b) => {
+                std::fs::write(&args[4], b).expect("write");
+                println!("seed written");
+            }
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    // Build a new .mpp file from the built-in empty project (or from a file used as the
+    // template with --from): the sample plan, or the plan in a file given with --plan.
+    if args.len() >= 3 && args[1] == "--mpp-new-test" {
+        let out = &args[2];
+        let mut p = if let Some(i) = args.iter().position(|a| a == "--plan") {
+            files::open_any(std::path::Path::new(&args[i + 1])).unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1)
+            })
+        } else {
+            // the sample plan with more of what Project files hold
+            let mut p = model::Project::sample(chrono::Local::now().date_naive());
+            let d0 = p.tasks[0].start.date();
+            p.calendars[0].exceptions.push(calendar::CalException { name: "Company day".into(), from: d0 + chrono::Duration::days(14), to: d0 + chrono::Duration::days(15), periods: vec![] });
+            p.calendars[0].exceptions.push(calendar::CalException { name: "Short Friday".into(), from: d0 + chrono::Duration::days(25), to: d0 + chrono::Duration::days(25), periods: vec![(480, 720)] });
+            let night = p.alloc_cal_uid();
+            let mut nc = calendar::WorkCalendar::standard(night);
+            nc.name = "Night shift".into();
+            for d in 1..6 {
+                nc.week[d] = Some(vec![(0, 180), (1260, 1440)]);
+            }
+            p.calendars.push(nc);
+            p.tasks[11].calendar = Some(night);
+            let at = p.tasks[8].start + chrono::Duration::days(1);
+            p.set_constraint(8, model::ConstraintType::Snet, Some(at));
+            let (u13, u16) = (p.tasks[13].uid, p.tasks[16].uid);
+            p.tasks[12].preds.push(model::Link { pred: u13, kind: model::LinkType::FF, lag: 240 });
+            p.tasks[18].preds.push(model::Link { pred: u16, kind: model::LinkType::SF, lag: -120 });
+            let mat = p.alloc_res_uid();
+            let mut m = model::Resource::new(mat, "Packing boxes");
+            m.kind = model::ResKind::Material;
+            m.rate = 2.5;
+            m.cost_per_use = 10.0;
+            p.resources.push(m);
+            p.tasks[13].assignments.push(model::Assignment::new(mat, 40.0, 0));
+            p.tasks[17].mode = model::TaskMode::Manual;
+            p.tasks[17].manual_start = Some(p.tasks[17].start);
+            p.tasks[17].priority = 800;
+            p
+        };
+        p.schedule();
+        let res = if let Some(i) = args.iter().position(|a| a == "--from") {
+            let bytes = std::fs::read(&args[i + 1]).expect("read template");
+            let base = mpp::read_mpp_bytes(bytes.clone(), "template").unwrap_or_else(|e| {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1)
+            });
+            mppbuild::build_mpp(mppbuild::Template::Original(&bytes, &base), &p)
+        } else {
+            mppbuild::build_mpp(mppbuild::Template::Seed, &p)
+        };
+        match res {
+            Ok(b) => {
+                std::fs::write(out, b).expect("write");
+                println!("saved: {} tasks, {} resources", p.tasks.len(), p.resources.len());
+            }
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    // Rebuild a .mpp file after changes to its structure: open, insert, delete and indent
+    // tasks, add a resource, a link and an assignment, save into a copy.
+    if args.len() >= 4 && args[1] == "--mpp-rebuild-test" {
+        let bytes = std::fs::read(&args[2]).expect("read");
+        let base = mpp::read_mpp_bytes(bytes.clone(), "test").unwrap_or_else(|e| {
+            eprintln!("ERROR: {e}");
+            std::process::exit(1)
+        });
+        let mut p = base.clone();
+        let leaves: Vec<usize> = (0..p.tasks.len()).filter(|&i| !p.tasks[i].summary).collect();
+        // a new task after the second leaf, on its level
+        let at = leaves.get(1).copied().unwrap_or(0) + 1;
+        let uid = p.alloc_uid();
+        let mut t = model::Task::new(uid, "Yeni görev", 2 * p.minutes_per_day);
+        t.level = p.tasks[at - 1].level;
+        let prev = p.tasks[at - 1].uid;
+        t.preds.push(model::Link { pred: prev, kind: model::LinkType::FS, lag: 0 });
+        p.tasks.insert(at, t);
+        // a new resource on the new task
+        let ru = p.alloc_res_uid();
+        p.resources.push(model::Resource::new(ru, "Yeni Kaynak"));
+        p.tasks[at].assignments.push(model::Assignment::new(ru, 1.0, 2 * p.minutes_per_day));
+        // delete a leaf further down, indent another under its predecessor
+        let leaves: Vec<usize> = (0..p.tasks.len()).filter(|&i| !p.tasks[i].summary).collect();
+        if let Some(&d) = leaves.get(5) {
+            p.delete_rows(&[d]);
+        }
+        let leaves: Vec<usize> = (0..p.tasks.len()).filter(|&i| !p.tasks[i].summary).collect();
+        if let Some(&k) = leaves.iter().find(|&&k| k > 0 && k + 1 < p.tasks.len() && !p.tasks[k - 1].summary && p.tasks[k - 1].level == p.tasks[k].level && p.tasks[k + 1].level <= p.tasks[k].level) {
+            p.tasks[k].level += 1;
+        }
+        p.normalize_levels();
+        p.schedule();
+        match mppbuild::build_mpp(mppbuild::Template::Original(&bytes, &base), &p) {
+            Ok(b) => {
+                std::fs::write(&args[3], b).expect("write");
+                println!("saved: {} tasks, {} resources", p.tasks.len(), p.resources.len());
+            }
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // Check for saving into .mpp: open, make a few edits, save into a copy.
     if args.len() >= 4 && args[1] == "--mpp-edit-test" {
         let src = std::path::Path::new(&args[2]);
@@ -38,18 +169,30 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1)
         });
         let mut p = base.clone();
-        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap_or(0);
+        let leaves: Vec<usize> = (0..p.tasks.len()).filter(|&i| !p.tasks[i].summary).collect();
+        let leaf = leaves.first().copied().unwrap_or(0);
         p.tasks[leaf].name = format!("{} (düzenlendi)", p.tasks[leaf].name);
-        p.tasks[leaf].percent = 50;
+        p.set_percent(leaf, 50);
         p.tasks[leaf].notes = "Not: çalışma güncellendi\nikinci satır".into();
-        if let Some(t) = p.tasks.iter_mut().filter(|t| !t.summary).nth(3) {
-            t.duration += 480;
+        if let Some(&i) = leaves.get(3) {
+            let d = p.tasks[i].duration + p.minutes_per_day;
+            p.set_duration(i, d);
+        }
+        if let Some(&i) = leaves.last() {
+            let at = p.tasks[i].start;
+            p.set_constraint(i, model::ConstraintType::Mso, Some(at));
+            p.tasks[i].deadline = Some(p.tasks[i].finish + chrono::Duration::days(7));
+            p.tasks[i].priority = 700;
+            if !p.tasks[i].assignments.is_empty() {
+                p.set_assignment_units(i, 0, 0.5);
+            }
         }
         if !p.custom_fields.is_empty() {
             p.set_custom_value(leaf, 0, "42.5".into());
         }
         if let Some(r) = p.resources.first_mut() {
             r.name = format!("{} Yeni", r.name);
+            r.rate += 1.0;
         }
         p.schedule();
         match mppwrite::write_mpp(src, std::path::Path::new(&args[3]), &base, &p) {
@@ -94,6 +237,21 @@ fn main() -> eframe::Result<()> {
         .with_title("PlanDeck")
         .with_inner_size([1440.0, 880.0])
         .with_min_inner_size([800.0, 500.0]);
+    // macOS icons sit inside a transparent margin (824px art on a 1024px canvas) so the
+    // Dock shows them at the same size as other apps; other platforms use the full-bleed art.
+    #[cfg(target_os = "macos")]
+    let icon_png: &[u8] = include_bytes!("../assets/icon/plandeck-macos.png");
+    #[cfg(not(target_os = "macos"))]
+    let icon_png: &[u8] = include_bytes!("../assets/icon/plandeck-icon.png");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(icon_png) {
+        viewport = viewport.with_icon(icon);
+    }
+    // macOS: no title bar strip; the content runs to the top edge and the traffic-light
+    // buttons float over the sidebar. The app's own header areas drag the window.
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    }
     // PLANDECK_SHOT_FOREGROUND=1 lets the screenshot window take focus; on macOS a window
     // that never becomes active may not be redrawn, so the capture would never happen.
     let background_shot = shot.is_some() && std::env::var_os("PLANDECK_SHOT_FOREGROUND").is_none();

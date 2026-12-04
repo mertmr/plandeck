@@ -129,6 +129,7 @@ impl PlanApp {
                 }
             });
             if let Some(t) = typed {
+                self.welcome_hidden = true;
                 let row = self.primary().unwrap_or(self.proj.tasks.len());
                 self.start_edit(row, Col::Name);
                 if let Some(e) = &mut self.edit {
@@ -228,6 +229,53 @@ impl PlanApp {
         }
     }
 
+    /// Save the project in the background shortly after each change (or every few minutes,
+    /// like Microsoft Project's "Auto save every N minutes" option). Untitled projects are left
+    /// alone (there is nowhere to save them without asking), and nothing is saved in the middle
+    /// of an edit, a drag or an open dialog.
+    fn autosave(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        if !self.dirty {
+            self.dirty_since = None;
+            return;
+        }
+        let since = *self.dirty_since.get_or_insert(now);
+        let secs = self.prefs.autosave_every() as f64;
+        if !self.prefs.autosave || self.path.is_none() || self.shot.is_some() {
+            return;
+        }
+        let due = since + secs;
+        if now < due {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+            return;
+        }
+        let busy = self.dialog.is_some() || self.edit.is_some() || self.drag.is_some() || self.board_drag.is_some() || self.col_drag.is_some() || ctx.input(|i| i.pointer.any_down());
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs.min(5.0)));
+            return;
+        }
+        let Some(path) = self.path.clone() else { return };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let before = self.status.clone();
+        if self.save_to(path) {
+            // Saving after every change would flash a message all the time; the badge in the
+            // top bar already shows "Saved".
+            self.status = if secs < 60.0 { before } else { format!("Auto-saved {name}") };
+            self.dirty_since = None;
+        } else {
+            // Don't interrupt with an error dialog; say so and try again a little later.
+            let why = match self.dialog.take() {
+                Some(Dialog::Message { text, .. }) => text,
+                other => {
+                    self.dialog = other;
+                    String::new()
+                }
+            };
+            self.status = if why.is_empty() { format!("Couldn't auto-save {name}") } else { format!("Couldn't auto-save {name}: {why}") };
+            self.dirty_since = Some(now + (30.0 - secs).max(0.0));
+        }
+    }
+
     fn handle_drops(&mut self, ctx: &Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
         if let Some(p) = dropped.into_iter().next() {
@@ -251,9 +299,18 @@ impl eframe::App for PlanApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
+            if self.quit_quietly() {
+                self.allow_close = true;
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
+            }
         }
+        self.anchors.clear();
+        if self.shot.is_none() && (ctx.zoom_factor() - self.prefs.ui_scale).abs() > 0.001 {
+            ctx.set_zoom_factor(self.prefs.ui_scale.clamp(0.8, 1.6));
+        }
+        let welcome = self.show_welcome();
 
         let t = th();
         Panel::left("sidebar")
@@ -269,7 +326,7 @@ impl eframe::App for PlanApp {
             let tb = Rect::from_min_size(pos2(full.left(), top.bottom()), vec2(full.width(), TOOLBAR_H));
             self.toolbar(ui, tb);
             let mut y = tb.bottom() + 2.0;
-            if matches!(self.view, View::Grid | View::Board) && !self.prefs.hide_summary && full.height() > 560.0 {
+            if !welcome && matches!(self.view, View::Grid | View::Board) && !self.prefs.hide_summary && full.height() > 560.0 {
                 let sr = Rect::from_min_max(pos2(full.left() + PAD, y), pos2(full.right() - PAD, y + SUMMARY_H));
                 self.summary_cards(ui, sr);
                 y = sr.bottom() + 14.0;
@@ -290,6 +347,7 @@ impl eframe::App for PlanApp {
             let mut cui = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("view"));
             cui.set_clip_rect(inner);
             match self.view {
+                _ if welcome => self.welcome_view(&mut cui),
                 View::Grid => self.grid_view(&mut cui),
                 View::Board => self.board_view(&mut cui),
                 View::Gantt | View::Tracking | View::TaskSheet => self.task_view(&mut cui),
@@ -307,6 +365,8 @@ impl eframe::App for PlanApp {
         self.toast(&ctx);
 
         self.show_dialogs(&ctx);
+        self.draw_tips(&ctx);
+        self.draw_confetti(&ctx);
 
         let acts = std::mem::take(&mut self.actions);
         for a in acts {
@@ -326,6 +386,8 @@ impl eframe::App for PlanApp {
         if self.allow_close && self.shot.is_none() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
+        self.autosave(&ctx);
+        self.recovery_tick(&ctx);
         self.update_title(&ctx);
     }
 }

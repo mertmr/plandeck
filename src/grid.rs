@@ -2,8 +2,8 @@
 //! and the Board view (task cards grouped by progress).
 
 use crate::app::*;
-use crate::gantt::scrollbar;
-use crate::model::*;
+use crate::gantt::{scrollbar, CellLook};
+use crate::icons::Icon;
 use crate::modern::*;
 use chrono::{NaiveDate, NaiveDateTime};
 use egui::*;
@@ -190,8 +190,24 @@ impl PlanApp {
 
     pub fn grid_columns(&self) -> Vec<GCol> {
         let mut v = vec![GCol::Num, GCol::Check, GCol::Name];
-        v.extend(self.grid_movable_order().into_iter().filter(|c| !self.grid_col_hidden(*c)));
+        let simple = self.simple();
+        v.extend(self.grid_movable_order().into_iter().filter(|c| !self.grid_col_hidden(*c) && !(simple && matches!(c, GCol::Effort | GCol::Remaining))));
         v
+    }
+
+    /// Microsoft Project's name for a Grid column (shown when Simple mode uses everyday words).
+    pub fn gcol_project_name(&self, c: GCol) -> &'static str {
+        match c {
+            GCol::Assigned => "Resource Names",
+            GCol::Depends => "Predecessors",
+            GCol::Duration => "Duration",
+            GCol::Effort => "Work",
+            GCol::Remaining => "Remaining Work",
+            GCol::Start => "Start",
+            GCol::Finish => "Finish",
+            GCol::Pct => "% Complete",
+            _ => "",
+        }
     }
 
     /// Put column `c` at position `to` among the visible movable columns.
@@ -214,12 +230,21 @@ impl PlanApp {
         self.proj.grid_hidden.retain(|k| *k != key && GCol::from_key(k) != Some(c));
         if !show {
             self.proj.grid_hidden.push(key);
-            self.status = format!("Hid the \"{}\" column. Show it again from the settings (gear) menu.", self.gcol_title(c));
+            self.status = format!("Hid the \"{}\" column. Show it again with the Columns button at the top-left of the grid.", self.gcol_title(c));
         }
         self.remember_columns();
     }
 
     pub fn gcol_title(&self, c: GCol) -> String {
+        if self.simple() {
+            match c {
+                GCol::Assigned => return "Who".into(),
+                GCol::Depends => return "Comes after".into(),
+                GCol::Duration => return "Length".into(),
+                GCol::Pct => return "Done".into(),
+                _ => {}
+            }
+        }
         match c {
             GCol::Num | GCol::Check => String::new(),
             GCol::Name => "Name".into(),
@@ -307,20 +332,6 @@ impl PlanApp {
         let painter = ui.painter_at(full);
         painter.rect_filled(full, 0.0, th().surface);
 
-        // header
-        for &(c, cx, cw) in &col_x {
-            let title = self.gcol_title(c);
-            if title.is_empty() {
-                continue;
-            }
-            let hp = painter.with_clip_rect(Rect::from_min_max(pos2(cx, area.top()), pos2(cx + cw, area.top() + G_HEAD_H)).intersect(clip_for(c)));
-            let cy = area.top() + G_HEAD_H / 2.0;
-            let g = trunc(&hp, &title, rg(14.0), th().ink2, cw - 34.0);
-            let gw = g.size().x;
-            let tx = if c.right() { cx + cw - 16.0 - gw - 14.0 } else if c == GCol::Name { cx + 30.0 } else { cx + 8.0 };
-            put(&hp, pos2(tx, cy), g, th().ink2);
-            chevron_down(&hp, pos2(tx + gw + 10.0, cy + 1.0), 4.0, th().ink2);
-        }
         painter.line_segment([pos2(area.left(), body.top()), pos2(area.right(), body.top())], Stroke::new(1.0, th().line));
 
         // ---- moving columns: drag a header, or click it for a menu ----
@@ -334,6 +345,12 @@ impl PlanApp {
                 continue;
             }
             let r = ui.interact(hr, Id::new(("grid_head", c.key())), Sense::click_and_drag());
+            let pn = self.gcol_project_name(c);
+            let r = if self.simple() && !pn.is_empty() && pn != self.gcol_title(c) && self.col_drag.is_none() {
+                r.on_hover_text(format!("Called \"{pn}\" in Microsoft Project. Drag to move, click for options."))
+            } else {
+                r
+            };
             if r.hovered() && self.col_drag.is_none() {
                 painter.with_clip_rect(hr).rect_filled(hr.shrink2(vec2(2.0, 6.0)), 3.0, th().hover);
                 ctx.set_cursor_icon(CursorIcon::Grab);
@@ -345,6 +362,48 @@ impl PlanApp {
             if r.clicked() {
                 self.toggle_menu(Menu::Column(c), pos2(cx, head_top + G_HEAD_H));
             }
+        }
+        // "Columns" button in the empty top-left corner, and the Name header: show or hide columns
+        {
+            let corner = Rect::from_min_size(pos2(area.left(), head_top), vec2(frozen_fixed, G_HEAD_H));
+            let name_head = col_x.iter().find(|x| x.0 == GCol::Name).map(|&(_, cx, cw)| Rect::from_min_size(pos2(cx, head_top), vec2(cw, G_HEAD_H)));
+            let open = matches!(self.menu, Some((Menu::Columns, _)));
+            let r = ui.interact(corner, Id::new("grid_columns_btn"), Sense::click()).on_hover_text("Show or hide columns");
+            let btn = Rect::from_center_size(corner.center(), vec2(48.0, 30.0));
+            if r.hovered() || open {
+                painter.rect_filled(btn, 6.0, th().hover);
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let col = if open { th().accent } else { th().ink2 };
+            crate::icons::draw(&painter, Icon::Sheet, pos2(btn.center().x - 6.0, btn.center().y), 15.0, col);
+            chevron_down(&painter, pos2(btn.center().x + 12.0, btn.center().y + 1.0), 4.0, col);
+            let mut clicked = r.clicked();
+            if let Some(nr) = name_head {
+                let nr = nr.intersect(frozen_clip);
+                let nresp = ui.interact(nr, Id::new("grid_head_name"), Sense::click()).on_hover_text("Show or hide columns");
+                if nresp.hovered() && self.col_drag.is_none() {
+                    painter.with_clip_rect(nr).rect_filled(nr.shrink2(vec2(2.0, 6.0)), 3.0, th().hover);
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                clicked |= nresp.clicked();
+            }
+            if clicked {
+                self.toggle_menu(Menu::Columns, pos2(area.left(), head_top + G_HEAD_H));
+            }
+        }
+        // header labels, painted after the hover highlight so it never covers them
+        for &(c, cx, cw) in &col_x {
+            let title = self.gcol_title(c);
+            if title.is_empty() {
+                continue;
+            }
+            let hp = painter.with_clip_rect(Rect::from_min_max(pos2(cx, area.top()), pos2(cx + cw, area.top() + G_HEAD_H)).intersect(clip_for(c)));
+            let cy = area.top() + G_HEAD_H / 2.0;
+            let g = trunc(&hp, &title, rg(14.0), th().ink2, cw - 34.0);
+            let gw = g.size().x;
+            let tx = if c.right() { cx + cw - 16.0 - gw - 14.0 } else if c == GCol::Name { cx + 30.0 } else { cx + 8.0 };
+            put(&hp, pos2(tx, cy), g, th().ink2);
+            chevron_down(&hp, pos2(tx + gw + 10.0, cy + 1.0), 4.0, th().ink2);
         }
         if let Some(dc) = self.col_drag {
             let (ptr, released, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.any_released(), i.pointer.primary_down()));
@@ -387,6 +446,7 @@ impl PlanApp {
         let count = (body.height() / G_ROW_H).ceil() as usize + 2;
         let roll = self.proj.rollup_cost_work();
         let today = self.today;
+        let simple = self.simple();
         let editing_row = self.edit.as_ref().filter(|e| !e.resource).map(|e| e.row);
         for k in first..(first + count).min(vis.len() + 1) {
             let y = body.top() + k as f32 * G_ROW_H - self.grid_scroll_y;
@@ -412,14 +472,19 @@ impl PlanApp {
             let hovered = hover.map(|p| row.contains(p)).unwrap_or(false);
             if selected && self.sel.len() > 1 {
                 bp.rect_filled(row, 0.0, th().accent_soft);
-            } else if hovered {
+            } else if hovered || editing_row == Some(i) {
                 bp.rect_filled(row, 0.0, th().hover);
             }
             bp.line_segment([pos2(area.left(), row.bottom()), pos2(area.right(), row.bottom())], Stroke::new(1.0, th().line));
             let done = t.percent >= 100;
             let bold = t.summary;
             let font = |s: f32| if bold { sb(s) } else { rg(s) };
+            let edit_here = editing_row == Some(i);
+            let edit_col = self.edit.as_ref().filter(|_| edit_here).map(|e| e.col);
             for &(c, cx, cw) in &col_x {
+                if c != GCol::Name && edit_col.is_some() && c.edit_col() == edit_col {
+                    continue; // the editor box draws this cell
+                }
                 let cell = Rect::from_min_max(pos2(cx, y), pos2(cx + cw, y + G_ROW_H));
                 let p = bp.with_clip_rect(cell.intersect(clip_for(c)).intersect(body));
                 let cy = cell.center().y;
@@ -459,10 +524,10 @@ impl PlanApp {
                             }
                         }
                         let tx = x0 + 22.0;
-                        let selected_one = selected && self.sel.len() == 1;
+                        let selected_one = selected && self.sel.len() == 1 && !edit_here;
                         let reserve = if selected_one { 64.0 } else { 12.0 };
                         let col = if done && !t.summary { th().ink2 } else { th().ink };
-                        if editing_row != Some(i) || self.edit.as_ref().map(|e| e.col != Col::Name).unwrap_or(true) {
+                        if edit_col != Some(Col::Name) {
                             let g = trunc(&p, &t.name, font(15.0), col, cell.right() - tx - reserve);
                             let gw = g.size().x;
                             put(&p, pos2(tx, cy), g, col);
@@ -494,7 +559,7 @@ impl PlanApp {
                         }
                     }
                     GCol::Assigned => {
-                        let names: Vec<String> = t.resources.iter().filter_map(|u| self.proj.resources.iter().find(|r| r.uid == *u)).map(|r| r.name.clone()).collect();
+                        let names: Vec<String> = t.resource_uids().filter_map(|u| self.proj.resources.iter().find(|r| r.uid == u)).map(|r| r.name.clone()).collect();
                         let mut ax = cell.left() + 8.0 + 13.0;
                         if names.len() == 1 {
                             avatar(&p, pos2(ax, cy), 13.0, &names[0]);
@@ -517,7 +582,7 @@ impl PlanApp {
                         let mut dx = cell.left() + 8.0;
                         let ids: Vec<usize> = t.preds.iter().filter_map(|l| self.proj.index_of_uid(l.pred)).map(|r| r + 1).collect();
                         for (m, id) in ids.iter().enumerate() {
-                            let label = id.to_string();
+                            let label = if simple && ids.len() == 1 { crate::easy::short_name(&self.proj.tasks[id - 1].name) } else { id.to_string() };
                             let g = p.layout_no_wrap(label, rg(14.0), th().ink);
                             let w = (g.size().x + 16.0).max(28.0);
                             if dx + w > cell.right() - 6.0 {
@@ -531,17 +596,18 @@ impl PlanApp {
                             dx += w + 6.0;
                         }
                     }
-                    GCol::Duration => right_text(&fmt_duration(t.duration), font(15.0)),
+                    GCol::Duration => right_text(&self.proj.fmt_dur(t.duration), font(15.0)),
                     GCol::Effort => right_text(&hours(roll[i].1), font(15.0)),
                     GCol::Remaining => {
                         let rem = roll[i].1 * (100.0 - t.percent as f64) / 100.0;
                         right_text(&hours(rem), font(15.0));
                     }
                     GCol::Start => {
-                        p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, us_date(t.start), font(15.0), th().ink);
+                        let label = if simple { crate::easy::friendly_date(t.start.date(), today) } else { us_date(t.start) };
+                        p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, label, font(15.0), th().ink);
                     }
                     GCol::Finish => {
-                        let label = us_date(t.finish);
+                        let label = if simple { crate::easy::friendly_date(t.finish.date(), today) } else { us_date(t.finish) };
                         match due_state(t.finish, t.percent, today) {
                             Some((fill, is_today)) => {
                                 let text = if is_today { "Today".to_string() } else { label };
@@ -577,6 +643,47 @@ impl PlanApp {
             (k, hit)
         };
         let mods = ui.input(|i| i.modifiers);
+        // hovering a date says how far away it is and why it's there
+        if self.edit.is_none() && self.col_drag.is_none() && self.board_drag.is_none() && self.menu.is_none() {
+            if let Some(hp) = resp.hover_pos() {
+                let (k, hit) = locate(hp);
+                if let (Some(&i), Some((c @ (GCol::Start | GCol::Finish), _, _))) = (vis.get(k), hit) {
+                    let t = &self.proj.tasks[i];
+                    let d = if c == GCol::Start { t.start.date() } else { t.finish.date() };
+                    let head = format!("{} – {}", crate::easy::friendly_date(d, today), crate::easy::relative_days(d, today));
+                    let why = self.why_dates(i);
+                    resp.clone().on_hover_ui(|ui| {
+                        ui.set_max_width(320.0);
+                        ui.label(RichText::new(head).strong());
+                        for line in &why {
+                            ui.label(line);
+                        }
+                    });
+                } else if let (Some(&i), Some((GCol::Assigned, cx, cw))) = (vis.get(k), hit) {
+                    // stacked avatars only show initials, so hovering one names the person;
+                    // the "+N" bubble lists everyone it stands for
+                    let names: Vec<String> = self.proj.tasks[i]
+                        .resource_uids()
+                        .filter_map(|u| self.proj.resources.iter().find(|r| r.uid == u))
+                        .map(|r| r.name.clone())
+                        .collect();
+                    if names.len() > 1 {
+                        let cy = body.top() + k as f32 * G_ROW_H - scroll_y + G_ROW_H / 2.0;
+                        let fit = (((cw - 16.0) / 32.0).floor() as usize).max(1);
+                        let shown = if names.len() > fit { fit - 1 } else { names.len() };
+                        let slot = ((hp.x - (cx + 8.0)) / 32.0).floor().max(0.0) as usize;
+                        let centre = pos2(cx + 8.0 + 13.0 + slot as f32 * 32.0, cy);
+                        if hp.distance(centre) <= 14.5 {
+                            if slot < shown {
+                                people_tip(ui.ctx(), centre, 13.0, &names[slot..slot + 1]);
+                            } else if slot == shown && names.len() > shown {
+                                people_tip(ui.ctx(), centre, 13.0, &names[shown..]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if resp.clicked() || resp.secondary_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let (k, hit) = locate(pos);
@@ -668,14 +775,20 @@ impl PlanApp {
                 match (k, gc.and_then(|g| col_x.iter().find(|c| c.0 == g).copied())) {
                     (Some(k), Some((g, cx, cw))) => {
                         let y = body.top() + k as f32 * G_ROW_H - self.grid_scroll_y;
-                        let mut cell = Rect::from_min_size(pos2(cx, y + 3.0), vec2(cw, G_ROW_H - 6.0));
-                        if g == GCol::Name {
+                        // the box sits where the cell's own text is drawn, so the value doesn't jump
+                        let text_x = if g == GCol::Name {
                             let lvl = if e.row < n { self.proj.tasks[e.row].level } else { 1 };
-                            cell.min.x += 8.0 + (lvl as f32 - 1.0) * 22.0 + 16.0;
-                        }
-                        let cell = cell.intersect(clip_for(g));
+                            cx + 8.0 + (lvl as f32 - 1.0) * 22.0 + 22.0
+                        } else {
+                            cx + 8.0
+                        };
+                        let pad_left = 5.0;
+                        let left = if g.right() { cx + 2.0 } else { text_x - pad_left - 1.5 };
+                        let box_r = Rect::from_min_max(pos2(left, y + 4.0), pos2(cx + cw - 2.5, y + G_ROW_H - 4.0));
+                        let cell = box_r.intersect(clip_for(g));
+                        let look = CellLook { font_size: 15.0, radius: 6.0, pad_left, pad_right: 12.0, right: g.right(), select_all: true };
                         if cell.width() > 20.0 {
-                            self.run_cell_editor(ui, cell, e, 15.0);
+                            self.run_cell_editor(ui, cell, e, look);
                         } else {
                             self.edit = None;
                         }
@@ -812,8 +925,8 @@ impl PlanApp {
                     }
                 }
                 let mut ax = card.right() - 22.0;
-                for u in t.resources.iter().rev().take(4) {
-                    if let Some(r) = self.proj.resources.iter().find(|r| r.uid == *u) {
+                for u in t.assignments.iter().rev().take(4).map(|a| a.res) {
+                    if let Some(r) = self.proj.resources.iter().find(|r| r.uid == u) {
                         avatar(&cp, pos2(ax, by), 11.0, &r.name);
                         ax -= 18.0;
                     }

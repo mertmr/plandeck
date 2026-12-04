@@ -171,15 +171,44 @@ pub enum Action {
     ToggleCritical,
     ToggleBaseline,
     ToggleSummaryCards,
+    /// Show or hide tasks that are 100% complete.
+    ToggleDoneTasks,
     ToggleTimelineStrip,
     ToggleSidebar,
     SetTheme(crate::theme::ThemeMode),
+    /// Turn auto save on with this interval in seconds.
+    SetAutoSave(u32),
+    /// The AutoSave switch: on (saving an untitled project first) or off.
+    ToggleAutoSave,
     CommandPalette,
     SelectAll,
     FocusSearch,
     GoToToday,
     /// Select a task, open its outline and bring it into view.
     RevealTask(usize),
+    /// Start a new project from one of the example templates (welcome screen).
+    LoadTemplate(&'static str),
+    /// Leave the welcome screen for an empty plan and start typing the first task.
+    StartBlank,
+    /// Open the copy of unsaved work kept from last time.
+    RestoreRecovery,
+    DiscardRecovery,
+    /// Simple mode (fewer tools, plain words) on or off.
+    ToggleSimple,
+    /// Text size of the whole window.
+    SetScale(f32),
+    /// Pick a timeline zoom level.
+    SetZoom(usize),
+    /// Make the second task (uid) come after the first (a finish-to-start link).
+    LinkPair(u32, u32),
+    /// Mark a task (row) as done.
+    MarkDone(usize),
+    /// Show the first-run tips again.
+    ShowTips,
+    /// Select a task and open its details.
+    RevealTaskInfo(usize),
+    /// Open the list of things that need attention.
+    ShowAttention,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -214,10 +243,14 @@ pub enum Menu {
     Settings,
     Row(usize),
     Column(crate::grid::GCol),
+    /// Show or hide Grid columns (the button in the grid's top-left corner).
+    Columns,
+    /// Things that need attention, with fixes.
+    Attention,
 }
 
 /// Settings kept between sessions (column layout).
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Prefs {
     #[serde(default)]
     pub grid_order: Vec<String>,
@@ -234,6 +267,66 @@ pub struct Prefs {
     pub sidebar_collapsed: bool,
     #[serde(default)]
     pub hide_summary: bool,
+    /// Hide tasks that are 100% complete in the task views (a view filter, not saved in the project).
+    #[serde(default)]
+    pub hide_done: bool,
+    /// Save the open project automatically while it has unsaved changes.
+    #[serde(default = "yes")]
+    pub autosave: bool,
+    /// How long after a change auto save runs, in seconds (0 = the default of 1 second).
+    #[serde(default)]
+    pub autosave_seconds: u32,
+    /// Simple mode: fewer tools and everyday words.
+    #[serde(default = "yes")]
+    pub simple: bool,
+    /// Text size of the whole window (1.0 = normal).
+    #[serde(default = "one")]
+    pub ui_scale: f32,
+    /// The first-run tips have been shown.
+    #[serde(default)]
+    pub tips_done: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+fn one() -> f32 {
+    1.0
+}
+
+impl Default for Prefs {
+    fn default() -> Prefs {
+        Prefs {
+            grid_order: vec![],
+            grid_hidden: vec![],
+            table_order: vec![],
+            recent: vec![],
+            theme: Default::default(),
+            sidebar_collapsed: false,
+            hide_summary: false,
+            hide_done: false,
+            autosave: true,
+            autosave_seconds: 0,
+            simple: true,
+            ui_scale: 1.0,
+            tips_done: false,
+        }
+    }
+}
+
+impl Prefs {
+    /// The auto save interval in seconds.
+    pub fn autosave_every(&self) -> u32 {
+        if self.autosave_seconds == 0 { 1 } else { self.autosave_seconds }
+    }
+
+    /// How often auto save runs, in words ("after every change", "every 5 minutes").
+    pub fn autosave_when(&self) -> String {
+        match self.autosave_every() {
+            s if s < 60 => "after every change".into(),
+            s => format!("every {} minutes", s / 60),
+        }
+    }
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
@@ -312,6 +405,19 @@ pub struct PlanApp {
     pub palette: Option<crate::modern::Palette>,
     /// Whether the dark theme is currently applied (None before the first frame).
     pub dark_applied: Option<bool>,
+    /// When (in egui time) the project last went from saved to having unsaved changes.
+    pub dirty_since: Option<f64>,
+    /// The welcome screen was left for an empty plan.
+    pub welcome_hidden: bool,
+    pub confetti: Option<crate::easy::Confetti>,
+    /// Which first-run tip is showing.
+    pub tip_step: usize,
+    /// Where some controls were drawn this frame (for the tips to point at).
+    pub anchors: std::collections::HashMap<&'static str, Rect>,
+    /// The name of the plan in the copy of unsaved work from last time.
+    pub recovery_name: Option<String>,
+    /// When the copy of unsaved work was last written (egui time).
+    pub recovery_at: f64,
 }
 
 pub const ZOOMS: [f32; 8] = [1.5, 3.0, 6.0, 10.0, 16.0, 24.0, 36.0, 56.0];
@@ -322,8 +428,18 @@ impl PlanApp {
         crate::modern::install_fonts(ctx);
         crate::theme::apply(ctx, false);
         let today = chrono::Local::now().date_naive();
+        // Start on a blank project, like Microsoft Project. The screenshot and dialog-check
+        // modes use the sample project so there is something to look at.
+        let demo = (shot.is_some() && std::env::var_os("PLANDECK_WELCOME").is_none()) || std::env::var_os("PLANDECK_DIALOG").is_some();
+        let proj = if demo {
+            Project::sample(today)
+        } else {
+            let mut p = Project::new_blank(today);
+            p.schedule();
+            p
+        };
         let mut app = PlanApp {
-            proj: Project::sample(today),
+            proj,
             path: None,
             dirty: false,
             undo: vec![],
@@ -374,10 +490,26 @@ impl PlanApp {
             focus_search: false,
             palette: None,
             dark_applied: None,
+            dirty_since: None,
+            welcome_hidden: false,
+            confetti: None,
+            tip_step: 0,
+            anchors: Default::default(),
+            recovery_name: None,
+            recovery_at: 0.0,
         };
-        app.sel = vec![6];
+        if demo {
+            app.sel = vec![6];
+        }
         app.prefs = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         app.table_order = app.prefs.table_order.clone();
+        // PLANDECK_SIMPLE=0/1 overrides Simple mode (used for checking both looks)
+        if let Ok(v) = std::env::var("PLANDECK_SIMPLE") {
+            app.prefs.simple = v != "0";
+        }
+        if !demo {
+            app.recovery_name = PlanApp::find_recovery();
+        }
         app.apply_column_prefs();
         app.reset_view_for_project();
         if let Some(p) = open {
@@ -400,6 +532,24 @@ impl PlanApp {
             app.tab = tab;
             if view == View::Tracking {
                 app.show_critical = true;
+            }
+        }
+        // Optional start-up dialog (used for checking dialogs): "task:ROW:TAB", "worktime", "projinfo".
+        if let Ok(v) = std::env::var("PLANDECK_DIALOG") {
+            let parts: Vec<&str> = v.split(':').collect();
+            match parts[0] {
+                "task" if !app.proj.tasks.is_empty() => {
+                    let row = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(app.proj.tasks.len() - 1);
+                    let mut st = crate::dialogs::TaskInfoState::from_task(&app.proj, row);
+                    st.tab = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    app.dialog = Some(crate::dialogs::Dialog::TaskInfo(st));
+                }
+                "worktime" => app.dialog = Some(crate::dialogs::Dialog::WorkingTime(crate::dialogs::WorkingTimeState::from(&app.proj))),
+                "projinfo" => app.dialog = Some(crate::dialogs::Dialog::ProjectInfo(crate::dialogs::ProjectInfoState::from(&app.proj))),
+                "about" => app.dialog = Some(crate::dialogs::Dialog::About),
+                "confirm" => app.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::New }),
+                "message" => app.dialog = Some(crate::dialogs::Dialog::Message { title: "Couldn't open the file".into(), text: "The file isn't a Microsoft Project file I can read. It may be damaged or from a newer version.".into() }),
+                _ => {}
             }
         }
         app
@@ -445,6 +595,18 @@ impl PlanApp {
                 let _ = std::fs::write(p, t);
             }
         }
+    }
+
+    /// Turn auto save on or off. Like Microsoft Project, turning it on for a project that has
+    /// never been saved asks where to save it first, and stays off if that is cancelled.
+    pub fn set_autosave(&mut self, on: bool) {
+        if on && self.path.is_none() && !self.save_as() {
+            self.status = "Auto save needs the project saved to a file first".into();
+            return;
+        }
+        self.prefs.autosave = on;
+        self.save_prefs();
+        self.status = if on { format!("Auto save is on – saving {}", self.prefs.autosave_when()) } else { "Auto save is off".into() };
     }
 
     pub fn ppd(&self) -> f32 {
@@ -525,14 +687,27 @@ impl PlanApp {
         !self.filter.trim().is_empty()
     }
 
+    /// Whether task `i` is complete and the "hide completed tasks" option hides it.
+    pub fn done_hidden(&self, i: usize) -> bool {
+        self.prefs.hide_done && self.proj.tasks[i].percent >= 100
+    }
+
+    /// How many tasks the "hide completed tasks" option is hiding right now.
+    pub fn hidden_done_count(&self) -> usize {
+        if !self.prefs.hide_done {
+            return 0;
+        }
+        self.proj.tasks.iter().filter(|t| !t.summary && t.percent >= 100).count()
+    }
+
     pub fn visible_rows(&self) -> Vec<usize> {
-        if self.filtering() {
-            // matching tasks plus the summary tasks above them, so the outline still reads
+        if self.filtering() || self.prefs.hide_done {
+            // shown tasks plus the summary tasks above them, so the outline still reads
             let n = self.proj.tasks.len();
             let parents = self.proj.parents();
             let mut keep = vec![false; n];
             for i in 0..n {
-                if self.task_matches(i) {
+                if self.task_matches(i) && !self.done_hidden(i) {
                     keep[i] = true;
                     let mut j = parents[i];
                     while let Some(k) = j {
@@ -541,7 +716,28 @@ impl PlanApp {
                     }
                 }
             }
-            return (0..n).filter(|&i| keep[i]).collect();
+            if self.filtering() {
+                return (0..n).filter(|&i| keep[i]).collect();
+            }
+            // only hiding completed tasks: collapsed summaries still fold their children
+            let mut out = vec![];
+            let mut hide_below: Option<u32> = None;
+            for (i, t) in self.proj.tasks.iter().enumerate() {
+                if let Some(l) = hide_below {
+                    if t.level > l {
+                        continue;
+                    }
+                    hide_below = None;
+                }
+                if !keep[i] {
+                    continue;
+                }
+                out.push(i);
+                if t.collapsed && i + 1 < n && self.proj.tasks[i + 1].level > t.level {
+                    hide_below = Some(t.level);
+                }
+            }
+            return out;
         }
         let mut out = vec![];
         let mut hide_below: Option<u32> = None;
@@ -565,6 +761,20 @@ impl PlanApp {
     }
 
     pub fn col_title(&self, c: Col) -> String {
+        if self.prefs.simple {
+            let plain = match c {
+                Col::Name => "Task",
+                Col::Duration => "Length",
+                Col::Pred => "Comes after",
+                Col::Res => "Who",
+                Col::Slack => "Wiggle room",
+                Col::Pct => "Done",
+                _ => "",
+            };
+            if !plain.is_empty() {
+                return plain.into();
+            }
+        }
         match c {
             Col::Custom(k) => self.proj.custom_fields.get(k as usize).map(|f| f.name.clone()).unwrap_or_default(),
             _ => c.title().to_string(),
@@ -598,9 +808,11 @@ impl PlanApp {
                 let src = p.source.clone();
                 self.proj = p;
                 let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                self.path = if ext == crate::files::NATIVE_EXT || ext == "xml" || ext == "mpp" { Some(path.clone()) } else { None };
+                // a template (.mpt) opens as a new, untitled project based on it, as in Project
+                let template = ext == "mpt";
+                self.path = if ext == crate::files::NATIVE_EXT || ext == "xml" || ext == "mpp" || ext == "mpx" { Some(path.clone()) } else { None };
                 self.apply_column_prefs();
-                self.mpp_base = if ext == "mpp" { Some((path.clone(), self.proj.clone())) } else { None };
+                self.mpp_base = if ext == "mpp" || template { Some((path.clone(), self.proj.clone())) } else { None };
                 if self.proj.name.is_empty() {
                     self.proj.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 }
@@ -623,11 +835,13 @@ impl PlanApp {
                         self.table_w = self.table_w.max((w + 4.0).min(1100.0));
                     }
                 }
-                if self.path.is_some() {
+                if self.path.is_some() || template {
                     self.remember_recent(&path);
                 }
                 let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                self.status = if src.is_empty() {
+                self.status = if template {
+                    format!("New project from the template {fname} ({n} tasks)")
+                } else if src.is_empty() {
                     format!("Opened {fname} ({n} tasks)")
                 } else {
                     format!("Opened {fname} – {src} – {n} tasks")
@@ -641,17 +855,20 @@ impl PlanApp {
 
     pub fn save_to(&mut self, path: PathBuf) -> bool {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if ext == "mpp" {
+        if ext == "mpp" || ext == "mpt" {
             return self.save_mpp(path);
         }
         let res = if ext == "xml" {
             crate::files::save_xml(&self.proj, &path)
+        } else if ext == "mpx" {
+            crate::files::save_mpx(&self.proj, &path)
         } else {
             crate::files::save_native(&self.proj, &path)
         };
         match res {
             Ok(()) => {
                 self.status = format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy());
+                self.clear_recovery();
                 self.remember_recent(&path);
                 self.path = Some(path);
                 self.dirty = false;
@@ -664,40 +881,61 @@ impl PlanApp {
         }
     }
 
-    /// Save into a .mpp file by updating a copy of the .mpp file the project was opened from.
+    /// Save as .mpp (or a .mpt template, which is the same format). A project opened from a
+    /// .mpp file is written into a copy of that file: in place when only values changed,
+    /// otherwise rebuilt from it so what PlanDeck doesn't show (views, custom fields, settings)
+    /// carries over. Any other project is written as a new Project 2010 file.
     fn save_mpp(&mut self, path: PathBuf) -> bool {
-        let Some((src, base)) = self.mpp_base.clone() else {
-            self.dialog = Some(Dialog::Message {
-                title: "Can't save as .mpp".into(),
-                text: "Only projects opened from a .mpp file can be saved as .mpp (the changes are written into that file). Save as PlanDeck or Project XML instead; Project XML opens in desktop project apps.".into(),
-            });
-            return false;
-        };
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         // Keep a copy of the original the first time it is overwritten.
         let mut backup_note = String::new();
-        if path == src && path.exists() {
+        if path.exists() && self.mpp_base.as_ref().is_some_and(|(src, _)| *src == path) {
             let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let backup = path.with_file_name(format!("{stem} (backup).mpp"));
+            let backup = path.with_file_name(format!("{stem} (backup).{ext}"));
             if !backup.exists() && std::fs::copy(&path, &backup).is_ok() {
                 backup_note = format!(" The original was kept as \"{}\".", backup.file_name().unwrap_or_default().to_string_lossy());
             }
         }
-        match crate::mppwrite::write_mpp(&src, &path, &base, &self.proj) {
-            Ok((t, r)) => {
-                let what = match (t, r) {
+        let base = self.mpp_base.clone().filter(|(src, _)| src.exists());
+        let result: Result<String, String> = match &base {
+            Some((src, base)) if crate::mppwrite::unsupported_changes(base, &self.proj).is_empty() => {
+                crate::mppwrite::write_mpp(src, &path, base, &self.proj).map(|(t, r)| match (t, r) {
                     (0, 0) => "no changes to write".to_string(),
                     (t, 0) => format!("{t} task{} updated", if t == 1 { "" } else { "s" }),
-                    (t, r) => format!("{t} task{} and {r} {} updated", if t == 1 { "" } else { "s" }, if r == 1 { "person" } else { "people" }),
+                    (t, r) => format!("{t} task{} and {r} {} updated", if t == 1 { "" } else { "s" }, if r == 1 { "resource" } else { "resources" }),
+                })
+            }
+            _ => {
+                use crate::mppbuild::{build_mpp, Template};
+                let from_original = base.as_ref().map(|(src, base)| std::fs::read(src).map_err(|e| e.to_string()).and_then(|b| build_mpp(Template::Original(&b, base), &self.proj)));
+                let (bytes, note) = match from_original {
+                    Some(Ok(b)) => (Ok(b), "rebuilt from the original file"),
+                    // files from before Project 2010 can't be rebuilt; write a new file instead
+                    Some(Err(_)) => (build_mpp(Template::Seed, &self.proj), "written as a new Project 2010 file"),
+                    None => (build_mpp(Template::Seed, &self.proj), "new file"),
                 };
+                bytes.and_then(|b| {
+                    let tmp = path.with_extension(format!("{ext}.saving"));
+                    std::fs::write(&tmp, &b).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp);
+                        format!("Couldn't save: {e}")
+                    })
+                })
+                .map(|_| note.to_string())
+            }
+        };
+        match result {
+            Ok(what) => {
                 self.status = format!("Saved {} ({what}).{backup_note}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.mpp_base = Some((path.clone(), self.proj.clone()));
+                self.clear_recovery();
                 self.remember_recent(&path);
                 self.path = Some(path);
                 self.dirty = false;
                 true
             }
             Err(e) => {
-                self.dialog = Some(Dialog::Message { title: "Couldn't save as .mpp".into(), text: e });
+                self.dialog = Some(Dialog::Message { title: format!("Couldn't save as .{ext}"), text: e });
                 false
             }
         }
@@ -715,18 +953,22 @@ impl PlanApp {
         // Offer the format the project was opened in first.
         let opened_ext = self.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let first = match opened_ext.as_str() {
-            "mpp" if self.mpp_base.is_some() => "mpp",
+            "mpp" => "mpp",
+            "mpt" => "mpt",
+            "mpx" => "mpx",
             "xml" => "xml",
+            _ if self.mpp_base.is_some() => "mpp",
             _ => crate::files::NATIVE_EXT,
         };
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| sanitize(&self.proj.name));
         let name = format!("{stem}.{first}");
-        let mut filters: Vec<(&str, &str)> = vec![];
-        if self.mpp_base.is_some() {
-            filters.push(("Microsoft Project file (.mpp)", "mpp"));
-        }
-        filters.push(("PlanDeck project", crate::files::NATIVE_EXT));
-        filters.push(("Project XML (opens in desktop project apps)", "xml"));
+        let mut filters: Vec<(&str, &str)> = vec![
+            ("Microsoft Project file (.mpp)", "mpp"),
+            ("PlanDeck project", crate::files::NATIVE_EXT),
+            ("Project XML (opens in desktop project apps)", "xml"),
+            ("Microsoft Project template (.mpt)", "mpt"),
+            ("MPX (Project 98 and earlier)", "mpx"),
+        ];
         filters.sort_by_key(|f| f.1 != first);
         let mut dlg = rfd::FileDialog::new().set_title("Save Project As").set_file_name(&name);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
@@ -763,8 +1005,10 @@ impl PlanApp {
     fn pick_open(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Open Project")
-            .add_filter("All project files", &["mpp", "xml", crate::files::NATIVE_EXT])
+            .add_filter("All project files", &["mpp", "mpt", "mpx", "xml", crate::files::NATIVE_EXT])
             .add_filter("Microsoft Project (.mpp)", &["mpp"])
+            .add_filter("Microsoft Project template (.mpt)", &["mpt"])
+            .add_filter("MPX (.mpx)", &["mpx"])
             .add_filter("Project XML (.xml)", &["xml"])
             .add_filter("PlanDeck (.plandeck)", &[crate::files::NATIVE_EXT])
             .pick_file()
@@ -799,8 +1043,24 @@ impl PlanApp {
                     self.view = View::Grid;
                 }
                 self.reset_view_for_project();
+                self.welcome_hidden = false;
                 self.status = "New project – type a task name in the first row to start".into();
             }
+            Action::LoadTemplate(id) => {
+                if let Some(p) = crate::templates::build(id, self.today) {
+                    self.proj = p;
+                    self.apply_column_prefs();
+                    self.path = None;
+                    self.mpp_base = None;
+                    self.dirty = false;
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.sel = vec![];
+                    self.reset_view_for_project();
+                    self.status = format!("Here's a plan for \"{}\". Change anything you like – click a name to rename it.", self.proj.name);
+                }
+            }
+            Action::RestoreRecovery => self.restore_recovery(),
             Action::LoadSample => {
                 self.proj = Project::sample(self.today);
                 self.apply_column_prefs();
@@ -828,9 +1088,80 @@ impl PlanApp {
     pub fn apply(&mut self, a: Action, ctx: &Context) {
         let n = self.proj.tasks.len();
         match a {
-            Action::New | Action::Open | Action::OpenPath(_) | Action::LoadSample => self.guarded(a),
+            Action::New | Action::Open | Action::OpenPath(_) | Action::LoadSample | Action::LoadTemplate(_) | Action::RestoreRecovery => self.guarded(a),
+            Action::DiscardRecovery => {
+                self.clear_recovery();
+                self.status = "Thrown away".into();
+            }
+            Action::StartBlank => {
+                self.welcome_hidden = true;
+                if self.proj.tasks.is_empty() {
+                    if !matches!(self.view, View::Grid | View::Gantt) {
+                        self.view = View::Grid;
+                    }
+                    self.start_edit(0, Col::Name);
+                }
+            }
+            Action::ToggleSimple => {
+                self.prefs.simple = !self.prefs.simple;
+                self.save_prefs();
+                if self.prefs.simple && !crate::modern::view_in_simple(self.view) {
+                    self.view = View::Grid;
+                }
+                if self.prefs.simple {
+                    self.show_critical = false;
+                    self.show_baseline = false;
+                    self.show_wbs = false;
+                }
+                self.status = if self.prefs.simple { "Simple mode: just the basics, in everyday words" } else { "All tools are showing, with Microsoft Project's names" }.into();
+            }
+            Action::SetScale(z) => {
+                self.prefs.ui_scale = z;
+                self.save_prefs();
+            }
+            Action::SetZoom(z) => {
+                let dir = z as i32 - self.zoom as i32;
+                self.zoom_keep_center(dir);
+            }
+            Action::LinkPair(pu, su) => {
+                let (Some(_), Some(si)) = (self.proj.index_of_uid(pu), self.proj.index_of_uid(su)) else { return };
+                if pu == su || self.proj.tasks[si].preds.iter().any(|l| l.pred == pu) {
+                    return;
+                }
+                if self.proj.creates_cycle(pu, su) {
+                    self.status = "Those tasks are already linked the other way round.".into();
+                    return;
+                }
+                self.checkpoint();
+                self.proj.tasks[si].preds.push(crate::model::Link { pred: pu, kind: LinkType::FS, lag: 0 });
+                self.changed();
+                let pn = self.proj.tasks[self.proj.index_of_uid(pu).unwrap()].name.clone();
+                let sn = self.proj.tasks[si].name.clone();
+                self.notify_undoable(format!("\"{sn}\" now comes after \"{pn}\""));
+            }
+            Action::MarkDone(i) => {
+                if i < self.proj.tasks.len() {
+                    self.sel = vec![i];
+                    self.apply(Action::Percent(100), ctx);
+                }
+            }
+            Action::RevealTaskInfo(i) => {
+                self.apply(Action::RevealTask(i), ctx);
+                self.apply(Action::TaskInfo, ctx);
+            }
+            Action::ShowAttention => {
+                let r = ctx.content_rect();
+                self.palette = None;
+                self.menu = Some((Menu::Attention, pos2(r.center().x - 170.0, r.top() + 120.0)));
+            }
+            Action::ShowTips => {
+                self.prefs.tips_done = false;
+                self.tip_step = 0;
+                self.dialog = None;
+                self.save_prefs();
+            }
             Action::Quit => {
-                if self.dirty {
+                if self.dirty && !self.quit_quietly() {
                     self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
                 } else {
                     self.allow_close = true;
@@ -877,7 +1208,7 @@ impl PlanApp {
                 };
                 let uid = self.proj.alloc_uid();
                 let ms = a == Action::InsertMilestone;
-                let mut t = Task::new(uid, if ms { "<New Milestone>" } else { "<New Task>" }, if ms { 0 } else { DAY_MIN });
+                let mut t = Task::new(uid, if ms { "<New Milestone>" } else { "<New Task>" }, if ms { 0 } else { self.proj.minutes_per_day });
                 t.level = level;
                 t.milestone = ms;
                 self.proj.tasks.insert(at, t);
@@ -899,7 +1230,7 @@ impl PlanApp {
                     }
                 }
                 let uid = self.proj.alloc_uid();
-                let mut t = Task::new(uid, "<New Summary Task>", DAY_MIN);
+                let mut t = Task::new(uid, "<New Summary Task>", self.proj.minutes_per_day);
                 t.level = level;
                 self.proj.tasks.insert(at, t);
                 self.changed();
@@ -1008,13 +1339,25 @@ impl PlanApp {
                     return;
                 }
                 self.checkpoint();
+                let was_done: Vec<bool> = self.proj.tasks.iter().map(|t| t.percent >= 100).collect();
                 for &i in &self.sel.clone() {
                     let end = self.proj.subtree_end(i);
                     for j in i..end {
-                        self.proj.tasks[j].percent = p;
+                        self.proj.set_percent(j, p);
                     }
                 }
                 self.changed();
+                let newly = self.proj.tasks.iter().enumerate().any(|(i, t)| !t.summary && t.percent >= 100 && !was_done.get(i).copied().unwrap_or(true));
+                if newly {
+                    let all = self.proj.tasks.iter().filter(|t| !t.summary).all(|t| t.percent >= 100);
+                    self.celebrate(ctx, all);
+                    if all {
+                        self.status = "Everything is done – well done!".into();
+                    } else if self.sel.len() == 1 {
+                        let name = self.proj.tasks[self.sel[0]].name.clone();
+                        self.notify_undoable(format!("\"{name}\" is done!"));
+                    }
+                }
             }
             Action::SetMode(m) => {
                 if self.sel.is_empty() {
@@ -1056,6 +1399,10 @@ impl PlanApp {
                 }
             }
             Action::SetView(v) => {
+                if self.simple() && !crate::modern::view_in_simple(v) {
+                    self.status = format!("{} is one of the extra views – turn off Simple mode in the sidebar to see it.", crate::modern::view_title(v).0);
+                    return;
+                }
                 self.view = v;
                 self.edit = None;
                 if v == View::Tracking {
@@ -1101,6 +1448,7 @@ impl PlanApp {
                 let uid = self.proj.alloc_res_uid();
                 let name = format!("Resource {}", self.proj.resources.len() + 1);
                 self.proj.resources.push(Resource::new(uid, &name));
+                self.proj.ensure_resource_calendar(uid);
                 self.dirty = true;
                 self.view = View::Resources;
                 let r = self.proj.resources.len() - 1;
@@ -1111,11 +1459,7 @@ impl PlanApp {
                 if let Some(r) = self.res_sel {
                     if r < self.proj.resources.len() {
                         self.checkpoint();
-                        let uid = self.proj.resources[r].uid;
-                        self.proj.resources.remove(r);
-                        for t in self.proj.tasks.iter_mut() {
-                            t.resources.retain(|u| *u != uid);
-                        }
+                        self.proj.delete_resource(r);
                         self.changed();
                         self.res_sel = if self.proj.resources.is_empty() { None } else { Some(r.min(self.proj.resources.len() - 1)) };
                         self.notify_undoable("Removed the person from the project".into());
@@ -1162,6 +1506,24 @@ impl PlanApp {
                 self.prefs.hide_summary = !self.prefs.hide_summary;
                 self.save_prefs();
             }
+            Action::ToggleDoneTasks => {
+                self.prefs.hide_done = !self.prefs.hide_done;
+                self.save_prefs();
+                self.grid_scroll_y = 0.0;
+                self.scroll_y = 0.0;
+                if self.prefs.hide_done {
+                    let vis = self.visible_rows();
+                    self.sel.retain(|i| vis.binary_search(i).is_ok());
+                    let n = self.hidden_done_count();
+                    self.status = match n {
+                        0 => "Completed tasks will be hidden – none are complete yet.".into(),
+                        1 => "1 completed task hidden".into(),
+                        _ => format!("{n} completed tasks hidden"),
+                    };
+                } else {
+                    self.status = "Showing completed tasks".into();
+                }
+            }
             Action::ToggleTimelineStrip => self.show_timeline = !self.show_timeline,
             Action::ToggleSidebar => {
                 self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
@@ -1171,6 +1533,14 @@ impl PlanApp {
                 self.prefs.theme = m;
                 self.save_prefs();
                 self.status = format!("Theme: {}", m.label());
+            }
+            Action::SetAutoSave(m) => {
+                self.prefs.autosave_seconds = m;
+                self.set_autosave(true);
+            }
+            Action::ToggleAutoSave => {
+                let on = self.prefs.autosave && self.path.is_some();
+                self.set_autosave(!on);
             }
             Action::CommandPalette => {
                 self.menu = None;
@@ -1197,6 +1567,10 @@ impl PlanApp {
                     }
                     if !self.task_matches(i) {
                         self.filter.clear();
+                    }
+                    if self.done_hidden(i) {
+                        self.prefs.hide_done = false;
+                        self.save_prefs();
                     }
                     self.sel = vec![i];
                     self.anchor = Some(i);
@@ -1325,7 +1699,7 @@ impl PlanApp {
             Col::Info | Col::Mode => String::new(),
             Col::Wbs => p.wbs_numbers()[row].clone(),
             Col::Name => t.name.clone(),
-            Col::Duration => fmt_duration(t.duration),
+            Col::Duration => self.proj.fmt_dur(t.duration),
             Col::Start => fmt_date(t.start),
             Col::Finish => fmt_date(t.finish),
             Col::Pred => p.pred_text(t),
@@ -1333,7 +1707,7 @@ impl PlanApp {
             Col::Pct => format!("{}%", t.percent),
             Col::Work => format!("{} hrs", fmt_num(p.rollup_cost_work()[row].1)),
             Col::Cost => money(p.rollup_cost_work()[row].0, &p.currency),
-            Col::Slack => fmt_duration(t.slack.max(0)),
+            Col::Slack => self.proj.fmt_dur(t.slack.max(0)),
             Col::BStart => t.baseline.map(|b| fmt_date(b.0)).unwrap_or_else(|| "NA".into()),
             Col::BFinish => t.baseline.map(|b| fmt_date(b.1)).unwrap_or_else(|| "NA".into()),
             Col::Custom(k) => p.custom_value(row, k as usize).to_string(),
@@ -1349,10 +1723,15 @@ impl PlanApp {
                 return true;
             }
             self.checkpoint();
+            let q = crate::easy::parse_quick_add(&self.proj, &text, self.today, None);
             let uid = self.proj.alloc_uid();
-            let mut t = Task::new(uid, &text, DAY_MIN);
+            let mut t = Task::new(uid, &q.name, self.proj.minutes_per_day);
             t.level = self.proj.tasks.last().map(|l| if l.summary { l.level + 1 } else { l.level }).unwrap_or(1);
             self.proj.tasks.push(t);
+            self.welcome_hidden = true;
+            if let Some(said) = self.apply_quick_add(n, &q) {
+                self.notify_undoable(format!("Added \"{}\": {said}", q.name));
+            }
             self.changed();
             self.sel = vec![n];
             return true;
@@ -1361,18 +1740,25 @@ impl PlanApp {
         if text == current.trim() {
             return true;
         }
-        let cal = self.proj.calendar();
         match e.col {
             Col::Name => {
                 self.checkpoint();
-                self.proj.tasks[e.row].name = text;
+                // a task just inserted can be typed as a sentence too ("Bake cake 2 days @Sam")
+                let fresh = matches!(self.proj.tasks[e.row].name.as_str(), "<New Task>" | "<New Milestone>");
+                if fresh && !self.proj.tasks[e.row].summary {
+                    let q = crate::easy::parse_quick_add(&self.proj, &text, self.today, Some(e.row));
+                    self.proj.tasks[e.row].name = q.name.clone();
+                    if let Some(said) = self.apply_quick_add(e.row, &q) {
+                        self.notify_undoable(format!("Added \"{}\": {said}", q.name));
+                    }
+                } else {
+                    self.proj.tasks[e.row].name = text;
+                }
             }
-            Col::Duration => match parse_duration(&text) {
+            Col::Duration => match self.proj.parse_dur(&text) {
                 Some(d) if d >= 0 => {
                     self.checkpoint();
-                    let t = &mut self.proj.tasks[e.row];
-                    t.duration = d;
-                    t.milestone = d == 0;
+                    self.proj.set_duration(e.row, d);
                 }
                 _ => {
                     self.status = format!("'{text}' isn't a valid duration. Try 3d, 2w, 4h or 1.5 days.");
@@ -1382,13 +1768,8 @@ impl PlanApp {
             Col::Start => match parse_date(&text) {
                 Some(d) => {
                     self.checkpoint();
-                    let dt = d.and_hms_opt(8, 0, 0).unwrap();
-                    let t = &mut self.proj.tasks[e.row];
-                    if t.mode == TaskMode::Manual {
-                        t.manual_start = Some(dt);
-                    } else {
-                        t.constraint = Some(dt);
-                    }
+                    let dt = self.proj.task_calendar(&self.proj.tasks[e.row]).day_start(d);
+                    self.proj.set_start(e.row, dt);
                 }
                 None => {
                     self.status = format!("'{text}' isn't a date I can read. Try 2026-12-07 or 7 Dec 2026.");
@@ -1398,14 +1779,14 @@ impl PlanApp {
             Col::Finish => match parse_date(&text) {
                 Some(d) => {
                     let t = &self.proj.tasks[e.row];
-                    let fin = cal.to_w(d.and_hms_opt(17, 0, 0).unwrap());
-                    let st = cal.to_w(t.start);
-                    if fin < st {
+                    let cal = self.proj.task_calendar(t);
+                    let dur = cal.work_between(t.start, cal.day_end(d));
+                    if dur < 0 {
                         self.status = "The finish can't be before the start.".into();
                         return false;
                     }
                     self.checkpoint();
-                    self.proj.tasks[e.row].duration = fin - st;
+                    self.proj.set_duration(e.row, dur);
                 }
                 None => {
                     self.status = format!("'{text}' isn't a date I can read.");
@@ -1429,7 +1810,7 @@ impl PlanApp {
             Col::Pct => match text.trim_end_matches('%').trim().parse::<f64>() {
                 Ok(v) if (0.0..=100.0).contains(&v) => {
                     self.checkpoint();
-                    self.proj.tasks[e.row].percent = v.round() as u8;
+                    self.proj.set_percent(e.row, v.round() as u8);
                 }
                 _ => {
                     self.status = "Enter a percentage between 0 and 100.".into();

@@ -201,12 +201,17 @@ pub fn apply(ctx: &Context, dark: bool) {
     v.popup_shadow = epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 30 }) };
     v.menu_corner_radius = CornerRadius::same(10);
     v.extreme_bg_color = if dark { rgb(15, 17, 22) } else { t.surface };
+    // Text boxes: a field colour a step away from the card they sit on, so they read as
+    // wells in both themes.
+    v.text_edit_bg_color = Some(if dark { rgb(20, 22, 28) } else { t.surface });
+    v.handle_shape = style::HandleShape::Circle;
+    v.slider_trailing_fill = true;
     v.faint_bg_color = t.sunken;
     v.code_bg_color = t.chip;
     v.hyperlink_color = t.accent;
     v.override_text_color = Some(t.ink);
     v.selection.bg_fill = if dark { mix(t.accent, t.surface, 0.55) } else { mix(t.accent, Color32::WHITE, 0.72) };
-    v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.selection.stroke = Stroke::new(1.5, t.accent);
     v.text_cursor.stroke = Stroke::new(2.0, t.accent);
     let r = CornerRadius::same(7);
     let w = &mut v.widgets;
@@ -222,7 +227,7 @@ pub fn apply(ctx: &Context, dark: bool) {
     w.inactive.corner_radius = r;
     w.hovered.bg_fill = t.hover;
     w.hovered.weak_bg_fill = mix(t.chip, t.ink3, 0.18);
-    w.hovered.bg_stroke = Stroke::new(1.0, t.accent);
+    w.hovered.bg_stroke = Stroke::new(1.0, mix(t.line_strong, t.ink3, 0.55));
     w.hovered.fg_stroke = Stroke::new(1.0, t.ink);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
@@ -240,6 +245,11 @@ pub fn apply(ctx: &Context, dark: bool) {
         s.spacing.interact_size.y = 30.0;
         s.spacing.window_margin = Margin::same(22);
         s.spacing.menu_margin = Margin::same(6);
+        s.spacing.icon_width = 16.0;
+        s.spacing.icon_width_inner = 9.0;
+        s.spacing.icon_spacing = 8.0;
+        s.spacing.slider_rail_height = 5.0;
+        s.spacing.combo_height = 320.0;
         s.interaction.tooltip_delay = 0.35;
         s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));

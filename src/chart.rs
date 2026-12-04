@@ -335,6 +335,14 @@ impl PlanApp {
                     bp.text(pos2(g.x1 + 6.0, cy), Align2::LEFT_CENTER, format!("{}%", t.percent), rg(11.5), th().ink2);
                 }
             }
+            // deadline: a downward arrow, as in Project (red once the task finishes after it)
+            if let Some(d) = t.deadline {
+                let x = x_of(d);
+                let col = if t.deadline_missed() { th().danger } else { th().success };
+                let top = cy - 11.0;
+                bp.add(Shape::convex_polygon(vec![pos2(x - 4.5, top - 5.0), pos2(x + 4.5, top - 5.0), pos2(x, top + 1.0)], col, Stroke::NONE));
+                bp.line_segment([pos2(x, top - 9.0), pos2(x, top - 4.0)], Stroke::new(1.5, col));
+            }
         }
 
         // ---- interaction ----
@@ -356,26 +364,83 @@ impl PlanApp {
                 None
             }
         };
+        // the little dot at the end of a bar: drag it onto another bar to link them
+        let handle_at = |i: usize| -> Option<Pos2> {
+            let t = &tasks[i];
+            if t.summary {
+                return None;
+            }
+            let k = vis.iter().position(|&v| v == i)?;
+            let g = &geo.get(&t.uid)?.1;
+            Some(pos2(g.x1 + if g.ms { 14.0 } else { 11.0 }, body.top() + k as f32 * ROW_H - sy + ROW_H / 2.0))
+        };
+        let hit_handle = |pos: Pos2| -> Option<usize> {
+            let k = ((pos.y - body.top() + sy) / ROW_H).floor();
+            if k < 0.0 {
+                return None;
+            }
+            let i = *vis.get(k as usize)?;
+            handle_at(i).filter(|c| c.distance(pos) <= 8.0).map(|_| i)
+        };
         let hover = resp.hover_pos();
+        let simple = self.simple();
         if let (Some(hp), None) = (hover, &self.drag) {
-            if let Some((i, edge)) = hit(hp) {
+            let on_handle = hit_handle(hp);
+            let near = on_handle.or_else(|| hit(hp).map(|h| h.0));
+            if let Some(c) = near.and_then(handle_at) {
+                let lp = ui.painter().clone().with_layer_id(LayerId::new(Order::Middle, Id::new("link_handle"))).with_clip_rect(body);
+                let big = on_handle.is_some();
+                lp.circle_filled(c, if big { 6.5 } else { 5.0 }, th().surface);
+                lp.circle_stroke(c, if big { 6.5 } else { 5.0 }, Stroke::new(2.0, th().accent));
+                if big {
+                    lp.circle_filled(c, 2.5, th().accent);
+                }
+            }
+            if let Some(i) = on_handle {
+                ui.ctx().set_cursor_icon(CursorIcon::Alias);
+                let name = tasks[i].name.clone();
+                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), Id::new("bartip"), PopupAnchor::Pointer).show(|ui| {
+                    ui.label(RichText::new("Link to another task").strong());
+                    ui.label(format!("Drag this dot onto another bar: that task will come after \"{name}\"."));
+                });
+            } else if let Some((i, edge)) = hit(hp) {
                 let t = &tasks[i];
                 if !t.summary {
                     ui.ctx().set_cursor_icon(if edge { CursorIcon::ResizeHorizontal } else { CursorIcon::Grab });
                 }
-                let tip = format!(
-                    "{}\nStart:  {}\nFinish: {}\nDuration: {}{}",
-                    t.name,
-                    fmt_date(t.start),
-                    fmt_date(t.finish),
-                    fmt_duration(t.duration),
-                    if t.percent > 0 { format!("\n{}% complete", t.percent) } else { String::new() }
-                );
+                let tip = if simple {
+                    let today = self.today;
+                    let span = if t.is_milestone() {
+                        crate::easy::friendly_date(t.start.date(), today)
+                    } else {
+                        format!("{} → {}  ({})", crate::easy::friendly_date(t.start.date(), today), crate::easy::friendly_date(t.finish.date(), today), self.proj.fmt_dur(t.duration))
+                    };
+                    format!("{}\n{}{}", t.name, span, if t.percent > 0 { format!("\n{}% done", t.percent) } else { String::new() })
+                } else {
+                    format!(
+                        "{}\nStart:  {}\nFinish: {}\nDuration: {}{}",
+                        t.name,
+                        fmt_date(t.start),
+                        fmt_date(t.finish),
+                        self.proj.fmt_dur(t.duration),
+                        if t.percent > 0 { format!("\n{}% complete", t.percent) } else { String::new() }
+                    )
+                };
                 let summary = t.summary;
+                let why = self.why_dates(i);
                 egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), Id::new("bartip"), PopupAnchor::Pointer).show(|ui| {
+                    ui.set_max_width(340.0);
                     ui.label(tip);
+                    if !why.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Why these dates?").size(11.5).strong().color(th().ink2));
+                        for line in &why {
+                            ui.label(RichText::new(line).size(11.5).color(th().ink2));
+                        }
+                    }
                     if !summary {
-                        ui.label(RichText::new("Drag to move · drag the right end to change the duration\nDrag up or down onto another bar to link them").size(11.0).color(th().ink2));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Drag to move · drag the right end to make it longer\nDrag the dot at its end onto another bar to link them").size(11.0).color(th().ink3));
                     }
                 });
             }
@@ -384,7 +449,10 @@ impl PlanApp {
         if resp.drag_started() {
             let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
             if let Some(p) = press {
-                if let Some((i, edge)) = hit(p) {
+                if let Some(i) = hit_handle(p) {
+                    let o = handle_at(i).unwrap_or(p);
+                    new_drag = Some(BarDrag { row: i, kind: DragKind::Link, origin: o, cur: p });
+                } else if let Some((i, edge)) = hit(p) {
                     if !tasks[i].summary {
                         new_drag = Some(BarDrag { row: i, kind: if edge { DragKind::Resize } else { DragKind::Move }, origin: p, cur: p });
                     }
@@ -426,14 +494,23 @@ impl PlanApp {
                     let x0 = x_of(self.proj.tasks[d.row].start);
                     let r = Rect::from_min_max(pos2(x0, cy - 7.0), pos2(x_of(nf).max(x0 + 2.0), cy + 7.0));
                     bp.rect_stroke(r, 1.0, Stroke::new(1.5, Color32::BLACK), StrokeKind::Outside);
-                    drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Finish: {}\nDuration: {}", fmt_date(nf), fmt_duration(dur)));
+                    drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Finish: {}\nDuration: {}", fmt_date(nf), self.proj.fmt_dur(dur)));
                 }
                 DragKind::Link => {
+                    if let Some(j) = drop_target {
+                        if let (Some(kj), Some((_, g))) = (vis.iter().position(|&v| v == j), geo.get(&self.proj.tasks[j].uid)) {
+                            let cyj = row_y(kj) + ROW_H / 2.0;
+                            let r = Rect::from_min_max(pos2(g.x0 - 4.0, cyj - 11.0), pos2(g.x1.max(g.x0 + 8.0) + 4.0, cyj + 11.0));
+                            bp.rect_stroke(r, 6.0, Stroke::new(2.0, th().accent), StrokeKind::Outside);
+                        }
+                    }
+                    bp.circle_filled(d.origin, 4.0, th().accent);
                     bp.extend(Shape::dashed_line(&[d.origin, d.cur], Stroke::new(1.5, th().link), 4.0, 3.0));
                     let name = &self.proj.tasks[d.row].name;
-                    let txt = match drop_target {
-                        Some(j) => format!("Finish-to-Start link\nFrom: {}\nTo: {}", name, self.proj.tasks[j].name),
-                        None => format!("Link from: {}\nDrop on another task's bar", name),
+                    let txt = match (drop_target, simple) {
+                        (Some(j), true) => format!("\"{}\" will come after\n\"{}\"", self.proj.tasks[j].name, name),
+                        (Some(j), false) => format!("Finish-to-Start link\nFrom: {}\nTo: {}", name, self.proj.tasks[j].name),
+                        (None, _) => format!("Link from: {}\nDrop on another task's bar", name),
                     };
                     drag_label(&bp, d.cur + vec2(12.0, 4.0), &txt);
                 }
@@ -446,20 +523,14 @@ impl PlanApp {
                     DragKind::Move if days != 0 => {
                         let (ns, _) = self.preview_move(d.row, days);
                         self.checkpoint();
-                        let t = &mut self.proj.tasks[d.row];
-                        if t.mode == TaskMode::Manual {
-                            t.manual_start = Some(ns);
-                        } else {
-                            t.constraint = Some(ns);
-                        }
+                        self.proj.set_start(d.row, ns);
                         self.changed();
                         self.status = format!("Moved '{}' – it starts no earlier than {}", self.proj.tasks[d.row].name, fmt_date(ns));
                     }
                     DragKind::Resize if days != 0 => {
                         let (_, dur) = self.preview_resize(d.row, days);
                         self.checkpoint();
-                        self.proj.tasks[d.row].duration = dur;
-                        self.proj.tasks[d.row].milestone = false;
+                        self.proj.set_duration(d.row, dur);
                         self.changed();
                     }
                     DragKind::Link => {
@@ -507,33 +578,30 @@ impl PlanApp {
     }
 
     fn preview_move(&self, row: usize, days: i64) -> (NaiveDateTime, NaiveDateTime) {
-        let cal = self.proj.calendar();
         let t = &self.proj.tasks[row];
+        let cal = self.proj.task_calendar(t);
         let mut d = t.start.date() + Duration::days(days);
         let mut guard = 0;
         while !cal.is_work_day(d) && guard < 30 {
             d += Duration::days(if days >= 0 { 1 } else { -1 });
             guard += 1;
         }
-        let ns = d.and_hms_opt(8, 0, 0).unwrap();
-        let w = cal.to_w(ns);
-        let nf = if t.duration == 0 { ns } else { cal.from_w_finish(w + t.duration) };
+        let ns = cal.day_start(d);
+        let nf = if t.duration == 0 { ns } else { cal.add(ns, t.duration) };
         (ns, nf)
     }
 
     fn preview_resize(&self, row: usize, days: i64) -> (NaiveDateTime, i64) {
-        let cal = self.proj.calendar();
         let t = &self.proj.tasks[row];
+        let cal = self.proj.task_calendar(t);
         let mut d = t.finish.date() + Duration::days(days);
         let mut guard = 0;
         while !cal.is_work_day(d) && guard < 30 {
             d -= Duration::days(1);
             guard += 1;
         }
-        let fin = cal.to_w(d.and_hms_opt(17, 0, 0).unwrap());
-        let st = cal.to_w(t.start);
-        let dur = (fin - st).max(DAY_MIN);
-        (cal.from_w_finish(st + dur), dur)
+        let dur = cal.work_between(t.start, cal.day_end(d)).max(cal.day_minutes(t.start.date()).max(60));
+        (cal.add(t.start, dur), dur)
     }
 
     pub fn timeline(&mut self, ui: &mut Ui) {

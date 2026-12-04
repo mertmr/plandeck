@@ -1,10 +1,16 @@
-//! Project data model, working-time calendar and the scheduling engine.
+//! Project data model and the scheduling engine.
+//!
+//! The model follows Microsoft Project: tasks with constraints, deadlines, actual dates, task
+//! types and resource assignments (units and work); resources with their own calendars; and
+//! working-time calendars (see `calendar.rs`). Dates are computed from those inputs by
+//! `Project::schedule`, the way Microsoft Project computes them.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+pub use crate::calendar::{Cal, CalException, Periods, WorkCalendar};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Working minutes in one day (08:00-12:00, 13:00-17:00).
+/// Default working minutes in one day (Microsoft Project's "Hours per day" of 8).
 pub const DAY_MIN: i64 = 480;
 pub const WEEK_MIN: i64 = DAY_MIN * 5;
 
@@ -67,6 +73,144 @@ pub enum TaskMode {
     Manual,
 }
 
+/// Microsoft Project's eight constraint types.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Hash)]
+pub enum ConstraintType {
+    /// As Soon As Possible
+    Asap,
+    /// As Late As Possible
+    Alap,
+    /// Must Start On
+    Mso,
+    /// Must Finish On
+    Mfo,
+    /// Start No Earlier Than
+    Snet,
+    /// Start No Later Than
+    Snlt,
+    /// Finish No Earlier Than
+    Fnet,
+    /// Finish No Later Than
+    Fnlt,
+}
+
+impl ConstraintType {
+    pub const ALL: [ConstraintType; 8] = [
+        ConstraintType::Asap,
+        ConstraintType::Alap,
+        ConstraintType::Mso,
+        ConstraintType::Mfo,
+        ConstraintType::Snet,
+        ConstraintType::Snlt,
+        ConstraintType::Fnet,
+        ConstraintType::Fnlt,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ConstraintType::Asap => "As Soon As Possible",
+            ConstraintType::Alap => "As Late As Possible",
+            ConstraintType::Mso => "Must Start On",
+            ConstraintType::Mfo => "Must Finish On",
+            ConstraintType::Snet => "Start No Earlier Than",
+            ConstraintType::Snlt => "Start No Later Than",
+            ConstraintType::Fnet => "Finish No Earlier Than",
+            ConstraintType::Fnlt => "Finish No Later Than",
+        }
+    }
+    pub fn needs_date(self) -> bool {
+        !matches!(self, ConstraintType::Asap | ConstraintType::Alap)
+    }
+    /// Whether the constraint date is a finish date (otherwise a start date).
+    pub fn on_finish(self) -> bool {
+        matches!(self, ConstraintType::Mfo | ConstraintType::Fnet | ConstraintType::Fnlt)
+    }
+    /// Numbering used in Project XML and .mpp files.
+    pub fn to_ms(self) -> i64 {
+        ConstraintType::ALL.iter().position(|c| *c == self).unwrap() as i64
+    }
+    pub fn from_ms(n: i64) -> ConstraintType {
+        ConstraintType::ALL.get(n as usize).copied().unwrap_or(ConstraintType::Asap)
+    }
+}
+
+/// Which of duration, units and work stays put when one of the others changes.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum TaskType {
+    FixedUnits,
+    FixedDuration,
+    FixedWork,
+}
+
+impl TaskType {
+    pub const ALL: [TaskType; 3] = [TaskType::FixedUnits, TaskType::FixedDuration, TaskType::FixedWork];
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskType::FixedUnits => "Fixed Units",
+            TaskType::FixedDuration => "Fixed Duration",
+            TaskType::FixedWork => "Fixed Work",
+        }
+    }
+    /// Project XML / .mpp numbering: 0 fixed units, 1 fixed duration, 2 fixed work.
+    pub fn to_ms(self) -> i64 {
+        match self {
+            TaskType::FixedUnits => 0,
+            TaskType::FixedDuration => 1,
+            TaskType::FixedWork => 2,
+        }
+    }
+    pub fn from_ms(n: i64) -> TaskType {
+        match n {
+            1 => TaskType::FixedDuration,
+            2 => TaskType::FixedWork,
+            _ => TaskType::FixedUnits,
+        }
+    }
+}
+
+fn default_task_type() -> TaskType {
+    TaskType::FixedUnits
+}
+/// Files saved before constraint types existed only had "start no earlier than" dates.
+fn legacy_constraint_type() -> ConstraintType {
+    ConstraintType::Snet
+}
+fn default_priority() -> u32 {
+    500
+}
+
+/// A resource assigned to a task.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Assignment {
+    pub res: u32,
+    /// Work resources: share of their time (1.0 = 100 %). Material resources: the quantity.
+    pub units: f64,
+    /// Work in minutes (work resources only).
+    pub work: i64,
+}
+
+impl Assignment {
+    pub fn new(res: u32, units: f64, work: i64) -> Assignment {
+        Assignment { res, units, work }
+    }
+}
+
+/// Assignments, also from files that only listed resource ids (their work is filled in later).
+fn de_assignments<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Assignment>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Uid(u32),
+        Full(Assignment),
+    }
+    let v: Vec<Repr> = Vec::deserialize(d)?;
+    Ok(v.into_iter()
+        .map(|a| match a {
+            Repr::Uid(u) => Assignment { res: u, units: 1.0, work: -1 },
+            Repr::Full(x) => x,
+        })
+        .collect())
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Task {
     pub uid: u32,
@@ -78,12 +222,32 @@ pub struct Task {
     pub mode: TaskMode,
     /// Start for manually scheduled tasks.
     pub manual_start: Option<NaiveDateTime>,
-    /// "Start No Earlier Than" constraint for automatically scheduled tasks.
+    #[serde(default = "legacy_constraint_type")]
+    pub constraint_type: ConstraintType,
+    /// Constraint date (for the constraint types that have one).
     pub constraint: Option<NaiveDateTime>,
+    #[serde(default)]
+    pub deadline: Option<NaiveDateTime>,
     pub percent: u8,
+    #[serde(default)]
+    pub actual_start: Option<NaiveDateTime>,
+    #[serde(default)]
+    pub actual_finish: Option<NaiveDateTime>,
     pub milestone: bool,
     pub preds: Vec<Link>,
-    pub resources: Vec<u32>,
+    #[serde(alias = "resources", deserialize_with = "de_assignments", default)]
+    pub assignments: Vec<Assignment>,
+    #[serde(default = "default_task_type")]
+    pub task_type: TaskType,
+    #[serde(default)]
+    pub effort_driven: bool,
+    /// Task calendar.
+    #[serde(default)]
+    pub calendar: Option<u32>,
+    #[serde(default)]
+    pub ignore_resource_calendar: bool,
+    #[serde(default = "default_priority")]
+    pub priority: u32,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -100,16 +264,16 @@ pub struct Task {
     #[serde(skip)]
     pub finish: NaiveDateTime,
     #[serde(skip)]
+    pub late_start: NaiveDateTime,
+    #[serde(skip)]
+    pub late_finish: NaiveDateTime,
+    #[serde(skip)]
     pub summary: bool,
     #[serde(skip)]
     pub critical: bool,
     /// Total slack in working minutes.
     #[serde(skip)]
     pub slack: i64,
-    #[serde(skip)]
-    pub es: i64,
-    #[serde(skip)]
-    pub ef: i64,
     #[serde(skip)]
     pub overallocated: bool,
 }
@@ -123,27 +287,58 @@ impl Task {
             duration,
             mode: TaskMode::Auto,
             manual_start: None,
+            constraint_type: ConstraintType::Asap,
             constraint: None,
+            deadline: None,
             percent: 0,
+            actual_start: None,
+            actual_finish: None,
             milestone: false,
             preds: vec![],
-            resources: vec![],
+            assignments: vec![],
+            task_type: TaskType::FixedUnits,
+            effort_driven: false,
+            calendar: None,
+            ignore_resource_calendar: false,
+            priority: 500,
             notes: String::new(),
             collapsed: false,
             baseline: None,
             custom: vec![],
             start: NaiveDateTime::default(),
             finish: NaiveDateTime::default(),
+            late_start: NaiveDateTime::default(),
+            late_finish: NaiveDateTime::default(),
             summary: false,
             critical: false,
             slack: 0,
-            es: 0,
-            ef: 0,
             overallocated: false,
         }
     }
     pub fn is_milestone(&self) -> bool {
         !self.summary && (self.milestone || self.duration == 0)
+    }
+    /// The constraint in effect (a dated constraint without a date counts as ASAP).
+    pub fn constraint_kind(&self) -> ConstraintType {
+        if self.constraint_type.needs_date() && self.constraint.is_none() {
+            ConstraintType::Asap
+        } else {
+            self.constraint_type
+        }
+    }
+    pub fn deadline_missed(&self) -> bool {
+        self.deadline.is_some_and(|d| self.finish > d)
+    }
+    /// Resource uids, in assignment order.
+    pub fn resource_uids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.assignments.iter().map(|a| a.res)
+    }
+    pub fn has_resource(&self, uid: u32) -> bool {
+        self.assignments.iter().any(|a| a.res == uid)
+    }
+    /// Actual duration (the completed share of the duration).
+    pub fn actual_duration(&self) -> i64 {
+        (self.duration as f64 * self.percent.min(100) as f64 / 100.0).round() as i64
     }
 }
 
@@ -177,6 +372,9 @@ pub struct Resource {
     pub rate: f64,
     #[serde(default)]
     pub cost_per_use: f64,
+    /// The resource's own calendar (based on a base calendar). `None` = the project calendar.
+    #[serde(default)]
+    pub calendar: Option<u32>,
     #[serde(skip)]
     pub overallocated: bool,
 }
@@ -197,9 +395,23 @@ impl Resource {
             max_units: 1.0,
             rate: 0.0,
             cost_per_use: 0.0,
+            calendar: None,
             overallocated: false,
         }
     }
+}
+
+fn one() -> u32 {
+    1
+}
+fn default_mpd() -> i64 {
+    DAY_MIN
+}
+fn default_mpw() -> i64 {
+    WEEK_MIN
+}
+fn default_dpm() -> i64 {
+    20
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -212,7 +424,23 @@ pub struct Project {
     pub status_date: Option<NaiveDate>,
     pub tasks: Vec<Task>,
     pub resources: Vec<Resource>,
+    /// Working-time calendars: base calendars and resource calendars.
     #[serde(default)]
+    pub calendars: Vec<WorkCalendar>,
+    /// The project calendar.
+    #[serde(default = "one")]
+    pub calendar_uid: u32,
+    /// "Hours per day", "hours per week" and "days per month", as minutes and days. They say
+    /// how long a day, week or month of duration is.
+    #[serde(default = "default_mpd")]
+    pub minutes_per_day: i64,
+    #[serde(default = "default_mpw")]
+    pub minutes_per_week: i64,
+    #[serde(default = "default_dpm")]
+    pub days_per_month: i64,
+    /// Days off, from files saved before calendars existed (moved into the project calendar
+    /// on load).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holidays: Vec<NaiveDate>,
     #[serde(default)]
     pub currency: String,
@@ -284,110 +512,8 @@ pub fn fmt_custom_number(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-// ---------------------------------------------------------------------------
-// Calendar
-// ---------------------------------------------------------------------------
-
-fn epoch_monday() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2001, 1, 1).unwrap() // a Monday
-}
-
 pub fn is_weekend(d: NaiveDate) -> bool {
     matches!(d.weekday(), Weekday::Sat | Weekday::Sun)
-}
-
-/// Number of Mon-Fri days in [epoch, d).
-fn weekdays_before(d: NaiveDate) -> i64 {
-    let days = (d - epoch_monday()).num_days();
-    let w = days.div_euclid(7);
-    let r = days.rem_euclid(7);
-    w * 5 + r.min(5)
-}
-
-pub struct Calendar {
-    holidays: Vec<NaiveDate>, // sorted, weekday holidays only
-    start: NaiveDate,
-    base: i64,
-}
-
-impl Calendar {
-    pub fn new(start: NaiveDate, holidays: &[NaiveDate]) -> Calendar {
-        let mut h: Vec<NaiveDate> = holidays.iter().copied().filter(|d| !is_weekend(*d)).collect();
-        h.sort();
-        h.dedup();
-        let mut c = Calendar { holidays: h, start, base: 0 };
-        c.base = c.abs_index(start);
-        c
-    }
-    pub fn is_work_day(&self, d: NaiveDate) -> bool {
-        !is_weekend(d) && self.holidays.binary_search(&d).is_err()
-    }
-    fn abs_index(&self, d: NaiveDate) -> i64 {
-        let hol = self.holidays.partition_point(|h| *h < d) as i64;
-        weekdays_before(d) - hol
-    }
-    /// Working-day index of a date relative to the project start (count of working days before it).
-    pub fn day_index(&self, d: NaiveDate) -> i64 {
-        self.abs_index(d) - self.base
-    }
-    /// The date of the n-th working day (0 = first working day on/after project start).
-    pub fn nth_work_day(&self, n: i64) -> NaiveDate {
-        let target = self.base + n;
-        let mut d = epoch_monday() + Duration::days(target.div_euclid(5) * 7 + target.rem_euclid(5));
-        // step back until we are not past the target
-        while self.abs_index(d) > target {
-            d -= Duration::days(7);
-        }
-        let mut guard = 0;
-        while !(self.abs_index(d) == target && self.is_work_day(d)) && guard < 4000 {
-            d += Duration::days(1);
-            guard += 1;
-        }
-        d
-    }
-    /// Working minutes since project start for a moment in time.
-    pub fn to_w(&self, dt: NaiveDateTime) -> i64 {
-        let d = dt.date();
-        let base = self.day_index(d) * DAY_MIN;
-        if !self.is_work_day(d) {
-            return base;
-        }
-        let m = (dt.time().hour() * 60 + dt.time().minute()) as i64;
-        let within = if m <= 480 {
-            0
-        } else if m <= 720 {
-            m - 480
-        } else if m <= 780 {
-            240
-        } else if m <= 1020 {
-            240 + (m - 780)
-        } else {
-            480
-        };
-        base + within
-    }
-    fn time_of(r: i64) -> NaiveTime {
-        let mins = if r < 240 { 480 + r } else { 780 + (r - 240) };
-        NaiveTime::from_hms_opt((mins / 60) as u32, (mins % 60) as u32, 0).unwrap()
-    }
-    /// Convert working minutes to a start moment (beginning of a working period).
-    pub fn from_w_start(&self, w: i64) -> NaiveDateTime {
-        let day = w.div_euclid(DAY_MIN);
-        let r = w.rem_euclid(DAY_MIN);
-        self.nth_work_day(day).and_time(Self::time_of(r))
-    }
-    /// Convert working minutes to a finish moment (end of a working period).
-    pub fn from_w_finish(&self, w: i64) -> NaiveDateTime {
-        let day = w.div_euclid(DAY_MIN);
-        let r = w.rem_euclid(DAY_MIN);
-        if r == 0 {
-            self.nth_work_day(day - 1).and_time(NaiveTime::from_hms_opt(17, 0, 0).unwrap())
-        } else if r == 240 {
-            self.nth_work_day(day).and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap())
-        } else {
-            self.nth_work_day(day).and_time(Self::time_of(r))
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,8 +529,9 @@ pub fn fmt_num(v: f64) -> String {
     }
 }
 
-pub fn fmt_duration(min: i64) -> String {
-    let d = min as f64 / DAY_MIN as f64;
+/// Duration in days of `mpd` working minutes.
+pub fn fmt_duration_in(min: i64, mpd: i64) -> String {
+    let d = min as f64 / mpd.max(1) as f64;
     if d == 1.0 {
         "1 day".into()
     } else {
@@ -412,25 +539,31 @@ pub fn fmt_duration(min: i64) -> String {
     }
 }
 
-pub fn fmt_lag(min: i64) -> String {
+pub fn fmt_duration(min: i64) -> String {
+    fmt_duration_in(min, DAY_MIN)
+}
+
+pub fn fmt_lag_in(min: i64, mpd: i64, mpw: i64) -> String {
     if min == 0 {
         return String::new();
     }
     let sign = if min > 0 { "+" } else { "-" };
     let a = min.abs();
-    if a % WEEK_MIN == 0 {
-        let w = a / WEEK_MIN;
+    if mpw > 0 && a % mpw == 0 {
+        let w = a / mpw;
         format!("{sign}{} {}", w, if w == 1 { "wk" } else { "wks" })
-    } else if a % DAY_MIN == 0 || a >= DAY_MIN {
-        let d = a as f64 / DAY_MIN as f64;
+    } else if a % mpd == 0 || a >= mpd {
+        let d = a as f64 / mpd as f64;
         format!("{sign}{} {}", fmt_num(d), if d == 1.0 { "day" } else { "days" })
     } else {
         format!("{sign}{} hrs", fmt_num(a as f64 / 60.0))
     }
 }
 
-/// Parse "3", "3d", "2.5 days", "4h", "2w", "1mo", "30m". Default unit: days.
-pub fn parse_duration(s: &str) -> Option<i64> {
+
+/// Parse "3", "3d", "2.5 days", "4h", "2w", "1mo", "30m" with the given day, week and month
+/// lengths. Default unit: days.
+pub fn parse_duration_in(s: &str, mpd: i64, mpw: i64, dpm: i64) -> Option<i64> {
     let s = s.trim().trim_end_matches('?').trim().to_lowercase();
     if s.is_empty() {
         return None;
@@ -441,26 +574,31 @@ pub fn parse_duration(s: &str) -> Option<i64> {
     let num: f64 = s[..num_end].replace(',', ".").trim().parse().ok()?;
     let unit = s[num_end..].trim();
     let per = if unit.is_empty() || unit.starts_with('d') || unit.starts_with('g') {
-        DAY_MIN as f64
+        mpd as f64
     } else if unit.starts_with("mo") || unit.starts_with("ay") {
-        (DAY_MIN * 20) as f64
+        (mpd * dpm) as f64
     } else if unit.starts_with('m') || unit.starts_with("dk") {
         1.0
     } else if unit.starts_with('h') || unit.starts_with('s') {
         60.0
-    } else if unit.starts_with('w') || unit.starts_with('h') {
-        WEEK_MIN as f64
+    } else if unit.starts_with('w') {
+        mpw as f64
     } else {
         return None;
     };
     Some((num * per).round() as i64)
 }
 
+
 pub fn fmt_date(dt: NaiveDateTime) -> String {
     dt.format("%a %d %b %Y").to_string()
 }
 pub fn fmt_date_short(d: NaiveDate) -> String {
     d.format("%a %d %b %Y").to_string()
+}
+/// Date and time, for actual dates and constraints where the hour matters.
+pub fn fmt_datetime(dt: NaiveDateTime) -> String {
+    dt.format("%a %d %b %Y %H:%M").to_string()
 }
 
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
@@ -494,6 +632,25 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
     None
 }
 
+/// A date with an optional time ("2026-12-07 13:30", "Mon 07 Dec 2026 13:30"). Without a time
+/// the result has none (`None` in the second place).
+pub fn parse_datetime(s: &str) -> Option<(NaiveDate, Option<chrono::NaiveTime>)> {
+    let s = s.trim();
+    if let Some((d, t)) = s.rsplit_once(' ') {
+        if let Ok(time) = chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M") {
+            if let Some(date) = parse_date(d) {
+                return Some((date, Some(time)));
+            }
+        }
+    }
+    if let Some((d, t)) = s.split_once('T') {
+        if let (Some(date), Ok(time)) = (parse_date(d), chrono::NaiveTime::parse_from_str(&t[..t.len().min(5)], "%H:%M")) {
+            return Some((date, Some(time)));
+        }
+    }
+    parse_date(s).map(|d| (d, None))
+}
+
 pub fn money(v: f64, cur: &str) -> String {
     let neg = v < 0.0;
     let cents = (v.abs() * 100.0).round() as i64;
@@ -508,6 +665,25 @@ pub fn money(v: f64, cur: &str) -> String {
     out = format!("{}{}", digits, out);
     let sym = if cur.is_empty() { "$" } else { cur };
     format!("{}{}{}.{:02}", if neg { "-" } else { "" }, sym, out, frac)
+}
+
+/// Units as Microsoft Project shows them ("50%").
+pub fn fmt_units(u: f64) -> String {
+    format!("{}%", fmt_num((u * 1000.0).round() / 10.0))
+}
+
+/// Work in hours ("16 hrs").
+pub fn fmt_work(min: i64) -> String {
+    format!("{} hrs", fmt_num((min as f64 / 60.0 * 100.0).round() / 100.0))
+}
+
+/// Work like "16h", "2d", "90m" (hours by default).
+pub fn parse_work(s: &str, mpd: i64, mpw: i64, dpm: i64) -> Option<i64> {
+    let t = s.trim().to_lowercase();
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || c == ' ') {
+        return t.replace(',', ".").trim().parse::<f64>().ok().map(|h| (h * 60.0).round() as i64);
+    }
+    parse_duration_in(&t, mpd, mpw, dpm)
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +703,11 @@ impl Project {
             status_date: None,
             tasks: vec![],
             resources: vec![],
+            calendars: vec![WorkCalendar::standard(1)],
+            calendar_uid: 1,
+            minutes_per_day: DAY_MIN,
+            minutes_per_week: WEEK_MIN,
+            days_per_month: 20,
             holidays: vec![],
             currency: "$".into(),
             next_uid: 1,
@@ -539,9 +720,109 @@ impl Project {
         }
     }
 
-    pub fn calendar(&self) -> Calendar {
-        Calendar::new(self.start, &self.holidays)
+    /// Bring a project read from an older PlanDeck file up to date.
+    pub fn after_load(&mut self) {
+        if self.calendars.is_empty() {
+            let mut c = WorkCalendar::standard(1);
+            let mut days = std::mem::take(&mut self.holidays);
+            days.sort();
+            days.dedup();
+            for d in days {
+                c.exceptions.push(CalException { name: "Holiday".into(), from: d, to: d, periods: vec![] });
+            }
+            self.calendars.push(c);
+            self.calendar_uid = 1;
+        }
+        self.holidays.clear();
+        if !self.calendars.iter().any(|c| c.uid == self.calendar_uid) {
+            self.calendar_uid = self.calendars.iter().find(|c| c.is_base()).unwrap_or(&self.calendars[0]).uid;
+        }
+        if self.minutes_per_day <= 0 {
+            self.minutes_per_day = DAY_MIN;
+        }
+        if self.minutes_per_week <= 0 {
+            self.minutes_per_week = self.minutes_per_day * 5;
+        }
+        if self.days_per_month <= 0 {
+            self.days_per_month = 20;
+        }
+        let kinds: HashMap<u32, ResKind> = self.resources.iter().map(|r| (r.uid, r.kind)).collect();
+        for t in self.tasks.iter_mut() {
+            for a in t.assignments.iter_mut() {
+                if a.work < 0 {
+                    a.work = if kinds.get(&a.res) == Some(&ResKind::Work) { (t.duration as f64 * a.units).round() as i64 } else { 0 };
+                }
+            }
+        }
+        self.schedule();
+        // progress entered before actual dates were kept: the scheduled dates are the actual ones
+        let mut fill = false;
+        for t in self.tasks.iter_mut().filter(|t| !t.summary) {
+            if t.percent > 0 && t.actual_start.is_none() {
+                t.actual_start = Some(t.start);
+                fill = true;
+            }
+            if t.percent >= 100 && t.actual_finish.is_none() {
+                t.actual_finish = Some(t.finish);
+                fill = true;
+            }
+        }
+        if fill {
+            self.schedule();
+        }
     }
+
+    // ---- durations in this project's units ----
+
+    pub fn fmt_dur(&self, min: i64) -> String {
+        fmt_duration_in(min, self.minutes_per_day)
+    }
+    pub fn parse_dur(&self, s: &str) -> Option<i64> {
+        parse_duration_in(s, self.minutes_per_day, self.minutes_per_week, self.days_per_month)
+    }
+    pub fn fmt_lag(&self, min: i64) -> String {
+        fmt_lag_in(min, self.minutes_per_day, self.minutes_per_week)
+    }
+    pub fn parse_work(&self, s: &str) -> Option<i64> {
+        parse_work(s, self.minutes_per_day, self.minutes_per_week, self.days_per_month)
+    }
+
+    // ---- calendars ----
+
+    /// The project calendar.
+    pub fn calendar(&self) -> Cal {
+        Cal::resolve(&self.calendars, self.calendar_uid)
+    }
+    pub fn cal(&self, uid: u32) -> Cal {
+        Cal::resolve(&self.calendars, uid)
+    }
+    pub fn calendar_by_uid(&self, uid: u32) -> Option<&WorkCalendar> {
+        self.calendars.iter().find(|c| c.uid == uid)
+    }
+    pub fn alloc_cal_uid(&self) -> u32 {
+        self.calendars.iter().map(|c| c.uid).max().unwrap_or(0) + 1
+    }
+    /// The calendar a task's own dates are measured in: its task calendar, or the project calendar.
+    pub fn task_calendar(&self, t: &Task) -> Cal {
+        match t.calendar.filter(|u| self.calendar_by_uid(*u).is_some()) {
+            Some(u) => self.cal(u),
+            None => self.calendar(),
+        }
+    }
+    /// The resource's calendar, creating one based on the project calendar if it has none yet.
+    pub fn ensure_resource_calendar(&mut self, res_uid: u32) -> Option<u32> {
+        let ri = self.resources.iter().position(|r| r.uid == res_uid)?;
+        if let Some(c) = self.resources[ri].calendar.filter(|u| self.calendar_by_uid(*u).is_some()) {
+            return Some(c);
+        }
+        let uid = self.alloc_cal_uid();
+        let name = self.resources[ri].name.clone();
+        self.calendars.push(WorkCalendar::derived(uid, &name, self.calendar_uid));
+        self.resources[ri].calendar = Some(uid);
+        Some(uid)
+    }
+
+    // ---- uids and outline ----
 
     pub fn alloc_uid(&mut self) -> u32 {
         let max = self.tasks.iter().map(|t| t.uid).max().unwrap_or(0);
@@ -561,6 +842,9 @@ impl Project {
     }
     pub fn res_by_uid(&self, uid: u32) -> Option<&Resource> {
         self.resources.iter().find(|r| r.uid == uid)
+    }
+    fn res_kind(&self, uid: u32) -> ResKind {
+        self.res_by_uid(uid).map(|r| r.kind).unwrap_or(ResKind::Work)
     }
 
     /// Parent index for each task (None for top level).
@@ -663,26 +947,25 @@ impl Project {
         false
     }
 
+    // ---- cost and work ----
+
     pub fn task_cost(&self, t: &Task) -> f64 {
-        let hours = t.duration as f64 / 60.0;
-        t.resources
+        t.assignments
             .iter()
-            .filter_map(|u| self.res_by_uid(*u))
-            .map(|r| match r.kind {
-                ResKind::Work => r.rate * hours + r.cost_per_use,
-                _ => r.rate + r.cost_per_use,
+            .filter_map(|a| self.res_by_uid(a.res).map(|r| (a, r)))
+            .map(|(a, r)| match r.kind {
+                ResKind::Work => r.rate * a.work as f64 / 60.0 + r.cost_per_use,
+                ResKind::Material => r.rate * a.units + r.cost_per_use,
+                ResKind::Cost => r.rate + r.cost_per_use,
             })
             .sum()
     }
+    /// Work in minutes (work resources only).
+    pub fn task_work(&self, t: &Task) -> i64 {
+        t.assignments.iter().filter(|a| self.res_kind(a.res) == ResKind::Work).map(|a| a.work).sum()
+    }
     pub fn task_work_hours(&self, t: &Task) -> f64 {
-        let hours = t.duration as f64 / 60.0;
-        let n = t
-            .resources
-            .iter()
-            .filter_map(|u| self.res_by_uid(*u))
-            .filter(|r| r.kind == ResKind::Work)
-            .count();
-        hours * n as f64
+        self.task_work(t) as f64 / 60.0
     }
 
     /// Cost/work of a task including the rolled-up values for summaries.
@@ -713,15 +996,207 @@ impl Project {
             .iter()
             .map(|t| t.finish)
             .max()
-            .unwrap_or_else(|| self.start.and_hms_opt(17, 0, 0).unwrap())
+            .unwrap_or_else(|| self.calendar().day_end(self.start))
     }
     pub fn start_moment(&self) -> NaiveDateTime {
-        self.tasks
+        let first = self.calendar().next_start(self.start.and_hms_opt(0, 0, 0).unwrap());
+        self.tasks.iter().map(|t| t.start).min().unwrap_or(first).min(first)
+    }
+
+    // ---- edits that follow Microsoft Project's rules ----
+
+    /// Set a task's duration. Work or units follow, depending on the task type.
+    pub fn set_duration(&mut self, i: usize, d: i64) {
+        let kinds: HashMap<u32, ResKind> = self.resources.iter().map(|r| (r.uid, r.kind)).collect();
+        let d = d.max(0);
+        // a finished task keeps its actual start and finishes when the new duration says
+        if let (Some(s), Some(_)) = (self.tasks[i].actual_start, self.tasks[i].actual_finish) {
+            let cal = self.task_calendar(&self.tasks[i]);
+            self.tasks[i].actual_finish = Some(cal.add(s, d));
+        }
+        let t = &mut self.tasks[i];
+        t.duration = d;
+        t.milestone = d == 0;
+        for a in t.assignments.iter_mut().filter(|a| kinds.get(&a.res).copied().unwrap_or(ResKind::Work) == ResKind::Work) {
+            if t.task_type == TaskType::FixedWork && d > 0 && a.work > 0 {
+                a.units = a.work as f64 / d as f64;
+            } else {
+                a.work = (d as f64 * a.units).round() as i64;
+            }
+        }
+    }
+
+    /// Replace a task's assignments with these (resource, units) pairs. Work of assignments
+    /// that stay is kept; for an effort-driven task the total work stays the same and is shared
+    /// out again, which shortens or lengthens the task (or changes units for fixed duration).
+    pub fn set_assignments(&mut self, i: usize, new: &[(u32, f64)]) {
+        let kinds: HashMap<u32, ResKind> = self.resources.iter().map(|r| (r.uid, r.kind)).collect();
+        let is_work = |u: u32| kinds.get(&u).copied().unwrap_or(ResKind::Work) == ResKind::Work;
+        let t = &mut self.tasks[i];
+        let dur = t.duration;
+        let old = std::mem::take(&mut t.assignments);
+        let old_total: i64 = old.iter().filter(|a| is_work(a.res)).map(|a| a.work).sum();
+        let old_work_res: HashSet<u32> = old.iter().filter(|a| is_work(a.res)).map(|a| a.res).collect();
+        let mut out: Vec<Assignment> = vec![];
+        for &(r, u) in new {
+            if out.iter().any(|a| a.res == r) {
+                continue;
+            }
+            let work = if !is_work(r) {
+                0
+            } else {
+                match old.iter().find(|a| a.res == r) {
+                    Some(a) if (a.units - u).abs() < 1e-9 => a.work,
+                    _ => (dur as f64 * u).round() as i64,
+                }
+            };
+            out.push(Assignment { res: r, units: u, work });
+        }
+        let new_work_res: HashSet<u32> = out.iter().filter(|a| is_work(a.res)).map(|a| a.res).collect();
+        let sum_units: f64 = out.iter().filter(|a| is_work(a.res)).map(|a| a.units).sum();
+        if t.effort_driven && old_total > 0 && !old_work_res.is_empty() && new_work_res != old_work_res && sum_units > 0.0 {
+            if t.task_type == TaskType::FixedDuration {
+                for a in out.iter_mut().filter(|a| is_work(a.res)) {
+                    a.work = (old_total as f64 * a.units / sum_units).round() as i64;
+                    if dur > 0 {
+                        a.units = a.work as f64 / dur as f64;
+                    }
+                }
+            } else {
+                let nd = (old_total as f64 / sum_units).round() as i64;
+                t.duration = nd;
+                for a in out.iter_mut().filter(|a| is_work(a.res)) {
+                    a.work = (nd as f64 * a.units).round() as i64;
+                }
+            }
+        }
+        t.assignments = out;
+    }
+
+    /// Change the units of one assignment. For fixed duration tasks the work follows; otherwise
+    /// the work stays and the duration follows.
+    pub fn set_assignment_units(&mut self, i: usize, k: usize, units: f64) {
+        let is_work = self.tasks[i].assignments.get(k).map(|a| self.res_kind(a.res) == ResKind::Work).unwrap_or(false);
+        let t = &mut self.tasks[i];
+        let Some(a) = t.assignments.get_mut(k) else { return };
+        a.units = units.max(0.0);
+        if !is_work {
+            return;
+        }
+        if t.task_type == TaskType::FixedDuration || a.work == 0 {
+            a.work = (t.duration as f64 * a.units).round() as i64;
+        } else {
+            self.duration_from_work(i);
+        }
+    }
+
+    /// Change the work of one assignment. For fixed duration tasks the units follow; otherwise
+    /// the duration follows.
+    pub fn set_assignment_work(&mut self, i: usize, k: usize, work: i64) {
+        let t = &mut self.tasks[i];
+        let Some(a) = t.assignments.get_mut(k) else { return };
+        a.work = work.max(0);
+        if t.task_type == TaskType::FixedDuration {
+            if t.duration > 0 {
+                a.units = a.work as f64 / t.duration as f64;
+            }
+        } else {
+            self.duration_from_work(i);
+        }
+    }
+
+    /// Duration = the longest work / units of the task's work assignments.
+    fn duration_from_work(&mut self, i: usize) {
+        let kinds: HashMap<u32, ResKind> = self.resources.iter().map(|r| (r.uid, r.kind)).collect();
+        let t = &mut self.tasks[i];
+        let d = t
+            .assignments
             .iter()
-            .map(|t| t.start)
-            .min()
-            .unwrap_or_else(|| self.start.and_hms_opt(8, 0, 0).unwrap())
-            .min(self.start.and_hms_opt(8, 0, 0).unwrap())
+            .filter(|a| kinds.get(&a.res).copied().unwrap_or(ResKind::Work) == ResKind::Work && a.units > 0.0)
+            .map(|a| (a.work as f64 / a.units).round() as i64)
+            .max();
+        if let Some(d) = d {
+            t.duration = d;
+            t.milestone = d == 0;
+        }
+    }
+
+    /// Set % complete. As in Microsoft Project, progress gives the task an actual start (its
+    /// scheduled start), 100 % an actual finish, and 0 % clears both.
+    pub fn set_percent(&mut self, i: usize, pct: u8) {
+        let t = &mut self.tasks[i];
+        if t.summary {
+            return;
+        }
+        let pct = pct.min(100);
+        t.percent = pct;
+        if pct == 0 {
+            t.actual_start = None;
+            t.actual_finish = None;
+            return;
+        }
+        if t.actual_start.is_none() {
+            t.actual_start = Some(t.start);
+        }
+        if pct >= 100 {
+            if t.actual_finish.is_none() {
+                t.actual_finish = Some(t.finish);
+            }
+        } else {
+            t.actual_finish = None;
+        }
+    }
+
+    /// Set or clear the actual start.
+    pub fn set_actual_start(&mut self, i: usize, v: Option<NaiveDateTime>) {
+        let t = &mut self.tasks[i];
+        t.actual_start = v;
+        if v.is_none() {
+            t.actual_finish = None;
+            t.percent = 0;
+        }
+    }
+
+    /// Set or clear the actual finish. Setting it completes the task and makes its duration
+    /// the working time from the actual start to the actual finish.
+    pub fn set_actual_finish(&mut self, i: usize, v: Option<NaiveDateTime>) {
+        match v {
+            Some(f) => {
+                let cal = self.task_calendar(&self.tasks[i]);
+                let s = self.tasks[i].actual_start.unwrap_or(self.tasks[i].start).min(f);
+                let d = cal.work_between(s, f).max(0);
+                self.tasks[i].actual_start = Some(s);
+                if !self.tasks[i].milestone || d > 0 {
+                    self.set_duration(i, d);
+                }
+                let t = &mut self.tasks[i];
+                t.actual_finish = Some(f);
+                t.percent = 100;
+            }
+            None => {
+                let t = &mut self.tasks[i];
+                t.actual_finish = None;
+                t.percent = t.percent.min(99);
+            }
+        }
+    }
+
+    /// Typing a start date: a manually scheduled task moves there; an automatic one gets a
+    /// "start no earlier than" constraint, as in Microsoft Project.
+    pub fn set_start(&mut self, i: usize, dt: NaiveDateTime) {
+        let t = &mut self.tasks[i];
+        if t.mode == TaskMode::Manual {
+            t.manual_start = Some(dt);
+        } else {
+            t.constraint_type = ConstraintType::Snet;
+            t.constraint = Some(dt);
+        }
+    }
+
+    pub fn set_constraint(&mut self, i: usize, kind: ConstraintType, date: Option<NaiveDateTime>) {
+        let t = &mut self.tasks[i];
+        t.constraint_type = kind;
+        t.constraint = if kind.needs_date() { date } else { None };
     }
 
     // -----------------------------------------------------------------------
@@ -730,167 +1205,32 @@ impl Project {
 
     pub fn schedule(&mut self) {
         let n = self.tasks.len();
-        let cal = self.calendar();
-        let parents = self.parents();
         for i in 0..n {
             self.tasks[i].summary = i + 1 < n && self.tasks[i + 1].level > self.tasks[i].level;
-        }
-        let uid_idx: HashMap<u32, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
-
-        // Effective links for each leaf: its own plus those of its ancestors.
-        let mut eff: Vec<Vec<(usize, LinkType, i64)>> = vec![vec![]; n];
-        for i in 0..n {
             if self.tasks[i].summary {
-                continue;
-            }
-            let mut j = Some(i);
-            while let Some(k) = j {
-                for l in &self.tasks[k].preds {
-                    if let Some(&p) = uid_idx.get(&l.pred) {
-                        eff[i].push((p, l.kind, l.lag));
-                    }
-                }
-                j = parents[k];
+                // Project treats every summary task as fixed duration
+                self.tasks[i].task_type = TaskType::FixedDuration;
             }
         }
-        let constraint_w: Vec<Option<i64>> = self
-            .tasks
-            .iter()
-            .map(|t| match t.mode {
-                TaskMode::Manual => Some(cal.to_w(t.manual_start.unwrap_or_else(|| self.start.and_hms_opt(8, 0, 0).unwrap()))),
-                TaskMode::Auto => t.constraint.map(|c| cal.to_w(c)),
-            })
-            .collect();
-
-        let mut es = vec![0i64; n];
-        let mut ef: Vec<i64> = self.tasks.iter().map(|t| t.duration).collect();
-        let mut converged = false;
-        for _pass in 0..(n + 2).min(400) {
-            let mut changed = false;
-            for i in 0..n {
-                let t = &self.tasks[i];
-                if t.summary {
-                    continue;
-                }
-                let dur = t.duration.max(0);
-                let new_es = if t.mode == TaskMode::Manual {
-                    constraint_w[i].unwrap_or(0)
-                } else {
-                    let mut v = constraint_w[i].unwrap_or(0).max(0);
-                    for &(p, kind, lag) in &eff[i] {
-                        let cand = match kind {
-                            LinkType::FS => ef[p] + lag,
-                            LinkType::SS => es[p] + lag,
-                            LinkType::FF => ef[p] + lag - dur,
-                            LinkType::SF => es[p] + lag - dur,
-                        };
-                        v = v.max(cand);
-                    }
-                    v
-                };
-                if new_es != es[i] || ef[i] != new_es + dur {
-                    es[i] = new_es;
-                    ef[i] = new_es + dur;
-                    changed = true;
-                }
-            }
-            // roll up summaries (bottom-up)
-            for i in (0..n).rev() {
-                if self.tasks[i].summary {
-                    let end = self.subtree_end(i);
-                    let mut s = i64::MAX;
-                    let mut f = i64::MIN;
-                    for j in i + 1..end {
-                        if !self.tasks[j].summary || j == i + 1 || true {
-                            s = s.min(es[j]);
-                            f = f.max(ef[j]);
-                        }
-                    }
-                    if s == i64::MAX {
-                        s = 0;
-                        f = 0;
-                    }
-                    if es[i] != s || ef[i] != f {
-                        es[i] = s;
-                        ef[i] = f;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                converged = true;
-                break;
-            }
-        }
-        self.cycle_warning = !converged;
-
-        // Backward pass for slack.
-        let pf = (0..n).map(|i| ef[i]).max().unwrap_or(0);
-        let mut lf = vec![pf; n];
-        let mut ls: Vec<i64> = (0..n).map(|i| pf - (ef[i] - es[i])).collect();
-        // successor lists of leaves (expanded to leaf successors through summaries)
-        let mut succ: Vec<Vec<(usize, LinkType, i64)>> = vec![vec![]; n];
-        for s in 0..n {
-            for &(p, kind, lag) in &eff[s] {
-                if self.tasks[p].summary {
-                    let end = self.subtree_end(p);
-                    for q in p + 1..end {
-                        if !self.tasks[q].summary {
-                            succ[q].push((s, kind, lag));
-                        }
-                    }
-                } else {
-                    succ[p].push((s, kind, lag));
-                }
-            }
-        }
-        for _pass in 0..(n + 2).min(400) {
-            let mut changed = false;
-            for i in (0..n).rev() {
-                if self.tasks[i].summary {
-                    continue;
-                }
-                let dur = ef[i] - es[i];
-                let mut v = pf;
-                for &(s, kind, lag) in &succ[i] {
-                    let cand = match kind {
-                        LinkType::FS => ls[s] - lag,
-                        LinkType::SS => ls[s] - lag + dur,
-                        LinkType::FF => lf[s] - lag,
-                        LinkType::SF => lf[s] - lag + dur,
-                    };
-                    v = v.min(cand);
-                }
-                if v != lf[i] {
-                    lf[i] = v;
-                    ls[i] = v - dur;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
+        let mut plan = Plan::new(self);
+        plan.run();
+        let Plan { start, finish, ls, lf, slack, cycle, .. } = plan;
+        self.cycle_warning = cycle;
+        let proj_cal = self.calendar();
         for i in 0..n {
             let t = &mut self.tasks[i];
-            t.es = es[i];
-            t.ef = ef[i];
+            t.start = start[i];
+            t.finish = finish[i];
+            t.late_start = ls[i];
+            t.late_finish = lf[i];
             if t.summary {
-                t.duration = ef[i] - es[i];
-            }
-            let ms = !t.summary && (t.duration == 0);
-            t.start = if ms { cal.from_w_finish(es[i]) } else { cal.from_w_start(es[i]) };
-            if ms && es[i] <= 0 {
-                t.start = cal.from_w_start(es[i]);
-            }
-            t.finish = if ms { t.start } else { cal.from_w_finish(ef[i]) };
-            if !t.summary {
-                t.slack = lf[i] - ef[i];
-                t.critical = t.slack <= 0;
+                t.duration = proj_cal.work_between(start[i], finish[i]).max(0);
+            } else {
+                t.slack = slack[i];
+                t.critical = slack[i] <= 0 && t.percent < 100;
             }
         }
-        // summaries: critical if any child is critical, slack = min
+        // summaries: critical if any child is critical, slack = min, % complete from the leaves
         for i in (0..n).rev() {
             if self.tasks[i].summary {
                 let end = self.subtree_end(i);
@@ -921,39 +1261,38 @@ impl Project {
             t.overallocated = false;
         }
         let mut res_over: HashSet<u32> = HashSet::new();
-        let mut per_res: HashMap<u32, Vec<(i64, i64, usize)>> = HashMap::new();
+        let mut per_res: HashMap<u32, Vec<(NaiveDateTime, NaiveDateTime, f64, usize)>> = HashMap::new();
         for (i, t) in self.tasks.iter().enumerate() {
-            if t.summary || t.duration == 0 {
+            if t.summary || t.duration == 0 || t.finish <= t.start {
                 continue;
             }
-            for r in &t.resources {
-                per_res.entry(*r).or_default().push((t.es, t.ef, i));
+            for a in &t.assignments {
+                per_res.entry(a.res).or_default().push((t.start, t.finish, a.units, i));
             }
         }
         let mut over_tasks: HashSet<usize> = HashSet::new();
-        for (r, mut v) in per_res {
-            let units = self.res_by_uid(r).map(|x| x.max_units).unwrap_or(1.0);
-            let kind = self.res_by_uid(r).map(|x| x.kind).unwrap_or(ResKind::Work);
-            if kind != ResKind::Work {
+        for (r, v) in per_res {
+            let Some(res) = self.res_by_uid(r) else { continue };
+            if res.kind != ResKind::Work {
                 continue;
             }
-            v.sort();
-            // sweep: count concurrent tasks
-            let mut events: Vec<(i64, i32, usize)> = vec![];
-            for &(s, f, i) in &v {
-                events.push((s, 1, i));
-                events.push((f, -1, i));
+            // sweep: sum the units of the assignments running at the same time
+            let mut events: Vec<(NaiveDateTime, i32, f64, usize)> = vec![];
+            for &(s, f, u, i) in &v {
+                events.push((s, 1, u, i));
+                events.push((f, -1, u, i));
             }
             events.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut active: Vec<usize> = vec![];
-            for (_, d, i) in events {
+            let mut active: Vec<(usize, f64)> = vec![];
+            for (_, d, u, i) in events {
                 if d > 0 {
-                    active.push(i);
-                    if active.len() as f64 > units + 1e-9 {
+                    active.push((i, u));
+                    let load: f64 = active.iter().map(|x| x.1).sum();
+                    if load > res.max_units + 1e-6 {
                         res_over.insert(r);
-                        over_tasks.extend(active.iter().copied());
+                        over_tasks.extend(active.iter().map(|x| x.0));
                     }
-                } else if let Some(p) = active.iter().position(|x| *x == i) {
+                } else if let Some(p) = active.iter().position(|x| x.0 == i) {
                     active.remove(p);
                 }
             }
@@ -966,49 +1305,28 @@ impl Project {
         }
     }
 
-    /// After importing a file every task carries its original start as a constraint.
-    /// Drop the constraints that the links already explain, so the plan behaves naturally.
-    pub fn relax_import_constraints(&mut self) {
+    /// After importing a file: tasks that start later in the file than this schedule explains
+    /// (for example because the file's resources were leveled) keep their dates through a
+    /// "start no earlier than" constraint, as Microsoft Project itself would set when such a
+    /// task is moved by hand. Only tasks scheduled "as soon as possible" are touched.
+    pub fn keep_file_starts(&mut self, file_starts: &HashMap<u32, NaiveDateTime>) {
         self.schedule();
-        let cal = self.calendar();
-        let uid_idx: HashMap<u32, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
-        let parents = self.parents();
-        let n = self.tasks.len();
-        let mut drop = vec![false; n];
-        for i in 0..n {
-            let t = &self.tasks[i];
-            if t.summary {
+        let mut changed = false;
+        for t in self.tasks.iter_mut() {
+            if t.summary || t.mode != TaskMode::Auto || t.actual_start.is_some() || t.constraint_kind() != ConstraintType::Asap {
                 continue;
             }
-            let Some(c) = t.constraint else { continue };
-            let cw = cal.to_w(c);
-            let mut v = 0i64;
-            let mut j = Some(i);
-            while let Some(k) = j {
-                for l in &self.tasks[k].preds {
-                    if let Some(&p) = uid_idx.get(&l.pred) {
-                        let pt = &self.tasks[p];
-                        let cand = match l.kind {
-                            LinkType::FS => pt.ef + l.lag,
-                            LinkType::SS => pt.es + l.lag,
-                            LinkType::FF => pt.ef + l.lag - t.duration,
-                            LinkType::SF => pt.es + l.lag - t.duration,
-                        };
-                        v = v.max(cand);
-                    }
+            if let Some(&fs) = file_starts.get(&t.uid) {
+                if fs > t.start + Duration::minutes(1) {
+                    t.constraint_type = ConstraintType::Snet;
+                    t.constraint = Some(fs);
+                    changed = true;
                 }
-                j = parents[k];
-            }
-            if v >= cw {
-                drop[i] = true;
             }
         }
-        for i in 0..n {
-            if drop[i] || self.tasks[i].summary {
-                self.tasks[i].constraint = None;
-            }
+        if changed {
+            self.schedule();
         }
-        self.schedule();
     }
 
     pub fn set_baseline(&mut self) {
@@ -1027,7 +1345,7 @@ impl Project {
                 if l.kind != LinkType::FS || l.lag != 0 {
                     s.push_str(l.kind.label());
                 }
-                s.push_str(&fmt_lag(l.lag));
+                s.push_str(&self.fmt_lag(l.lag));
                 Some(s)
             })
             .collect::<Vec<_>>()
@@ -1064,7 +1382,7 @@ impl Project {
                 0
             } else {
                 let neg = rest.starts_with('-');
-                let v = parse_duration(rest.trim_start_matches(['+', '-'])).ok_or_else(|| format!("Can't read the lag '{rest}'"))?;
+                let v = self.parse_dur(rest.trim_start_matches(['+', '-'])).ok_or_else(|| format!("Can't read the lag '{rest}'"))?;
                 if neg {
                     -v
                 } else {
@@ -1089,19 +1407,46 @@ impl Project {
         Ok(out)
     }
 
+    /// Resource names as Microsoft Project shows them: "Alex Morgan, Sam Rivera[50%]".
     pub fn resource_names(&self, t: &Task) -> String {
-        t.resources
+        t.assignments
             .iter()
-            .filter_map(|u| self.res_by_uid(*u).map(|r| r.name.clone()))
+            .filter_map(|a| {
+                let r = self.res_by_uid(a.res)?;
+                let show_units = match r.kind {
+                    ResKind::Work => (a.units - 1.0).abs() > 1e-9,
+                    ResKind::Material => true,
+                    ResKind::Cost => false,
+                };
+                Some(if !show_units {
+                    r.name.clone()
+                } else if r.kind == ResKind::Material {
+                    format!("{}[{}]", r.name, fmt_num(a.units))
+                } else {
+                    format!("{}[{}]", r.name, fmt_units(a.units))
+                })
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
 
-    /// Set resources from a comma separated list; unknown names become new resources.
+    /// Set resources from text like "Alex, Sam[50%]"; unknown names become new resources.
     pub fn set_resource_names(&mut self, ti: usize, text: &str) {
-        let mut uids = vec![];
-        for name in text.split([',', ';']) {
-            let name = name.trim();
+        let mut pairs: Vec<(u32, f64)> = vec![];
+        for part in text.split([',', ';']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (name, units) = match part.find('[') {
+                Some(b) => {
+                    let inner = part[b + 1..].trim_end_matches(']').trim();
+                    let pct = inner.ends_with('%');
+                    let v: Option<f64> = inner.trim_end_matches('%').trim().replace(',', ".").parse().ok();
+                    (part[..b].trim(), v.map(|v| (v, pct)))
+                }
+                None => (part, None),
+            };
             if name.is_empty() {
                 continue;
             }
@@ -1110,13 +1455,21 @@ impl Project {
             } else {
                 let uid = self.alloc_res_uid();
                 self.resources.push(Resource::new(uid, name));
+                self.ensure_resource_calendar(uid);
                 uid
             };
-            if !uids.contains(&uid) {
-                uids.push(uid);
+            let kind = self.res_kind(uid);
+            let units = match (units, kind) {
+                (Some((v, _)), ResKind::Material) => v,
+                (Some((v, true)), _) => v / 100.0,
+                (Some((v, false)), _) => v / 100.0,
+                (None, _) => self.tasks[ti].assignments.iter().find(|a| a.res == uid).map(|a| a.units).unwrap_or(1.0),
+            };
+            if !pairs.iter().any(|p| p.0 == uid) {
+                pairs.push((uid, units));
             }
         }
-        self.tasks[ti].resources = uids;
+        self.set_assignments(ti, &pairs);
     }
 
     /// Remove a task (and its subtree) and any links pointing at removed tasks.
@@ -1139,6 +1492,27 @@ impl Project {
             t.preds.retain(|l| !removed_uids.contains(&l.pred));
         }
         self.normalize_levels();
+    }
+
+    /// Remove a resource, its assignments and its own calendar.
+    pub fn delete_resource(&mut self, row: usize) {
+        if row >= self.resources.len() {
+            return;
+        }
+        let r = self.resources.remove(row);
+        for t in self.tasks.iter_mut() {
+            t.assignments.retain(|a| a.res != r.uid);
+        }
+        if let Some(c) = r.calendar {
+            let used = self.resources.iter().any(|x| x.calendar == Some(c))
+                || self.tasks.iter().any(|t| t.calendar == Some(c))
+                || self.calendars.iter().any(|x| x.base == Some(c))
+                || self.calendar_uid == c;
+            let is_base = self.calendar_by_uid(c).is_some_and(|x| x.is_base());
+            if !used && !is_base {
+                self.calendars.retain(|x| x.uid != c);
+            }
+        }
     }
 
     pub fn sample(today: NaiveDate) -> Project {
@@ -1187,12 +1561,12 @@ impl Project {
             (2, "Return old keys", 1.0, vec![(15, LinkType::FS, 0.0)], vec![1], 0),
             (2, "Move complete", 0.0, vec![(17, LinkType::FS, 0.0), (18, LinkType::FS, 0.0), (19, LinkType::FS, 0.0)], vec![], 0),
         ];
-        for (lvl, name, days, _, res, pct) in &rows {
+        for (lvl, name, days, _, res, _) in &rows {
             let uid = p.alloc_uid();
-            let mut t = Task::new(uid, name, (*days * DAY_MIN as f64) as i64);
+            let dur = (*days * DAY_MIN as f64) as i64;
+            let mut t = Task::new(uid, name, dur);
             t.level = *lvl;
-            t.resources = res.clone();
-            t.percent = *pct;
+            t.assignments = res.iter().map(|r| Assignment::new(*r, 1.0, dur)).collect();
             p.tasks.push(t);
         }
         for (i, (_, _, _, preds, _, _)) in rows.iter().enumerate() {
@@ -1202,10 +1576,17 @@ impl Project {
             }
         }
         p.tasks[5].notes = "Confirm seating with each team lead before ordering furniture.".into();
+        p.tasks[19].deadline = Some((start + Duration::days(45)).and_hms_opt(17, 0, 0).unwrap());
+        p.schedule();
+        for (i, (_, _, _, _, _, pct)) in rows.iter().enumerate() {
+            if *pct > 0 {
+                p.set_percent(i, *pct);
+            }
+        }
         p.schedule();
         p.set_baseline();
         // Simulate a slip after the baseline was saved.
-        p.tasks[7].duration = 6 * DAY_MIN;
+        p.set_duration(7, 6 * DAY_MIN);
         p.schedule();
         p
     }
@@ -1215,18 +1596,528 @@ pub fn week_start(d: NaiveDate) -> NaiveDate {
     d - Duration::days(d.weekday().num_days_from_sunday() as i64)
 }
 
+// ---------------------------------------------------------------------------
+// The scheduling pass
+// ---------------------------------------------------------------------------
+
+/// Working state of one scheduling run. Dates are computed in dependency order: a forward pass
+/// for early dates (links, constraints, actuals), a backward pass for late dates and slack, and
+/// for "as late as possible" tasks a second round that places them on their late dates.
+struct Plan<'a> {
+    p: &'a Project,
+    /// Resolved calendars; tasks refer to them by index.
+    pool: Vec<Cal>,
+    /// Calendars each task works in (several when its resources have different calendars).
+    sets: Vec<Vec<usize>>,
+    /// Calendar for the task's lags and slack: its task calendar or the project calendar.
+    own: Vec<usize>,
+    /// Links of each leaf, including those inherited from its summary tasks.
+    eff: Vec<Vec<(usize, LinkType, i64)>>,
+    /// Earliest start set by the constraints of a leaf's summary tasks.
+    floor: Vec<Option<NaiveDateTime>>,
+    children: Vec<Vec<usize>>,
+    order: Vec<usize>,
+    cycle: bool,
+    proj_start: NaiveDateTime,
+    alap: Vec<Option<NaiveDateTime>>,
+    start: Vec<NaiveDateTime>,
+    finish: Vec<NaiveDateTime>,
+    ls: Vec<NaiveDateTime>,
+    lf: Vec<NaiveDateTime>,
+    slack: Vec<i64>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(p: &'a Project) -> Plan<'a> {
+        let n = p.tasks.len();
+        let parents = p.parents();
+        let uid_idx: HashMap<u32, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
+        let cal_exists = |u: u32| p.calendars.iter().any(|c| c.uid == u);
+
+        // calendars
+        let mut pool: Vec<Cal> = vec![p.calendar()];
+        let mut key_idx: HashMap<(Option<u32>, Option<u32>), usize> = HashMap::new();
+        key_idx.insert((None, None), 0);
+        let mut get = |task_cal: Option<u32>, res_cal: Option<u32>, pool: &mut Vec<Cal>| -> usize {
+            if let Some(&k) = key_idx.get(&(task_cal, res_cal)) {
+                return k;
+            }
+            let c = match (task_cal, res_cal) {
+                (Some(t), Some(r)) => Cal::resolve(&p.calendars, t).intersect(&Cal::resolve(&p.calendars, r)),
+                (Some(t), None) => Cal::resolve(&p.calendars, t),
+                (None, Some(r)) => Cal::resolve(&p.calendars, r),
+                (None, None) => p.calendar(),
+            };
+            let k = match pool.iter().position(|x| *x == c) {
+                Some(k) => k,
+                None => {
+                    pool.push(c);
+                    pool.len() - 1
+                }
+            };
+            key_idx.insert((task_cal, res_cal), k);
+            k
+        };
+        let mut sets = vec![vec![]; n];
+        let mut own = vec![0; n];
+        for (i, t) in p.tasks.iter().enumerate() {
+            let tc = t.calendar.filter(|u| cal_exists(*u));
+            own[i] = get(tc, None, &mut pool);
+            let res_cals: Vec<Option<u32>> = t
+                .assignments
+                .iter()
+                .filter_map(|a| p.res_by_uid(a.res))
+                .filter(|r| r.kind == ResKind::Work)
+                .map(|r| r.calendar.filter(|u| cal_exists(*u)))
+                .collect();
+            let mut set = vec![];
+            if res_cals.is_empty() || (tc.is_some() && t.ignore_resource_calendar) {
+                set.push(own[i]);
+            } else {
+                for rc in res_cals {
+                    let k = get(tc, rc.or(Some(p.calendar_uid)), &mut pool);
+                    if !set.contains(&k) {
+                        set.push(k);
+                    }
+                }
+            }
+            sets[i] = set;
+        }
+
+        // links, inherited links and constraints, children
+        let summary: Vec<bool> = p.tasks.iter().map(|t| t.summary).collect();
+        let mut eff: Vec<Vec<(usize, LinkType, i64)>> = vec![vec![]; n];
+        let mut floor = vec![None; n];
+        let mut children = vec![vec![]; n];
+        for i in 0..n {
+            if let Some(par) = parents[i] {
+                children[par].push(i);
+            }
+            if summary[i] {
+                continue;
+            }
+            let mut j = Some(i);
+            while let Some(k) = j {
+                for l in &p.tasks[k].preds {
+                    if let Some(&pi) = uid_idx.get(&l.pred) {
+                        eff[i].push((pi, l.kind, l.lag));
+                    }
+                }
+                if k != i {
+                    let st = &p.tasks[k];
+                    if let (ConstraintType::Snet | ConstraintType::Mso, Some(c)) = (st.constraint_kind(), st.constraint) {
+                        floor[i] = Some(floor[i].map_or(c, |f: NaiveDateTime| f.max(c)));
+                    }
+                }
+                j = parents[k];
+            }
+        }
+
+        // dependency order (Kahn); tasks left over are part of a loop
+        let mut indeg = vec![0usize; n];
+        let mut out_edges: Vec<Vec<usize>> = vec![vec![]; n];
+        for i in 0..n {
+            for &(pi, _, _) in &eff[i] {
+                out_edges[pi].push(i);
+                indeg[i] += 1;
+            }
+            for &c in &children[i] {
+                out_edges[c].push(i);
+                indeg[i] += 1;
+            }
+        }
+        let mut q: VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some(i) = q.pop_front() {
+            order.push(i);
+            for &j in &out_edges[i] {
+                indeg[j] -= 1;
+                if indeg[j] == 0 {
+                    q.push_back(j);
+                }
+            }
+        }
+        let cycle = order.len() < n;
+        if cycle {
+            let placed: HashSet<usize> = order.iter().copied().collect();
+            order.extend((0..n).filter(|i| !placed.contains(i)));
+        }
+
+        let proj_start = pool[0].next_start(p.start.and_hms_opt(0, 0, 0).unwrap());
+        Plan {
+            p,
+            pool,
+            sets,
+            own,
+            eff,
+            floor,
+            children,
+            order,
+            cycle,
+            proj_start,
+            alap: vec![None; n],
+            start: vec![proj_start; n],
+            finish: vec![proj_start; n],
+            ls: vec![proj_start; n],
+            lf: vec![proj_start; n],
+            slack: vec![0; n],
+        }
+    }
+
+    // ---- date arithmetic over a task's calendars ----
+
+    /// Where a task wanting to start at `cand` really starts.
+    fn align_start(&self, i: usize, cand: NaiveDateTime, dur: i64) -> NaiveDateTime {
+        let set = &self.sets[i];
+        if dur == 0 && self.pool[self.own[i]].is_period_end(cand) {
+            return cand; // a milestone sits at the end of the working time it follows
+        }
+        set.iter().map(|&k| self.pool[k].next_start(cand)).min().unwrap_or(cand)
+    }
+    fn finish_of(&self, i: usize, start: NaiveDateTime, dur: i64) -> NaiveDateTime {
+        if dur <= 0 {
+            return start;
+        }
+        self.sets[i].iter().map(|&k| self.pool[k].add(self.pool[k].next_start(start), dur)).max().unwrap_or(start)
+    }
+    fn start_of(&self, i: usize, finish: NaiveDateTime, dur: i64) -> NaiveDateTime {
+        if dur <= 0 {
+            return finish;
+        }
+        self.sets[i].iter().map(|&k| self.pool[k].sub(self.pool[k].prev_end(finish), dur)).min().unwrap_or(finish)
+    }
+    fn align_finish(&self, i: usize, cand: NaiveDateTime, dur: i64) -> NaiveDateTime {
+        if dur == 0 {
+            return cand;
+        }
+        self.sets[i].iter().map(|&k| self.pool[k].prev_end(cand)).max().unwrap_or(cand)
+    }
+
+    fn forward_leaf(&mut self, i: usize) {
+        let t = &self.p.tasks[i];
+        let dur = t.duration.max(0);
+        if let Some(a) = t.actual_start {
+            self.start[i] = a;
+            self.finish[i] = t.actual_finish.unwrap_or_else(|| self.finish_of(i, a, dur)).max(a);
+            return;
+        }
+        if t.mode == TaskMode::Manual {
+            let s = t.manual_start.unwrap_or(self.proj_start);
+            self.start[i] = s;
+            self.finish[i] = self.finish_of(i, s, dur);
+            return;
+        }
+        let lag_cal = &self.pool[self.own[i]];
+        let mut cand = self.proj_start;
+        if let Some(f) = self.floor[i] {
+            cand = cand.max(f);
+        }
+        for &(p, kind, lag) in &self.eff[i] {
+            let c = match kind {
+                LinkType::FS => lag_cal.add(self.finish[p], lag),
+                LinkType::SS => lag_cal.add(self.start[p], lag),
+                LinkType::FF => self.start_of(i, lag_cal.add(self.finish[p], lag), dur),
+                LinkType::SF => self.start_of(i, lag_cal.add(self.start[p], lag), dur),
+            };
+            cand = cand.max(c);
+        }
+        if let Some(c) = t.constraint {
+            match t.constraint_kind() {
+                ConstraintType::Snet => cand = cand.max(c),
+                ConstraintType::Fnet => cand = cand.max(self.start_of(i, c, dur)),
+                ConstraintType::Mso => cand = c,
+                ConstraintType::Mfo => cand = self.start_of(i, c, dur),
+                ConstraintType::Snlt => cand = cand.min(c),
+                ConstraintType::Fnlt => cand = cand.min(self.start_of(i, c, dur)),
+                ConstraintType::Asap | ConstraintType::Alap => {}
+            }
+        }
+        if let Some(a) = self.alap[i] {
+            cand = cand.max(a);
+        }
+        let s = self.align_start(i, cand, dur);
+        self.start[i] = s;
+        self.finish[i] = self.finish_of(i, s, dur);
+    }
+
+    fn forward(&mut self) {
+        let rounds = if self.cycle { 4 } else { 1 };
+        for _ in 0..rounds {
+            for k in 0..self.order.len() {
+                let i = self.order[k];
+                if self.p.tasks[i].summary {
+                    let ch = &self.children[i];
+                    if let (Some(s), Some(f)) = (ch.iter().map(|&c| self.start[c]).min(), ch.iter().map(|&c| self.finish[c]).max()) {
+                        self.start[i] = s;
+                        self.finish[i] = f;
+                    }
+                } else {
+                    self.forward_leaf(i);
+                }
+            }
+        }
+    }
+
+    fn backward(&mut self) {
+        let n = self.p.tasks.len();
+        let pf = (0..n).map(|i| self.finish[i]).max().unwrap_or(self.proj_start);
+        // successors of each leaf (links to or from summary tasks apply to all their leaves)
+        let mut succ: Vec<Vec<(usize, LinkType, i64)>> = vec![vec![]; n];
+        for s in 0..n {
+            for &(p, kind, lag) in &self.eff[s] {
+                if self.p.tasks[p].summary {
+                    for q in p + 1..self.p.subtree_end(p) {
+                        if !self.p.tasks[q].summary {
+                            succ[q].push((s, kind, lag));
+                        }
+                    }
+                } else {
+                    succ[p].push((s, kind, lag));
+                }
+            }
+        }
+        for k in (0..self.order.len()).rev() {
+            let i = self.order[k];
+            let t = &self.p.tasks[i];
+            if t.summary {
+                continue;
+            }
+            let dur = t.duration.max(0);
+            let mut lf = pf;
+            for &(s, kind, lag) in &succ[i] {
+                let lc = &self.pool[self.own[s]];
+                let c = match kind {
+                    LinkType::FS => lc.add(self.ls[s], -lag),
+                    LinkType::SS => self.finish_of(i, lc.add(self.ls[s], -lag), dur),
+                    LinkType::FF => lc.add(self.lf[s], -lag),
+                    LinkType::SF => self.finish_of(i, lc.add(self.lf[s], -lag), dur),
+                };
+                lf = lf.min(c);
+            }
+            match (t.constraint_kind(), t.constraint) {
+                (ConstraintType::Mso | ConstraintType::Mfo, Some(_)) => lf = lf.min(self.finish[i]),
+                (ConstraintType::Snlt, Some(c)) => lf = lf.min(self.finish_of(i, c, dur)),
+                (ConstraintType::Fnlt, Some(c)) => lf = lf.min(c),
+                _ => {}
+            }
+            if let Some(d) = t.deadline {
+                lf = lf.min(d);
+            }
+            if t.actual_finish.is_some() {
+                lf = self.finish[i];
+            }
+            let lf = self.align_finish(i, lf, dur);
+            self.lf[i] = lf;
+            self.ls[i] = self.start_of(i, lf, dur);
+            self.slack[i] = self.pool[self.sets[i][0]].work_between(self.finish[i], lf);
+        }
+        for k in 0..self.order.len() {
+            let i = self.order[k];
+            if self.p.tasks[i].summary {
+                let ch = &self.children[i];
+                if let (Some(s), Some(f)) = (ch.iter().map(|&c| self.ls[c]).min(), ch.iter().map(|&c| self.lf[c]).max()) {
+                    self.ls[i] = s;
+                    self.lf[i] = f;
+                }
+            }
+        }
+    }
+
+    fn run(&mut self) {
+        self.forward();
+        self.backward();
+        let alap: Vec<usize> = (0..self.p.tasks.len())
+            .filter(|&i| {
+                let t = &self.p.tasks[i];
+                !t.summary && t.mode == TaskMode::Auto && t.actual_start.is_none() && t.constraint_kind() == ConstraintType::Alap
+            })
+            .collect();
+        if !alap.is_empty() {
+            for &i in &alap {
+                self.alap[i] = Some(self.ls[i]);
+            }
+            self.forward();
+            self.backward();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+    fn dt(y: i32, m: u32, day: u32, h: u32) -> NaiveDateTime {
+        d(y, m, day).and_hms_opt(h, 0, 0).unwrap()
+    }
+
+    /// Mon 2026-12-07 start; A (2d) -> B (3d).
+    fn chain() -> Project {
+        let mut p = Project::new_blank(d(2026, 12, 7));
+        for (k, name, days) in [(0, "A", 2), (1, "B", 3)] {
+            let uid = p.alloc_uid();
+            let mut t = Task::new(uid, name, days * DAY_MIN);
+            if k == 1 {
+                t.preds.push(Link { pred: 1, kind: LinkType::FS, lag: 0 });
+            }
+            p.tasks.push(t);
+        }
+        p.schedule();
+        p
+    }
+
     #[test]
-    fn calendar_roundtrip() {
-        let start = NaiveDate::from_ymd_opt(2014, 10, 17).unwrap();
-        let cal = Calendar::new(start, &[]);
-        assert_eq!(cal.from_w_start(0).to_string(), "2014-10-17 08:00:00");
-        assert_eq!(cal.from_w_finish(480).to_string(), "2014-10-17 17:00:00");
-        assert_eq!(cal.from_w_start(480).to_string(), "2014-10-20 08:00:00");
-        let dt = NaiveDate::from_ymd_opt(2014, 11, 3).unwrap().and_hms_opt(17, 0, 0).unwrap();
-        assert_eq!(cal.from_w_finish(cal.to_w(dt)), dt);
-        assert_eq!(cal.from_w_start(-480).to_string(), "2014-10-16 08:00:00");
+    fn links_and_slack() {
+        let mut p = chain();
+        assert_eq!((p.tasks[0].start, p.tasks[0].finish), (dt(2026, 12, 7, 8), dt(2026, 12, 8, 17)));
+        assert_eq!((p.tasks[1].start, p.tasks[1].finish), (dt(2026, 12, 9, 8), dt(2026, 12, 11, 17)));
+        assert!(p.tasks[0].critical && p.tasks[1].critical);
+        // a lead of one day, then SS + 1 day
+        p.tasks[1].preds[0].lag = -DAY_MIN;
+        p.schedule();
+        assert_eq!(p.tasks[1].start, dt(2026, 12, 8, 8));
+        p.tasks[1].preds[0] = Link { pred: 1, kind: LinkType::SS, lag: DAY_MIN };
+        p.schedule();
+        assert_eq!(p.tasks[1].start, dt(2026, 12, 8, 8));
+        // A's start drives B's start, so A has no slack
+        assert_eq!(p.tasks[0].slack, 0);
+    }
+
+    #[test]
+    fn all_constraint_types() {
+        let mut p = chain();
+        let c = |p: &mut Project, k: ConstraintType, date: NaiveDateTime| {
+            p.set_constraint(1, k, Some(date));
+            p.schedule();
+            (p.tasks[1].start, p.tasks[1].finish)
+        };
+        assert_eq!(c(&mut p, ConstraintType::Snet, dt(2026, 12, 14, 8)).0, dt(2026, 12, 14, 8));
+        assert_eq!(c(&mut p, ConstraintType::Snet, dt(2026, 12, 8, 8)).0, dt(2026, 12, 9, 8));
+        assert_eq!(c(&mut p, ConstraintType::Fnet, dt(2026, 12, 16, 17)).1, dt(2026, 12, 16, 17));
+        // "must" constraints and "no later than" win over links
+        assert_eq!(c(&mut p, ConstraintType::Mso, dt(2026, 12, 8, 8)).0, dt(2026, 12, 8, 8));
+        assert_eq!(c(&mut p, ConstraintType::Mfo, dt(2026, 12, 18, 17)), (dt(2026, 12, 16, 8), dt(2026, 12, 18, 17)));
+        assert_eq!(c(&mut p, ConstraintType::Snlt, dt(2026, 12, 8, 8)).0, dt(2026, 12, 8, 8));
+        assert_eq!(c(&mut p, ConstraintType::Snlt, dt(2026, 12, 21, 8)).0, dt(2026, 12, 9, 8));
+        assert_eq!(c(&mut p, ConstraintType::Fnlt, dt(2026, 12, 10, 17)).1, dt(2026, 12, 10, 17));
+        // ALAP: a short task next to a long one is pushed to the end
+        p.set_constraint(1, ConstraintType::Asap, None);
+        let uid = p.alloc_uid();
+        let mut x = Task::new(uid, "X", DAY_MIN);
+        x.constraint_type = ConstraintType::Alap;
+        p.tasks.push(x);
+        p.schedule();
+        assert_eq!((p.tasks[2].start, p.tasks[2].finish), (dt(2026, 12, 11, 8), dt(2026, 12, 11, 17)));
+    }
+
+    #[test]
+    fn deadline_limits_late_finish() {
+        let mut p = chain();
+        let uid = p.alloc_uid();
+        p.tasks.push(Task::new(uid, "Other", 10 * DAY_MIN));
+        p.schedule();
+        assert_eq!(p.tasks[1].slack, 5 * DAY_MIN);
+        p.tasks[1].deadline = Some(dt(2026, 12, 14, 17));
+        p.schedule();
+        assert_eq!(p.tasks[1].slack, DAY_MIN);
+        p.tasks[1].deadline = Some(dt(2026, 12, 10, 17));
+        p.schedule();
+        assert!(p.tasks[1].deadline_missed() && p.tasks[1].critical);
+    }
+
+    #[test]
+    fn actuals_pin_the_task() {
+        let mut p = chain();
+        p.set_percent(1, 50);
+        assert_eq!(p.tasks[1].actual_start, Some(dt(2026, 12, 9, 8)));
+        p.tasks[0].duration = 4 * DAY_MIN; // the predecessor slips but B already started
+        p.schedule();
+        assert_eq!(p.tasks[1].start, dt(2026, 12, 9, 8));
+        p.set_actual_finish(1, Some(dt(2026, 12, 10, 12)));
+        p.schedule();
+        assert_eq!((p.tasks[1].percent, p.tasks[1].duration, p.tasks[1].finish), (100, DAY_MIN + 240, dt(2026, 12, 10, 12)));
+        p.set_percent(1, 0);
+        p.schedule();
+        assert_eq!(p.tasks[1].start, dt(2026, 12, 11, 8));
+    }
+
+    #[test]
+    fn calendars_shape_the_dates() {
+        let mut p = chain();
+        // the project calendar gets a holiday on Wednesday
+        p.calendars[0].exceptions.push(CalException { name: "Off".into(), from: d(2026, 12, 9), to: d(2026, 12, 9), periods: vec![] });
+        p.schedule();
+        assert_eq!((p.tasks[1].start, p.tasks[1].finish), (dt(2026, 12, 10, 8), dt(2026, 12, 14, 17)));
+        // a person who only works mornings stretches the task they're assigned to
+        let r = p.alloc_res_uid();
+        p.resources.push(Resource::new(r, "Ana"));
+        let c = p.ensure_resource_calendar(r).unwrap();
+        let cal = p.calendars.iter_mut().find(|x| x.uid == c).unwrap();
+        for wd in 1..=5 {
+            cal.week[wd] = Some(vec![(480, 720)]);
+        }
+        p.set_assignments(0, &[(r, 1.0)]);
+        p.schedule();
+        // mornings Mon, Tue, (Wednesday is the holiday), Thu, Fri
+        assert_eq!(p.tasks[0].finish, dt(2026, 12, 11, 12));
+        // a task calendar with 24-hour days, ignoring the person's calendar
+        let uid = p.alloc_cal_uid();
+        let mut h24 = WorkCalendar::standard(uid);
+        h24.name = "24 Hours".into();
+        h24.week = std::array::from_fn(|_| Some(vec![(0, 1440)]));
+        p.calendars.push(h24);
+        p.tasks[0].calendar = Some(uid);
+        p.tasks[0].ignore_resource_calendar = true;
+        p.schedule();
+        // from the project start (8:00) round the clock
+        assert_eq!(p.tasks[0].finish, dt(2026, 12, 8, 0));
+    }
+
+    #[test]
+    fn task_types_and_effort_driven() {
+        let mut p = chain();
+        let a = p.alloc_res_uid();
+        p.resources.push(Resource::new(a, "A"));
+        let b = p.alloc_res_uid();
+        p.resources.push(Resource::new(b, "B"));
+        p.set_assignments(1, &[(a, 1.0)]);
+        assert_eq!(p.tasks[1].assignments[0].work, 3 * DAY_MIN);
+        // fixed units: more units shorten the task, the work stays
+        p.set_assignment_units(1, 0, 2.0);
+        assert_eq!(p.tasks[1].duration, 3 * DAY_MIN / 2);
+        p.set_assignment_units(1, 0, 1.0);
+        // effort driven: a second person halves the duration
+        p.tasks[1].effort_driven = true;
+        p.set_assignments(1, &[(a, 1.0), (b, 1.0)]);
+        assert_eq!(p.tasks[1].duration, 3 * DAY_MIN / 2);
+        assert_eq!(p.task_work(&p.tasks[1]), 3 * DAY_MIN);
+        // fixed work: a longer duration lowers the units
+        p.tasks[1].task_type = TaskType::FixedWork;
+        p.set_duration(1, 3 * DAY_MIN);
+        assert!((p.tasks[1].assignments[0].units - 0.5).abs() < 1e-9);
+        // fixed duration: more work raises the units
+        p.tasks[1].task_type = TaskType::FixedDuration;
+        p.set_assignment_work(1, 0, 3 * DAY_MIN);
+        assert!((p.tasks[1].assignments[0].units - 1.0).abs() < 1e-9);
+        assert_eq!(p.resource_names(&p.tasks[1]), "A, B[50%]");
+        p.set_resource_names(1, "A[25%], B");
+        assert!((p.tasks[1].assignments[0].units - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn old_files_still_load() {
+        let json = r#"{"name":"P","start":"2026-12-07","tasks":[{"uid":1,"name":"A","level":1,"duration":960,"mode":"Auto","manual_start":null,
+            "constraint":"2026-12-08T08:00:00","percent":50,"milestone":false,"preds":[],"resources":[1]}],
+            "resources":[{"uid":1,"name":"R","initials":"R","group":"","kind":"Work","max_units":1.0,"rate":10.0}],
+            "holidays":["2026-12-09"],"next_uid":2,"next_res_uid":2}"#;
+        let mut p: Project = serde_json::from_str(json).unwrap();
+        p.after_load();
+        assert_eq!(p.tasks[0].constraint_kind(), ConstraintType::Snet);
+        assert_eq!(p.tasks[0].assignments, vec![Assignment::new(1, 1.0, 960)]);
+        assert_eq!(p.tasks[0].actual_start, Some(dt(2026, 12, 8, 8)));
+        assert_eq!(p.tasks[0].finish, dt(2026, 12, 10, 17)); // skips the holiday
+        assert!(p.holidays.is_empty());
     }
 }

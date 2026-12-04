@@ -276,6 +276,11 @@ impl PlanApp {
                 continue;
             }
             let r = ui.interact(hb, ui.id().with(("colmove", c)), Sense::drag());
+            let r = if self.simple() && self.table_col_drag.is_none() && self.col_title(c) != c.title() && !matches!(c, Col::Custom(_)) {
+                r.on_hover_text(format!("Called \"{}\" in Microsoft Project", c.title()))
+            } else {
+                r
+            };
             if r.hovered() && self.table_col_drag.is_none() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
@@ -429,26 +434,81 @@ impl PlanApp {
             let indent = (self.proj.tasks[e.row].level as f32 - 1.0) * 16.0 + 14.0;
             cell.min.x += indent;
         }
-        self.run_cell_editor(ui, cell, e, 13.0);
+        self.run_cell_editor(ui, cell, e, CellLook::classic(13.0));
     }
 
     /// Text box over a cell; commits the value when done and moves to the next cell.
-    pub fn run_cell_editor(&mut self, ui: &mut Ui, cell: Rect, mut e: CellEdit, font_size: f32) {
+    pub fn run_cell_editor(&mut self, ui: &mut Ui, cell: Rect, mut e: CellEdit, look: CellLook) {
         let n = self.proj.tasks.len();
-        ui.painter().rect_filled(cell, 0.0, th().surface);
-        ui.painter().rect_stroke(cell, 0.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
+        let t = th();
+        let p = ui.painter().clone();
         let id = Id::new("plandeck_cell_edit");
-        let te = TextEdit::singleline(&mut e.text)
+        let new_row = e.row >= n && e.col == Col::Name && !e.resource;
+        // a fixed suffix (like the % of a percent cell) drawn after the text
+        let suffix = if look.right && e.col == Col::Pct && !e.resource { "%" } else { "" };
+        let font = FontId::proportional(look.font_size);
+        let suffix_w = if suffix.is_empty() { 0.0 } else { (p.layout_no_wrap(suffix.into(), font.clone(), t.ink2).size().x - 3.0).max(0.0) };
+        let (ml, mr) = (look.pad_left, look.pad_right + suffix_w);
+        // grow the box over the next cells when the value is wider than its column
+        let mut cell = cell;
+        let need = p.layout_no_wrap(e.text.clone(), font.clone(), t.ink).size().x + ml + mr + 3.0 + 4.0;
+        if need > cell.width() {
+            let room = ui.clip_rect();
+            if look.right {
+                cell.min.x = (cell.max.x - need).max(room.left());
+            } else {
+                cell.max.x = (cell.min.x + need).min(room.right());
+            }
+        }
+        if look.radius > 0.0 {
+            // soft focus ring around the box
+            p.rect_stroke(cell.expand(1.0), look.radius + 1.0, Stroke::new(3.0, t.accent_soft), StrokeKind::Outside);
+        }
+        p.rect_filled(cell, look.radius, t.surface);
+        p.rect_stroke(cell, look.radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        let mut te = TextEdit::singleline(&mut e.text)
             .id(id)
-            .frame(Frame::NONE)
-            .font(FontId::proportional(font_size))
-            .margin(vec2(4.0, 0.0))
+            // with a custom frame the text inset has to be the frame's own margin
+            .frame(Frame::NONE.inner_margin(Margin { left: ml.round() as i8, right: mr.round() as i8, top: 0, bottom: 0 }))
+            .font(font.clone())
+            .text_color(t.ink)
             .vertical_align(Align::Center)
-            .desired_width(cell.width() - 6.0);
-        let r = ui.put(cell.shrink(1.5), te);
+            .horizontal_align(if look.right { Align::Max } else { Align::Min })
+            .desired_width(cell.width() - 3.0 - ml - mr);
+        if new_row {
+            te = te.hint_text(if n == 0 { "Type your first task, then press Enter" } else { "Type a task – e.g. \"Bake cake 2 days after Buy flour @Sam\"" });
+        }
+        let inner = cell.shrink(1.5);
+        let r = ui.put(inner, te);
+        if !suffix.is_empty() {
+            ui.painter().text(pos2(inner.right() - look.pad_right, inner.center().y), Align2::RIGHT_CENTER, suffix, font, t.ink2);
+        }
         if !e.focused {
             r.request_focus();
             e.focused = true;
+            if look.select_all && e.col != Col::Name {
+                // values are usually retyped, so start with the whole value selected
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                let len = e.text.chars().count();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+                st.store(ui.ctx(), id);
+            }
+        }
+        // the calendar or the quick lengths under date and duration cells
+        let ctx = ui.ctx().clone();
+        if let Some(pick) = self.cell_helper(&ctx, cell, &e) {
+            e.text = match pick {
+                crate::easy::CellPick::Date(d) => crate::model::fmt_date_short(d),
+                crate::easy::CellPick::Duration(m) => self.proj.fmt_dur(m),
+            };
+            self.edit = None;
+            ctx.data_mut(|d| d.remove::<Rect>(Id::new("cell_helper_rect")));
+            ui.memory_mut(|m| m.surrender_focus(id));
+            if !self.commit_edit(&e) {
+                e.focused = false;
+                self.edit = Some(e);
+            }
+            return;
         }
         let (enter, esc, tab, up, down) = ui.input(|i| {
             (
@@ -463,12 +523,19 @@ impl PlanApp {
             self.edit = None;
             return;
         }
+        // clicking in the pop-up helper takes the focus from the text box; keep editing then
+        if r.lost_focus() && self.pointer_on_cell_helper(&ctx) {
+            e.focused = false;
+            self.edit = Some(e);
+            return;
+        }
         let finish = r.lost_focus() || ((up || down) && r.has_focus());
         if !finish {
             self.edit = Some(e);
             return;
         }
         self.edit = None;
+        ctx.data_mut(|d| d.remove::<Rect>(Id::new("cell_helper_rect")));
         ui.memory_mut(|m| m.surrender_focus(id));
         let was_new = e.row >= n;
         if !self.commit_edit(&e) {
@@ -538,6 +605,16 @@ impl PlanApp {
                 if t.overallocated {
                     icons.push((Icon::Alert, th().danger, "A resource on this task has overlapping work (overallocated).".into()));
                 }
+                if let (true, Some(d)) = (t.deadline_missed(), t.deadline) {
+                    icons.insert(0, (Icon::Alert, th().danger, format!("This task finishes on {} after its deadline of {}.", fmt_datetime(t.finish), fmt_datetime(d))));
+                }
+                if !matches!(t.constraint_type, ConstraintType::Asap | ConstraintType::Alap) && !t.summary || t.summary && t.constraint.is_some() {
+                    let when = t.constraint.map(fmt_datetime).unwrap_or_default();
+                    icons.push((Icon::Calendar, th().ink3, format!("This task has a '{}' constraint on {when}.", t.constraint_type.label())));
+                }
+                if let Some(c) = t.calendar.and_then(|c| self.proj.calendar_by_uid(c)) {
+                    icons.push((Icon::Calendar, th().ink3, format!("The calendar '{}' is assigned to the task.", c.name)));
+                }
                 let mut x = cell.left() + 9.0;
                 for (ic, col, _) in icons.iter().take(2) {
                     crate::icons::draw(&p, *ic, pos2(x, cell.center().y), 12.0, *col);
@@ -602,5 +679,27 @@ impl PlanApp {
                 text_at(lc, &s, f, col);
             }
         }
+    }
+}
+
+/// How the in-place cell editor is drawn.
+#[derive(Clone, Copy)]
+pub struct CellLook {
+    pub font_size: f32,
+    /// Corner radius of the box; above zero also draws a soft focus ring.
+    pub radius: f32,
+    /// Text inset from the inner edge of the box.
+    pub pad_left: f32,
+    pub pad_right: f32,
+    /// Right-align the text (number columns).
+    pub right: bool,
+    /// Select the whole value when the box opens.
+    pub select_all: bool,
+}
+
+impl CellLook {
+    /// The flat, square editor of the classic grid.
+    pub fn classic(font_size: f32) -> Self {
+        CellLook { font_size, radius: 0.0, pad_left: 4.0, pad_right: 4.0, right: false, select_all: false }
     }
 }

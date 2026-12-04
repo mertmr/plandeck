@@ -1,6 +1,6 @@
 //! Opening and saving project files in all supported formats.
 
-use crate::model::Project;
+use crate::model::{fmt_datetime, fmt_units, fmt_work, ConstraintType, Project, TaskType};
 use std::path::Path;
 
 pub const NATIVE_EXT: &str = "plandeck";
@@ -13,20 +13,23 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
     }
     let text = decode_text(&bytes);
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("MPX") {
+        return crate::mpx::read_mpx_bytes(&bytes, &stem);
+    }
     if trimmed.starts_with('{') {
         let mut p: Project = serde_json::from_str(trimmed).map_err(|e| format!("This project file is damaged: {e}"))?;
         p.normalize_levels();
-        p.schedule();
+        p.after_load();
         return Ok(p);
     }
     if trimmed.starts_with('<') {
         return crate::xmlio::read_mspdi(trimmed, &stem);
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if ext == "mpp" {
-        return Err("This .mpp file isn't in a format that can be read (it may be encrypted or damaged).".into());
+    if ext == "mpp" || ext == "mpt" {
+        return Err(format!("This .{ext} file isn't in a format that can be read (it may be encrypted or damaged)."));
     }
-    Err("This file type isn't supported. Open .mpp, project .xml or .plandeck files.".into())
+    Err("This file type isn't supported. Open .mpp, .mpt, .mpx, project .xml or .plandeck files.".into())
 }
 
 /// File text as UTF-8 or UTF-16 (Project XML can be saved either way).
@@ -53,6 +56,12 @@ pub fn save_xml(p: &Project, path: &Path) -> Result<(), String> {
     std::fs::write(path, crate::xmlio::write_mspdi(p)).map_err(|e| format!("Couldn't save: {e}"))
 }
 
+/// MPX, the exchange format of Project 98 and earlier. It can't hold everything a project has
+/// (deadlines, task calendars, manual scheduling and material or cost resources are left out).
+pub fn save_mpx(p: &Project, path: &Path) -> Result<(), String> {
+    std::fs::write(path, crate::mpx::write_mpx_bytes(p)).map_err(|e| format!("Couldn't save: {e}"))
+}
+
 pub fn save_csv(p: &Project, path: &Path) -> Result<(), String> {
     std::fs::write(path, crate::xmlio::write_csv(p)).map_err(|e| format!("Couldn't save: {e}"))
 }
@@ -67,7 +76,7 @@ pub fn dump(p: &Project) -> String {
             t.uid,
             t.level,
             format!("{}{}", "  ".repeat(t.level as usize - 1), t.name),
-            crate::model::fmt_duration(t.duration),
+            p.fmt_dur(t.duration),
             t.start.format("%Y-%m-%d %H:%M"),
             t.finish.format("%Y-%m-%d %H:%M"),
             t.percent,
@@ -75,13 +84,61 @@ pub fn dump(p: &Project) -> String {
             p.resource_names(t),
             if t.summary { " [summary]" } else { "" }
         ));
+        let mut extra = vec![];
+        if t.constraint_type != ConstraintType::Asap {
+            extra.push(format!("{} {}", t.constraint_type.label(), t.constraint.map(fmt_datetime).unwrap_or_default()));
+        }
+        if let Some(d) = t.deadline {
+            extra.push(format!("deadline {}", fmt_datetime(d)));
+        }
+        if t.actual_start.is_some() || t.actual_finish.is_some() {
+            extra.push(format!("actual {} -> {}", t.actual_start.map(fmt_datetime).unwrap_or("NA".into()), t.actual_finish.map(fmt_datetime).unwrap_or("NA".into())));
+        }
+        if t.task_type != TaskType::FixedUnits || t.effort_driven {
+            extra.push(format!("{}{}", t.task_type.label(), if t.effort_driven { ", effort driven" } else { "" }));
+        }
+        if let Some(c) = t.calendar {
+            extra.push(format!("calendar {c}{}", if t.ignore_resource_calendar { " (ignores resources)" } else { "" }));
+        }
+        if t.priority != 500 {
+            extra.push(format!("priority {}", t.priority));
+        }
+        if !t.assignments.is_empty() {
+            extra.push(format!("work {}", t.assignments.iter().map(|a| fmt_work(a.work)).collect::<Vec<_>>().join("+")));
+        }
+        if !extra.is_empty() {
+            s.push_str(&format!("      {}\n", extra.join("; ")));
+        }
     }
     for (k, f) in p.custom_fields.iter().enumerate() {
         let vals: Vec<String> = p.tasks.iter().enumerate().map(|(i, _)| p.custom_value(i, k).to_string()).filter(|v| !v.is_empty()).collect();
         s.push_str(&format!("Custom field {} ({}): {}\n", f.name, f.field, vals.join(" | ")));
     }
     for r in &p.resources {
-        s.push_str(&format!("Resource {} {} ({}) group={}\n", r.uid, r.name, r.initials, r.group));
+        s.push_str(&format!(
+            "Resource {} {} ({}) group={} {} max={} rate={} per-use={} calendar={:?}\n",
+            r.uid,
+            r.name,
+            r.initials,
+            r.group,
+            r.kind.label(),
+            fmt_units(r.max_units),
+            r.rate,
+            r.cost_per_use,
+            r.calendar
+        ));
+    }
+    s.push_str(&format!("Calendar {} ({} min/day, {} min/week, {} days/month)\n", p.calendar_uid, p.minutes_per_day, p.minutes_per_week, p.days_per_month));
+    for c in &p.calendars {
+        let week: Vec<String> = c.week.iter().map(|w| match w {
+            None => "base".into(),
+            Some(v) if v.is_empty() => "off".into(),
+            Some(v) => crate::calendar::fmt_periods(v),
+        }).collect();
+        s.push_str(&format!("  cal {} '{}' base={:?} [{}]\n", c.uid, c.name, c.base, week.join(" | ")));
+        for e in &c.exceptions {
+            s.push_str(&format!("    {} {} -> {} {}\n", e.name, e.from, e.to, if e.working() { crate::calendar::fmt_periods(&e.periods) } else { "off".into() }));
+        }
     }
     s
 }
@@ -113,5 +170,36 @@ mod decode_tests {
         let mut b = vec![0xFF, 0xFE];
         b.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
         assert_eq!(super::decode_text(&b), text);
+    }
+}
+
+#[cfg(test)]
+mod project_file_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("plandeck-test-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn new_mpp_mpt_and_mpx_open() {
+        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let bytes = crate::mppbuild::build_mpp(crate::mppbuild::Template::Seed, &p).unwrap();
+        for ext in ["mpp", "mpt"] {
+            let path = tmp(&format!("new.{ext}"));
+            std::fs::write(&path, &bytes).unwrap();
+            let q = open_any(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            assert_eq!(q.tasks.len(), p.tasks.len(), "{ext}");
+            assert_eq!(q.resources.len(), p.resources.len(), "{ext}");
+        }
+        let path = tmp("new.mpx");
+        save_mpx(&p, &path).unwrap();
+        let q = open_any(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(q.tasks.len(), p.tasks.len());
+        let names = |p: &Project| p.tasks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&q), names(&p));
+        assert_eq!(q.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>(), p.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>());
     }
 }

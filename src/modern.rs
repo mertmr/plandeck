@@ -12,13 +12,34 @@ use egui::*;
 use std::sync::Arc;
 
 pub const SIDEBAR_W: f32 = 236.0;
-pub const SIDEBAR_MIN: f32 = 64.0;
+/// Collapsed sidebar width; on macOS it also has to hold the three traffic-light buttons.
+pub const SIDEBAR_MIN: f32 = if cfg!(target_os = "macos") { 76.0 } else { 64.0 };
 pub const TOPBAR_H: f32 = 72.0;
 pub const TOOLBAR_H: f32 = 52.0;
 pub const SUMMARY_H: f32 = 104.0;
 /// Space between the window edge and the content card.
 pub const PAD: f32 = 16.0;
 pub const CARD_R: f32 = 12.0;
+/// Extra room at the top of the sidebar for the macOS traffic-light buttons, which sit
+/// over the content because the window has no title bar.
+pub const TITLEBAR_INSET: f32 = if cfg!(target_os = "macos") { 14.0 } else { 0.0 };
+
+/// Lets an empty header area stand in for the missing title bar: dragging it moves the
+/// window and double-clicking it zooms. Call before laying out the area's widgets so they
+/// stay clickable on top of it.
+pub fn window_drag_area(ui: &Ui, rect: Rect, id: &str) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let resp = ui.interact(rect, Id::new(("window_drag", id)), Sense::click_and_drag());
+    if resp.drag_started_by(PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let maxed = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maxed));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Fonts and text
@@ -124,6 +145,56 @@ pub fn avatar(p: &Painter, c: Pos2, r: f32, name: &str) {
     p.text(c + vec2(0.0, 0.3), Align2::CENTER_CENTER, initials_of(name), sb(r * 0.74), Color32::WHITE);
 }
 
+/// Floating card above an avatar naming the people it stands for: a dark (light in dark
+/// mode) bubble with a little arrow pointing at the avatar. One name for a single avatar,
+/// a list with avatars for a "+N" bubble.
+pub fn people_tip(ctx: &Context, anchor: Pos2, anchor_r: f32, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("people_tip")));
+    let bg = th().ink;
+    let fg = th().surface;
+    let list = names.len() > 1;
+    let (pad_x, pad_y, line_h, ar) = (12.0, 7.0, 26.0, 9.0);
+    let galleys: Vec<_> = names.iter().map(|n| p.layout_no_wrap(n.clone(), md(13.5), fg)).collect();
+    let text_w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    let text_x = if list { ar * 2.0 + 8.0 } else { 0.0 };
+    let h = if list { pad_y * 2.0 + line_h * names.len() as f32 } else { pad_y * 2.0 + galleys[0].size().y };
+    let size = vec2(pad_x * 2.0 + text_x + text_w, h);
+    let arrow = 6.0;
+    let screen = ctx.content_rect().shrink(6.0);
+    let mut card = Rect::from_min_size(pos2(anchor.x - size.x / 2.0, anchor.y - anchor_r - arrow - 4.0 - size.y), size);
+    let below = card.top() < screen.top();
+    if below {
+        card = card.translate(vec2(0.0, size.y + (anchor_r + arrow + 4.0) * 2.0));
+    }
+    let dx = (screen.left() - card.left()).max(0.0) + (screen.right() - card.right()).min(0.0);
+    card = card.translate(vec2(dx, 0.0));
+
+    shadow(&p, card, 8.0, 18, 4);
+    p.rect_filled(card, 8.0, bg);
+    let ax = anchor.x.clamp(card.left() + 12.0, card.right() - 12.0);
+    let tri = if below {
+        vec![pos2(ax - arrow, card.top()), pos2(ax + arrow, card.top()), pos2(ax, card.top() - arrow)]
+    } else {
+        vec![pos2(ax - arrow, card.bottom()), pos2(ax + arrow, card.bottom()), pos2(ax, card.bottom() + arrow)]
+    };
+    p.add(Shape::convex_polygon(tri, bg, Stroke::NONE));
+
+    for (k, (g, name)) in galleys.into_iter().zip(names).enumerate() {
+        if list {
+            let cy = card.top() + pad_y + line_h * (k as f32 + 0.5);
+            let c = pos2(card.left() + pad_x + ar, cy);
+            p.circle_filled(c, ar, avatar_color(name));
+            p.text(c + vec2(0.0, 0.3), Align2::CENTER_CENTER, initials_of(name), sb(ar * 0.74), Color32::WHITE);
+            p.galley(pos2(card.left() + pad_x + text_x, cy - g.size().y / 2.0), g, fg);
+        } else {
+            p.galley(pos2(card.left() + pad_x, card.center().y - g.size().y / 2.0), g, fg);
+        }
+    }
+}
+
 /// Small "v" chevron.
 pub fn chevron_down(p: &Painter, c: Pos2, s: f32, color: Color32) {
     p.add(Shape::line(vec![pos2(c.x - s, c.y - s * 0.5), pos2(c.x, c.y + s * 0.5), pos2(c.x + s, c.y - s * 0.5)], Stroke::new(1.5, color)));
@@ -207,17 +278,31 @@ pub enum Btn {
     Outline,
 }
 
-pub fn button_width(p: &Painter, icon: Option<Icon>, label: &str, h: f32) -> f32 {
+/// Text size of ordinary buttons.
+pub const BTN_FONT: f32 = 13.5;
+/// Text size of the bigger buttons in the toolbar above each view.
+pub const TOOLBAR_FONT: f32 = 15.0;
+
+/// `button_width` for a button whose label is `size` points.
+pub fn button_width_sized(p: &Painter, icon: Option<Icon>, label: &str, h: f32, size: f32) -> f32 {
     if label.is_empty() {
         return h;
     }
-    let tw = p.layout_no_wrap(label.to_string(), md(13.5), Color32::WHITE).size().x;
+    let k = size / BTN_FONT;
+    let tw = p.layout_no_wrap(label.to_string(), md(size), Color32::WHITE).size().x;
     // 12 px padding on both sides; the icon takes 22 px (15 px glyph and a gap) before the text.
-    tw + if icon.is_some() { 46.0 } else { 24.0 }
+    tw + if icon.is_some() { 46.0 * k } else { 24.0 * k }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_button(ui: &mut Ui, rect: Rect, id: Id, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool) -> Response {
+    draw_button_sized(ui, rect, id, kind, ic, label, enabled, active, BTN_FONT)
+}
+
+/// `draw_button` with the label at `size` points; padding and icon grow with it.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button_sized(ui: &mut Ui, rect: Rect, id: Id, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool, size: f32) -> Response {
+    let k = size / BTN_FONT;
     let t = th();
     let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
@@ -249,15 +334,15 @@ pub fn draw_button(ui: &mut Ui, rect: Rect, id: Id, kind: Btn, ic: Option<Icon>,
     let hover_ink = if hov && kind == Btn::Ghost && !active { t.ink } else { ink };
     if label.is_empty() {
         if let Some(i) = ic {
-            icon(p, i, rect.center(), 16.0, hover_ink);
+            icon(p, i, rect.center(), 16.0 * k, hover_ink);
         }
     } else {
-        let mut x = rect.left() + 12.0;
+        let mut x = rect.left() + 12.0 * k;
         if let Some(i) = ic {
-            icon(p, i, pos2(x + 7.0, rect.center().y), 15.0, hover_ink);
-            x += 22.0;
+            icon(p, i, pos2(x + 7.0 * k, rect.center().y), 15.0 * k, hover_ink);
+            x += 22.0 * k;
         }
-        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, md(13.5), hover_ink);
+        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, md(size), hover_ink);
     }
     if hov {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -271,22 +356,28 @@ pub struct Row {
     pub r: f32,
     pub top: f32,
     pub h: f32,
+    /// Text size of the buttons in this row.
+    pub font: f32,
 }
 
 impl Row {
     #[allow(clippy::too_many_arguments)]
     pub fn left(&mut self, ui: &mut Ui, id: &str, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool) -> Response {
-        let w = button_width(ui.painter(), ic, label, self.h);
+        let w = self.width(ui.painter(), ic, label);
         let r = Rect::from_min_size(pos2(self.l, self.top), vec2(w, self.h));
         self.l += w + 4.0;
-        draw_button(ui, r, Id::new(("btn", id)), kind, ic, label, enabled, active)
+        draw_button_sized(ui, r, Id::new(("btn", id)), kind, ic, label, enabled, active, self.font)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn right(&mut self, ui: &mut Ui, id: &str, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool) -> Response {
-        let w = button_width(ui.painter(), ic, label, self.h);
+        let w = self.width(ui.painter(), ic, label);
         let r = Rect::from_min_size(pos2(self.r - w, self.top), vec2(w, self.h));
         self.r -= w + 4.0;
-        draw_button(ui, r, Id::new(("btn", id)), kind, ic, label, enabled, active)
+        draw_button_sized(ui, r, Id::new(("btn", id)), kind, ic, label, enabled, active, self.font)
+    }
+    /// Width of a button in this row, including the gap after it.
+    pub fn width(&self, p: &Painter, ic: Option<Icon>, label: &str) -> f32 {
+        button_width_sized(p, ic, label, self.h, self.font)
     }
     pub fn divider_left(&mut self, ui: &Ui) {
         self.l += 6.0;
@@ -411,6 +502,11 @@ pub const NAV: [(View, &str, Icon); 7] = [
     (View::Network, "Network", Icon::Network),
 ];
 
+/// Views shown in Simple mode (the others are Microsoft Project's more technical views).
+pub fn view_in_simple(v: View) -> bool {
+    !matches!(v, View::Tracking | View::TaskSheet | View::Network)
+}
+
 pub fn view_title(v: View) -> (&'static str, Icon) {
     match v {
         View::Resources => ("People", Icon::People),
@@ -501,9 +597,11 @@ impl PlanApp {
         let collapsed = self.prefs.sidebar_collapsed;
         let pad = if collapsed { 12.0 } else { 14.0 };
         let (x0, x1) = (rect.left() + pad, rect.right() - pad);
+        let top = rect.top() + TITLEBAR_INSET;
+        window_drag_area(ui, Rect::from_min_max(rect.min, pos2(rect.right(), top + 58.0)), "sidebar");
 
         // brand
-        let by = rect.top() + 36.0;
+        let by = top + 36.0;
         if collapsed {
             let lr = Rect::from_center_size(pos2(rect.center().x, by), vec2(36.0, 36.0));
             logo(&p, lr.center(), 30.0);
@@ -520,13 +618,15 @@ impl PlanApp {
         }
 
         // primary action
-        let mut y = rect.top() + 70.0;
+        let mut y = top + 70.0;
         let nr = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 36.0));
         let label = if collapsed { "" } else { "New task" };
         if draw_button(ui, nr, Id::new("new_task"), Btn::Primary, Some(Icon::Plus), label, true, false).on_hover_text("Add a task above the selected one  (⌘I)").clicked() {
             self.actions.push(Action::InsertTask);
         }
+        self.anchors.insert("new_task", nr);
         y += 52.0;
+        let simple = self.simple();
 
         let n_tasks = self.proj.tasks.iter().filter(|t| !t.summary).count();
         let over = self.proj.resources.iter().any(|r| r.overallocated);
@@ -566,8 +666,17 @@ impl PlanApp {
             y += 22.0;
         }
         for (k, (v, label, ic)) in NAV.iter().enumerate() {
+            if simple && !view_in_simple(*v) {
+                continue;
+            }
             let badge = if *v == View::Grid { Some(n_tasks.to_string()) } else { None };
             let tip = format!("{label}  (⌘{})", k + 1);
+            let item_rect = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 34.0));
+            match v {
+                View::Board => _ = self.anchors.insert("nav_board", item_rect),
+                View::Gantt => _ = self.anchors.insert("nav_timeline", item_rect),
+                _ => {}
+            }
             if nav_item(ui, &mut y, label, *ic, label, self.view == *v, badge, None, &tip) {
                 self.actions.push(Action::SetView(*v));
             }
@@ -589,11 +698,33 @@ impl PlanApp {
         if nav_item(ui, &mut y, "pinfo", Icon::Info, "Project details", false, None, None, "Project details") {
             self.actions.push(Action::ProjectInfo);
         }
-        if nav_item(ui, &mut y, "wtime", Icon::Clock, "Working time", false, None, None, "Working time and holidays") {
+        let (wt_label, wt_tip) = if simple { ("Days off", "Working days, hours and holidays (Working time)") } else { ("Working time", "Working time and holidays") };
+        if nav_item(ui, &mut y, "wtime", Icon::Clock, wt_label, false, None, None, wt_tip) {
             self.actions.push(Action::WorkingTime);
         }
-        if nav_item(ui, &mut y, "base", Icon::Flag, "Save baseline", false, None, None, "Save the current plan as the baseline") {
+        if !simple && nav_item(ui, &mut y, "base", Icon::Flag, "Save baseline", false, None, None, "Save the current plan as the baseline") {
             self.actions.push(Action::SetBaseline);
+        }
+        // Simple mode switch
+        if !collapsed {
+            y += 6.0;
+            let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 34.0));
+            y += 36.0;
+            let resp = ui.interact(r, Id::new("simple_switch"), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(r, 8.0, t.hover);
+            }
+            icon(&p, Icon::Sparkle, pos2(r.left() + 18.0, r.center().y), 16.0, if simple { t.accent } else { t.ink2 });
+            p.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, "Simple mode", md(13.5), t.ink2);
+            let sw = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), vec2(28.0, 16.0));
+            p.rect_filled(sw, 8.0, if simple { t.accent } else { t.line_strong });
+            let kx = if simple { sw.right() - 8.0 } else { sw.left() + 8.0 };
+            p.circle_filled(pos2(kx, sw.center().y), 6.0, Color32::WHITE);
+            let tip = if simple { "On: just the basics, in everyday words. Turn off to see every Microsoft Project tool." } else { "Off: every tool is showing. Turn on for just the basics, in everyday words." };
+            if resp.on_hover_text(tip).clicked() {
+                self.actions.push(Action::ToggleSimple);
+            }
+            self.anchors.insert("simple_toggle", r);
         }
 
         // footer: progress card and settings
@@ -688,6 +819,7 @@ impl PlanApp {
     pub fn topbar(&mut self, ui: &mut Ui, rect: Rect) {
         let t = th();
         let p = ui.painter().clone();
+        window_drag_area(ui, rect, "topbar");
         let left = rect.left() + PAD + 6.0;
         let ty = rect.top() + 26.0;
         // title
@@ -712,9 +844,44 @@ impl PlanApp {
         p.rect_filled(pr, 11.0, fill);
         p.circle_filled(pos2(pr.left() + 10.0, ty), 3.0, dot);
         p.galley(pos2(pr.left() + 18.0, ty - g.size().y / 2.0), g, ink);
+        let pill_tip = if self.path.is_none() {
+            "This plan isn't saved to a file yet. PlanDeck keeps a copy, so closing the window won't lose it. Click Save to keep it as a file."
+        } else if self.dirty {
+            "Some changes aren't saved to the file yet"
+        } else {
+            "Everything is saved"
+        };
+        ui.interact(pr, Id::new("saved_pill"), Sense::hover()).on_hover_text(pill_tip);
+        let mut bx = pr.right();
         if let Some(ext) = self.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_uppercase()) {
-            pill(&p, pos2(pr.right() + 6.0, ty), &ext, md(10.5), t.chip, t.ink2);
+            bx = pill(&p, pos2(pr.right() + 6.0, ty), &ext, md(10.5), t.chip, t.ink2).right();
         }
+        // AutoSave switch, like the one at the top of Microsoft Project's window
+        let title_end = {
+            let on = self.prefs.autosave && self.path.is_some();
+            let g = p.layout_no_wrap("AutoSave".to_string(), md(11.5), t.ink2);
+            let sr = Rect::from_min_size(pos2(bx + 12.0, ty - 12.0), vec2(g.size().x + 52.0, 24.0));
+            let resp = ui.interact(sr, Id::new("autosave_switch"), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(sr, 12.0, t.hover);
+            }
+            p.galley(pos2(sr.left() + 8.0, ty - g.size().y / 2.0), g, t.ink2);
+            let sw = Rect::from_center_size(pos2(sr.right() - 22.0, ty), vec2(28.0, 16.0));
+            p.rect_filled(sw, 8.0, if on { t.accent } else { t.line_strong });
+            let kx = if on { sw.right() - 8.0 } else { sw.left() + 8.0 };
+            p.circle_filled(pos2(kx, ty), 6.0, Color32::WHITE);
+            let tip = if on {
+                format!("Saving automatically {}. Change how often in Settings.", self.prefs.autosave_when())
+            } else if self.path.is_none() {
+                "Save automatically. You'll pick where to save the project first.".to_string()
+            } else {
+                format!("Save automatically {}", self.prefs.autosave_when())
+            };
+            if resp.on_hover_text(tip).clicked() {
+                self.actions.push(Action::ToggleAutoSave);
+            }
+            sr.right()
+        };
         // meta line
         let my = rect.top() + 52.0;
         let mut x = left;
@@ -728,6 +895,13 @@ impl PlanApp {
         };
         meta(&p, &mut x, self.date_range_text());
         let leaves = self.proj.tasks.iter().filter(|t| !t.summary).count();
+        if leaves > 0 && self.proj.tasks.iter().any(|t| !t.summary && t.percent < 100) {
+            let f = self.proj.finish_date().date();
+            p.circle_filled(pos2(x + 8.0, my), 1.5, t.ink3);
+            x += 16.0;
+            let word = if f < self.today { "should have finished" } else { "finishes" };
+            meta(&p, &mut x, format!("{word} {}", crate::easy::relative_days(f, self.today)));
+        }
         for s in [format!("{} task{}", leaves, if leaves == 1 { "" } else { "s" }), {
             let n = self.proj.resources.len();
             format!("{} {}", n, if n == 1 { "person" } else { "people" })
@@ -743,7 +917,7 @@ impl PlanApp {
         }
 
         // right side
-        let mut row = Row { l: rect.left(), r: rect.right() - PAD - 4.0, top: rect.top() + 20.0, h: 34.0 };
+        let mut row = Row { l: rect.left(), r: rect.right() - PAD - 4.0, top: rect.top() + 20.0, h: 34.0, font: BTN_FONT };
         if row.right(ui, "more", Btn::Ghost, Some(Icon::Layers), "", true, matches!(self.menu, Some((Menu::Launcher, _)))).on_hover_text("File, export and project menu").clicked() {
             let at = pos2(row.r - 230.0, rect.top() + 58.0);
             self.toggle_menu(Menu::Launcher, at);
@@ -765,7 +939,7 @@ impl PlanApp {
         row.divider_right(ui);
 
         // search box
-        let sw = (row.r - x - 40.0).clamp(0.0, 320.0);
+        let sw = (row.r - x.max(title_end) - 40.0).clamp(0.0, 320.0);
         if sw > 140.0 {
             let sr = Rect::from_min_max(pos2(row.r - sw, rect.top() + 20.0), pos2(row.r, rect.top() + 54.0));
             self.search_box(ui, sr);
@@ -832,13 +1006,33 @@ impl PlanApp {
 
     // ---- toolbar ----
 
+    /// Name of the completed-tasks switch: "Completed" while they show, "N hidden" while hidden.
+    fn done_toggle_label(&self) -> String {
+        if self.prefs.hide_done {
+            format!("{} hidden", self.hidden_done_count())
+        } else {
+            "Completed".to_string()
+        }
+    }
+
+    /// The completed-tasks switch. Like Insights it is highlighted while the tasks show; while they
+    /// are hidden it says how many, so hidden tasks are never a surprise.
+    fn done_toggle(&mut self, ui: &mut Ui, row: &mut Row, icon_only: bool) {
+        let hidden = self.prefs.hide_done;
+        let label = if icon_only { String::new() } else { self.done_toggle_label() };
+        let tip = if hidden { "Completed tasks are hidden – click to show them" } else { "Completed tasks are showing – click to hide them" };
+        if row.right(ui, "done_toggle", if hidden { Btn::Outline } else { Btn::Ghost }, Some(Icon::Check), &label, true, !hidden).on_hover_text(tip).clicked() {
+            self.actions.push(Action::ToggleDoneTasks);
+        }
+    }
+
     pub fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
         let t = th();
         let p = ui.painter().clone();
         let mut compact = rect.width() < 1380.0;
         let very_compact = rect.width() < 900.0;
         let (title, ic) = view_title(self.view);
-        let mut row = Row { l: rect.left() + PAD + 6.0, r: rect.right() - PAD - 4.0, top: rect.top() + 9.0, h: 34.0 };
+        let mut row = Row { l: rect.left() + PAD + 6.0, r: rect.right() - PAD - 4.0, top: rect.top() + 6.0, h: 40.0, font: TOOLBAR_FONT };
         // view name
         icon(&p, ic, pos2(row.l + 9.0, rect.center().y), 17.0, t.accent);
         let g = p.layout_no_wrap(title.to_string(), sb(15.0), t.ink);
@@ -846,54 +1040,89 @@ impl PlanApp {
         p.galley(pos2(row.l + 26.0, rect.center().y - g.size().y / 2.0), g, t.ink);
         row.l += 26.0 + gw + 8.0;
         row.divider_left(ui);
-        // In the table views the right-hand tools are only a few toggles: label them whenever
-        // the task tools on the left still keep their labels (see `avail` below).
+        let has_sel = !self.sel.is_empty();
+        let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet | View::Board);
+        let all_done = has_sel && self.sel.iter().all(|&i| self.proj.tasks.get(i).map(|t| t.percent >= 100).unwrap_or(false));
+        let done_label = match (all_done, self.simple()) {
+            (true, _) => "Reopen",
+            (false, true) => "Done!",
+            (false, false) => "Complete",
+        };
+        // width the task tools on the left need with their names showing
+        let bw = |ic: Option<Icon>, l: &str| row.width(&p, ic, l) + 4.0;
+        let left_full = if task_view {
+            let mut w = bw(Some(Icon::Plus), "Task") + bw(Some(Icon::Milestone), "Milestone") + 22.0;
+            if self.view != View::Board && !self.simple() {
+                w += bw(Some(Icon::Layers), "Group") + 22.0 + 4.0 * bw(Some(Icon::Link), "");
+            }
+            w + bw(Some(Icon::Check), done_label) + bw(Some(Icon::Info), "Details") + bw(Some(Icon::Trash), "")
+        } else {
+            0.0
+        };
+        // In the table views the right-hand tools are only a few toggles: name them whenever
+        // they and the task tools on the left all fit with their names.
         if matches!(self.view, View::Grid | View::TaskSheet | View::Board) {
-            let bw = |ic: Icon, l: &str| button_width(&p, Some(ic), l, row.h) + 4.0;
             let mut right_full = 0.0;
             if self.view != View::TaskSheet {
-                right_full += bw(Icon::Sparkle, "Insights");
+                right_full += bw(Some(Icon::Sparkle), "Insights");
             }
             if self.view != View::Board {
-                right_full += bw(Icon::ChevronDown, "Expand") + bw(Icon::ChevronRight, "Collapse");
+                right_full += bw(Some(Icon::ChevronDown), "Expand") + bw(Some(Icon::ChevronRight), "Collapse") + bw(Some(Icon::Check), &self.done_toggle_label());
             }
-            compact = row.r - row.l - 8.0 - right_full < 760.0;
+            compact = row.r - row.l - 8.0 - right_full < left_full;
+        } else if matches!(self.view, View::Gantt | View::Tracking) {
+            let mut right_full = bw(Some(Icon::Fit), "All") + bw(None, "Months") + bw(None, "Weeks") + bw(None, "Days") + bw(None, "Today") + 22.0;
+            if !self.simple() {
+                right_full += bw(Some(Icon::Sparkle), "Overview") + bw(Some(Icon::Flag), "Baseline") + bw(Some(Icon::Target), "Critical");
+            }
+            if self.prefs.hide_done {
+                right_full += bw(Some(Icon::Check), &self.done_toggle_label()) + 22.0;
+            }
+            compact = compact || row.r - row.l - 8.0 - right_full < left_full;
         }
         let lbl = |s: &'static str| if compact { "" } else { s };
-        let has_sel = !self.sel.is_empty();
 
+        // In Gantt, Tracking and Calendar the "Hide done" switch lives in the View menu; while it is
+        // on, say so on the right so hidden tasks are never a surprise. Clicking shows them again.
+        if self.prefs.hide_done && matches!(self.view, View::Gantt | View::Tracking | View::Calendar) {
+            self.done_toggle(ui, &mut row, very_compact);
+            row.divider_right(ui);
+        }
         // view-specific tools on the right
         match self.view {
             View::Gantt | View::Tracking => {
-                if row.right(ui, "fit", Btn::Ghost, Some(Icon::Fit), "", true, false).on_hover_text("Show the whole project").clicked() {
-                    self.actions.push(Action::ZoomEntire);
-                }
-                if row.right(ui, "zin", Btn::Ghost, Some(Icon::ZoomIn), "", self.zoom + 1 < ZOOMS.len(), false).on_hover_text("Zoom in  (⌘+)").clicked() {
-                    self.actions.push(Action::ZoomIn);
-                }
-                let zl = match self.zoom {
-                    0 | 1 => "Months",
-                    2..=4 => "Weeks",
-                    _ => "Days",
-                };
-                row.text_right(ui, zl, md(12.5), t.ink2, 52.0);
-                if row.right(ui, "zout", Btn::Ghost, Some(Icon::ZoomOut), "", self.zoom > 0, false).on_hover_text("Zoom out  (⌘−)").clicked() {
-                    self.actions.push(Action::ZoomOut);
+                // zoom: named steps instead of magnifying glasses (⌘+ / ⌘− still work)
+                let zooms: [(&str, &str, Option<usize>, &str); 4] = [
+                    ("z_all", "All", None, "Fit the whole project in the window"),
+                    ("z_months", "Months", Some(1), "See months at a glance  (⌘−)"),
+                    ("z_weeks", "Weeks", Some(3), "See week by week"),
+                    ("z_days", "Days", Some(6), "See every day  (⌘+)"),
+                ];
+                for (id, label, z, tip) in zooms {
+                    let active = match z {
+                        Some(1) => self.zoom <= 1,
+                        Some(3) => (2..=4).contains(&self.zoom),
+                        Some(_) => self.zoom >= 5,
+                        None => false,
+                    };
+                    if row.right(ui, id, Btn::Ghost, if z.is_none() { Some(Icon::Fit) } else { None }, label, true, active).on_hover_text(tip).clicked() {
+                        self.actions.push(z.map(Action::SetZoom).unwrap_or(Action::ZoomEntire));
+                    }
                 }
                 if row.right(ui, "today", Btn::Outline, None, "Today", true, false).on_hover_text("Scroll to today").clicked() {
                     self.actions.push(Action::GoToToday);
                 }
                 row.divider_right(ui);
                 let tl = self.show_timeline;
-                if !very_compact && row.right(ui, "strip", Btn::Ghost, Some(Icon::Sparkle), lbl("Overview"), true, tl).on_hover_text("Show the project overview strip above the chart").clicked() {
+                if !self.simple() && !very_compact && row.right(ui, "strip", Btn::Ghost, Some(Icon::Sparkle), lbl("Overview"), true, tl).on_hover_text("Show the project overview strip above the chart").clicked() {
                     self.actions.push(Action::ToggleTimelineStrip);
                 }
                 let base_on = self.show_baseline || self.view == View::Tracking;
-                if row.right(ui, "baseline", Btn::Ghost, Some(Icon::Flag), lbl("Baseline"), self.view != View::Tracking, base_on).on_hover_text("Show baseline bars under the tasks").clicked() {
+                if !self.simple() && row.right(ui, "baseline", Btn::Ghost, Some(Icon::Flag), lbl("Baseline"), self.view != View::Tracking, base_on).on_hover_text("Show baseline bars under the tasks").clicked() {
                     self.actions.push(Action::ToggleBaseline);
                 }
                 let crit_on = self.show_critical || self.view == View::Tracking;
-                if row.right(ui, "crit", Btn::Ghost, Some(Icon::Target), lbl("Critical path"), self.view != View::Tracking, crit_on).on_hover_text("Highlight the tasks that decide the finish date").clicked() {
+                if !self.simple() && row.right(ui, "crit", Btn::Ghost, Some(Icon::Target), lbl("Critical"), self.view != View::Tracking, crit_on).on_hover_text("Highlight the tasks that decide the finish date").clicked() {
                     self.actions.push(Action::ToggleCritical);
                 }
             }
@@ -909,17 +1138,16 @@ impl PlanApp {
                 if row.right(ui, "cal_today", Btn::Outline, None, "Today", true, false).clicked() {
                     self.cal_month = self.today;
                 }
-                if row.right(ui, "cal_start", Btn::Ghost, Some(Icon::Flag), lbl("Project start"), true, false).on_hover_text("Go to the month the project starts").clicked() {
+                if row.right(ui, "cal_start", Btn::Ghost, Some(Icon::Flag), lbl("Start"), true, false).on_hover_text("Go to the month the project starts").clicked() {
                     self.cal_month = self.proj.start_moment().date();
                 }
-                row.divider_right(ui);
                 let crit = self.show_critical;
-                if row.right(ui, "cal_crit", Btn::Ghost, Some(Icon::Target), lbl("Critical path"), true, crit).clicked() {
+                if !self.simple() && row.right(ui, "cal_crit", Btn::Ghost, Some(Icon::Target), lbl("Critical"), true, crit).clicked() {
                     self.actions.push(Action::ToggleCritical);
                 }
             }
             View::Network => {
-                if row.right(ui, "net_reset", Btn::Outline, Some(Icon::Fit), "Reset view", true, false).clicked() {
+                if row.right(ui, "net_reset", Btn::Outline, Some(Icon::Fit), "Reset", true, false).clicked() {
                     self.net_offset = vec2(24.0, 24.0);
                 }
                 if !compact {
@@ -944,6 +1172,7 @@ impl PlanApp {
                 }
             }
             View::Grid | View::TaskSheet => {
+                self.done_toggle(ui, &mut row, compact && !self.prefs.hide_done || very_compact);
                 if !very_compact {
                     if row.right(ui, "collapse_all", Btn::Ghost, Some(Icon::ChevronRight), lbl("Collapse"), true, false).on_hover_text("Collapse all summary tasks").clicked() {
                         self.actions.push(Action::CollapseAll);
@@ -961,12 +1190,11 @@ impl PlanApp {
                 self.actions.push(Action::ToggleSummaryCards);
             }
         }
-        // task tools on the left, as wide as the remaining space allows
+        // task tools on the left, named whenever the remaining space allows
         let avail = row.r - row.l - 8.0;
-        let compact = avail < 760.0;
+        let compact = avail < left_full;
         let very_compact = avail < 480.0;
         let lbl = |s: &'static str| if compact { "" } else { s };
-        let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet | View::Board);
         if task_view {
             if row.left(ui, "add", Btn::Soft, Some(Icon::Plus), if very_compact { "" } else { "Task" }, true, false).on_hover_text("Insert a task  (⌘I)").clicked() {
                 self.actions.push(Action::InsertTask);
@@ -974,7 +1202,7 @@ impl PlanApp {
             if row.left(ui, "ms", Btn::Ghost, Some(Icon::Milestone), lbl("Milestone"), true, false).on_hover_text("Insert a milestone").clicked() {
                 self.actions.push(Action::InsertMilestone);
             }
-            if self.view != View::Board {
+            if self.view != View::Board && !self.simple() {
                 if row.left(ui, "sum", Btn::Ghost, Some(Icon::Layers), lbl("Group"), true, false).on_hover_text("Group the selected tasks under a new summary task").clicked() {
                     self.actions.push(Action::InsertSummary);
                 }
@@ -993,8 +1221,7 @@ impl PlanApp {
                 }
             }
             row.divider_left(ui);
-            let all_done = has_sel && self.sel.iter().all(|&i| self.proj.tasks.get(i).map(|t| t.percent >= 100).unwrap_or(false));
-            if row.left(ui, "done", Btn::Ghost, Some(Icon::Check), lbl(if all_done { "Reopen" } else { "Complete" }), has_sel, all_done).on_hover_text("Mark the selected tasks complete").clicked() {
+            if row.left(ui, "done", Btn::Ghost, Some(Icon::Check), lbl(done_label), has_sel, all_done).on_hover_text("Mark the selected tasks complete").clicked() {
                 self.actions.push(Action::Percent(if all_done { 0 } else { 100 }));
             }
             if row.left(ui, "details", Btn::Ghost, Some(Icon::Info), lbl("Details"), self.primary().is_some(), false).on_hover_text("Task details  (⇧F2 or double-click)").clicked() {
@@ -1012,7 +1239,9 @@ impl PlanApp {
         let t = th();
         let p = ui.painter().clone();
         let s = self.stats();
-        let n = 5;
+        let simple = self.simple();
+        let issues = self.issues();
+        let n = if simple { 3 } else { 5 };
         let gap = 12.0;
         let w = (rect.width() - gap * (n as f32 - 1.0)) / n as f32;
         let card = |k: usize| Rect::from_min_size(pos2(rect.left() + k as f32 * (w + gap), rect.top()), vec2(w, rect.height()));
@@ -1070,17 +1299,27 @@ impl PlanApp {
         p.circle_filled(pos2(bar.left() + bar.width() * el, bar.center().y), 5.0, t.surface);
         p.circle_stroke(pos2(bar.left() + bar.width() * el, bar.center().y), 4.0, Stroke::new(2.0, t.phases[4]));
 
-        // 3. attention
+        // 3. attention: problems in plain words, with fixes (click the card)
         let r = card(2);
+        let aresp = ui.interact(r, Id::new("attention_card"), Sense::click());
         frame(r);
-        let attention = s.overdue > 0;
-        label(r, Icon::Alert, "Needs attention", if attention { t.danger } else { t.warn });
-        let bw = big(r, &s.overdue.to_string(), if attention { t.danger } else { t.ink });
-        sub(r, r.left() + 22.0 + bw, "overdue", t.ink2);
+        if aresp.hovered() {
+            p.rect_stroke(r, CARD_R, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let attention = !issues.is_empty();
+        label(r, Icon::Alert, "Needs attention", if attention { t.danger } else { t.success });
+        let bw = big(r, &issues.len().to_string(), if attention { t.danger } else { t.ink });
+        sub(r, r.left() + 22.0 + bw, if attention { "to look at – click to see" } else { "all good" }, t.ink2);
         let chip_y = r.bottom() - 18.0;
         let soon_txt = format!("{} due this week", s.due_soon);
-        let pr = pill(&p, pos2(r.left() + 14.0, chip_y), &soon_txt, md(11.0), t.warn_soft, if t.dark { t.warn } else { mix(t.warn, Color32::BLACK, 0.4) });
-        let _ = pr;
+        pill(&p, pos2(r.left() + 14.0, chip_y), &soon_txt, md(11.0), t.warn_soft, if t.dark { t.warn } else { mix(t.warn, Color32::BLACK, 0.4) });
+        if aresp.on_hover_text("See what needs attention and fix it in one click").clicked() {
+            self.toggle_menu(Menu::Attention, pos2(r.left(), r.bottom() + 6.0));
+        }
+        if simple {
+            return;
+        }
 
         // 4. critical path
         let r = card(3);
@@ -1141,7 +1380,36 @@ impl PlanApp {
         let mut acts: Vec<Action> = vec![];
         let mut close = false;
         let (mut crit, mut base, mut wbs, mut tl, mut cards) = (self.show_critical, self.show_baseline, self.show_wbs, self.show_timeline, !self.prefs.hide_summary);
+        let mut done_on = !self.prefs.hide_done;
+        let simple = self.simple();
+        let mut simple_on = simple;
+        let scale = self.prefs.ui_scale;
+        let mut scale_pick: Option<f32> = None;
+        // things that need attention: (text, [(button, action)])
+        let issue_list: Vec<(String, Vec<(String, Action)>)> = if m == Menu::Attention {
+            let short = |i: usize| crate::easy::short_name(&self.proj.tasks[i].name);
+            self.issues()
+                .iter()
+                .take(10)
+                .map(|is| {
+                    use crate::easy::Issue;
+                    let fixes = match is {
+                        Issue::Overdue(i) => vec![("Show".to_string(), Action::RevealTask(*i)), ("Mark done".to_string(), Action::MarkDone(*i))],
+                        Issue::Deadline(i) => vec![("Show".to_string(), Action::RevealTask(*i)), ("Open details".to_string(), Action::RevealTaskInfo(*i))],
+                        Issue::Overbooked { a, b, .. } => vec![
+                            (format!("Do \"{}\" after \"{}\"", short(*b), short(*a)), Action::LinkPair(self.proj.tasks[*a].uid, self.proj.tasks[*b].uid)),
+                            ("Show".to_string(), Action::RevealTask(*b)),
+                        ],
+                        Issue::Loop => vec![("Show the links".to_string(), Action::SetView(View::Gantt))],
+                    };
+                    (self.issue_text(is), fixes)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         let theme_mode = self.prefs.theme;
+        let autosave = if self.prefs.autosave { self.prefs.autosave_every() } else { 0 };
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
         let has_sel = !self.sel.is_empty();
@@ -1152,6 +1420,8 @@ impl PlanApp {
         let mut col_toggles: Vec<(crate::grid::GCol, bool)> = vec![];
         let recent: Vec<std::path::PathBuf> = self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()).take(5).collect();
         let mut theme_pick: Option<ThemeMode> = None;
+        let mut autosave_pick: Option<u32> = None;
+        let mut autosave_toggle = false;
         let mut delete = false;
         let screen = ctx.content_rect();
         let from_below = at.y > screen.center().y;
@@ -1220,13 +1490,36 @@ impl PlanApp {
                                     theme_pick = Some(mode);
                                 }
                             }
+                            heading(ui, "Text size");
+                            for (z, label) in [(1.0f32, "Normal"), (1.15, "Large"), (1.3, "Extra large")] {
+                                if menu_item(ui, None, label, "", true, (scale - z).abs() < 0.01) {
+                                    scale_pick = Some(z);
+                                }
+                            }
+                            separator(ui);
+                            check_item(ui, "Simple mode", &mut simple_on);
+                            separator(ui);
+                            heading(ui, "Auto save");
+                            let mut as_on = autosave != 0;
+                            check_item(ui, "Save automatically", &mut as_on);
+                            if as_on != (autosave != 0) {
+                                autosave_toggle = true;
+                            }
+                            for (secs, label) in [(1, "After every change"), (300, "Every 5 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")] {
+                                if menu_item(ui, Some(Icon::Clock), label, "", true, autosave == secs) {
+                                    autosave_pick = Some(secs);
+                                }
+                            }
                             separator(ui);
                             heading(ui, "Show");
                             check_item(ui, "Summary cards", &mut cards);
-                            check_item(ui, "Critical path", &mut crit);
-                            check_item(ui, "Baseline bars", &mut base);
-                            check_item(ui, "Outline numbers", &mut wbs);
-                            check_item(ui, "Overview strip on the timeline", &mut tl);
+                            check_item(ui, "Completed tasks", &mut done_on);
+                            if !simple {
+                                check_item(ui, "Critical path", &mut crit);
+                                check_item(ui, "Baseline bars", &mut base);
+                                check_item(ui, "Outline numbers", &mut wbs);
+                                check_item(ui, "Overview strip on the timeline", &mut tl);
+                            }
                             separator(ui);
                             item(ui, Some(Icon::ChevronDown), "Expand all", "", true, Action::ExpandAll);
                             item(ui, Some(Icon::ChevronRight), "Collapse all", "", true, Action::CollapseAll);
@@ -1241,6 +1534,18 @@ impl PlanApp {
                             }
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
                         }
+                        Menu::Columns => {
+                            heading(ui, "Show columns");
+                            for (c, title, shown) in &col_list {
+                                let mut on = *shown;
+                                check_item(ui, title, &mut on);
+                                if on != *shown {
+                                    col_toggles.push((*c, on));
+                                }
+                            }
+                            separator(ui);
+                            item(ui, None, "Reset column order", "", true, Action::ResetColumns);
+                        }
                         Menu::Column(c) => {
                             let pos = visible_cols.iter().position(|x| *x == c).unwrap_or(0);
                             let last = visible_cols.len().saturating_sub(1);
@@ -1251,6 +1556,15 @@ impl PlanApp {
                             separator(ui);
                             item(ui, Some(Icon::Close), "Hide this column", "", true, Action::ShowColumn(c, false));
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
+                            separator(ui);
+                            heading(ui, "Show columns");
+                            for (oc, title, shown) in &col_list {
+                                let mut on = *shown;
+                                check_item(ui, title, &mut on);
+                                if on != *shown {
+                                    col_toggles.push((*oc, on));
+                                }
+                            }
                             separator(ui);
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
                             ui.painter().text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, "Tip: drag a column header to move it", rg(12.0), t.ink3);
@@ -1274,11 +1588,41 @@ impl PlanApp {
                             item(ui, None, "Move down", "⌥⇧↓", true, Action::MoveDown);
                             item(ui, Some(Icon::Link), "Link selected tasks", "⌘L", true, Action::Link);
                             item(ui, Some(Icon::Unlink), "Remove links", "", true, Action::Unlink);
-                            item(ui, None, "Schedule manually", "", true, Action::SetMode(TaskMode::Manual));
-                            item(ui, None, "Schedule automatically", "", true, Action::SetMode(TaskMode::Auto));
+                            if !simple {
+                                item(ui, None, "Schedule manually", "", true, Action::SetMode(TaskMode::Manual));
+                                item(ui, None, "Schedule automatically", "", true, Action::SetMode(TaskMode::Auto));
+                            }
                             separator(ui);
                             if danger_item(ui, "Delete task", "⌫") {
                                 delete = true;
+                            }
+                        }
+                        Menu::Attention => {
+                            ui.set_width(340.0);
+                            heading(ui, "Needs attention");
+                            if issue_list.is_empty() {
+                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                                icon(ui.painter(), Icon::Check, pos2(r.left() + 20.0, r.center().y), 15.0, t.success);
+                                ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, "Nothing needs attention. Nice!", md(13.0), t.ink);
+                            }
+                            for (k, (text, fixes)) in issue_list.iter().enumerate() {
+                                if k > 0 {
+                                    separator(ui);
+                                }
+                                Frame::NONE.inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    ui.label(RichText::new(text).font(rg(13.0)).color(t.ink));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (k2, (label, act)) in fixes.iter().enumerate() {
+                                            let (fill, ink) = if k2 == 0 { (t.accent_soft, t.accent_ink) } else { (t.chip, t.ink2) };
+                                            let b = Button::new(RichText::new(label).font(md(12.5)).color(ink)).fill(fill).stroke(Stroke::NONE).corner_radius(7.0);
+                                            if ui.add(b).clicked() {
+                                                acts.push(act.clone());
+                                                close = true;
+                                            }
+                                        }
+                                    });
+                                });
                             }
                         }
                     }
@@ -1287,6 +1631,17 @@ impl PlanApp {
         });
         if let Some(m) = theme_pick {
             acts.push(Action::SetTheme(m));
+        }
+        if let Some(z) = scale_pick {
+            acts.push(Action::SetScale(z));
+        }
+        if simple_on != simple {
+            acts.push(Action::ToggleSimple);
+        }
+        if let Some(m) = autosave_pick {
+            acts.push(Action::SetAutoSave(m));
+        } else if autosave_toggle {
+            acts.push(Action::ToggleAutoSave);
         }
         if delete {
             acts.push(Action::Delete);
@@ -1298,6 +1653,9 @@ impl PlanApp {
         self.show_timeline = tl;
         if cards == self.prefs.hide_summary {
             acts.push(Action::ToggleSummaryCards);
+        }
+        if done_on == self.prefs.hide_done {
+            acts.push(Action::ToggleDoneTasks);
         }
         for (c, on) in col_toggles {
             acts.push(Action::ShowColumn(c, on));
@@ -1324,6 +1682,9 @@ impl PlanApp {
             }
         };
         for (k, (v, label, ic)) in NAV.iter().enumerate() {
+            if self.simple() && !view_in_simple(*v) {
+                continue;
+            }
             add("Go to", &format!("{label} view"), &format!("⌘{}", k + 1), *ic, PalKind::Act(Action::SetView(*v)), 20);
         }
         add("Go to", "People view", "⌘8", Icon::People, PalKind::Act(Action::SetView(View::Resources)), 20);
@@ -1343,7 +1704,9 @@ impl PlanApp {
             ("Toggle critical path", "", Icon::Target, Action::ToggleCritical),
             ("Toggle baseline bars", "", Icon::Flag, Action::ToggleBaseline),
             ("Toggle summary cards", "", Icon::Sparkle, Action::ToggleSummaryCards),
+            ("Show or hide completed tasks", "", Icon::Check, Action::ToggleDoneTasks),
             ("Toggle sidebar", "⌘\\", Icon::Sidebar, Action::ToggleSidebar),
+            ("Toggle auto save", "", Icon::Save, Action::ToggleAutoSave),
             ("Scroll to today", "", Icon::Today, Action::GoToToday),
             ("Zoom in", "⌘+", Icon::ZoomIn, Action::ZoomIn),
             ("Zoom out", "⌘−", Icon::ZoomOut, Action::ZoomOut),
@@ -1368,6 +1731,9 @@ impl PlanApp {
             ("Add a person", "", Icon::People, Action::AddResource),
             ("Open the sample project", "", Icon::Sparkle, Action::LoadSample),
             ("Help and keyboard shortcuts", "F1", Icon::Help, Action::About),
+            (if self.simple() { "Turn off Simple mode (show all tools)" } else { "Turn on Simple mode" }, "", Icon::Sparkle, Action::ToggleSimple),
+            ("What needs attention?", "", Icon::Alert, Action::ShowAttention),
+            ("Show the tips again", "", Icon::Help, Action::ShowTips),
             ("Select all tasks", "⌘A", Icon::Check, Action::SelectAll),
             ("Scroll to the selected task", "⌃⇧F5", Icon::Timeline, Action::ScrollToTask),
         ];

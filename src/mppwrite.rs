@@ -2,14 +2,15 @@
 //!
 //! The .mpp format can't be written from scratch here, so saving works by taking the .mpp file
 //! the project was opened from and updating, in a copy of it, the values that were changed:
-//! task names, durations, start and finish dates, % complete, custom field values and notes,
-//! and people's names, initials and groups. Everything else in the file (views, calendars,
-//! baselines, settings) stays exactly as it was. Changes to the structure of the plan (adding,
-//! removing or moving tasks, links, assignments) can't be written this way; those are reported
-//! so the person can save in another format instead.
+//! task names, durations, dates, % complete and actual dates, constraints, deadlines, priority,
+//! task type (fixed units or fixed duration), custom field values and notes; assignment units
+//! and work; people's names, initials, groups, rates and availability. Everything else in the
+//! file (views, calendars, baselines, settings) stays exactly as it was. Changes that can't be
+//! written this way (the plan's structure, links, calendars and a few task settings whose place
+//! in newer files isn't known for sure) are reported so the person can save in another format.
 
 use crate::model::*;
-use crate::mpp::{epoch, fixed_ranges, i32_at, min_to_tenths, minutes_per_day, parse_field_map, parse_props, u32_at, FIELD_MAP_RES, FIELD_MAP_TASK};
+use crate::mpp::{epoch, fixed_items, fixed_ranges, i32_at, min_to_tenths, parse_field_map, parse_props, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK};
 use chrono::NaiveDateTime;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -30,11 +31,26 @@ const F_EARLY_START: u16 = 37;
 const F_EARLY_FINISH: u16 = 38;
 const F_ACTUAL_START: u16 = 41;
 const F_ACTUAL_FINISH: u16 = 42;
+const F_PRIORITY: u16 = 25;
+const F_TASK_TYPE: u16 = 128;
+const F_DEADLINE: u16 = 437;
 const F_NAME: u16 = 14;
 const F_NOTES: u16 = 15;
 const F_RES_NAME: u16 = 1;
 const F_RES_INITIALS: u16 = 2;
 const F_RES_GROUP: u16 = 3;
+const F_RES_UID: u16 = 27;
+const F_RES_MAX_UNITS: u16 = 4;
+const F_RES_RATE: u16 = 6;
+const F_RES_COST_PER_USE: u16 = 18;
+// Assignment field ids.
+const F_ASSN_TASK: u16 = 1;
+const F_ASSN_RES: u16 = 2;
+const F_ASSN_UNITS: u16 = 7;
+const F_ASSN_WORK: u16 = 8;
+const F_ASSN_ACTUAL_WORK: u16 = 10;
+const F_ASSN_REMAINING_WORK: u16 = 12;
+const F_ASSN_COST: u16 = 26;
 
 /// What changed between the project as opened and as it is now, in words, for things that
 /// can't be written into the .mpp file. Empty when everything can be saved.
@@ -48,6 +64,7 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
         let mut asg = false;
         let mut md = false;
         let mut bl = false;
+        let mut settings = false;
         for (a, b) in base.tasks.iter().zip(&cur.tasks) {
             lv |= a.level != b.level;
             let key = |t: &Task| {
@@ -56,13 +73,22 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
                 v
             };
             ln |= key(a) != key(b);
-            let mut ra = a.resources.clone();
-            let mut rb = b.resources.clone();
-            ra.sort();
-            rb.sort();
-            asg |= ra != rb;
-            md |= a.mode != b.mode || a.milestone != b.milestone;
+            // who is assigned (units and work are written in place)
+            let key = |t: &Task| {
+                let mut v: Vec<u32> = t.assignments.iter().map(|x| x.res).collect();
+                v.sort();
+                v
+            };
+            asg |= key(a) != key(b);
+            // a milestone flag that just follows a zero duration is written with the duration
+            md |= a.mode != b.mode || (a.milestone != b.milestone && b.milestone != (b.duration == 0));
             bl |= a.baseline != b.baseline;
+            // flags kept as meta bits, calendars, and fixed work, whose stored form in newer
+            // files isn't known for sure
+            settings |= a.effort_driven != b.effort_driven
+                || a.ignore_resource_calendar != b.ignore_resource_calendar
+                || a.calendar != b.calendar
+                || (a.task_type != b.task_type && !b.summary && (b.task_type == TaskType::FixedWork || a.task_type == TaskType::FixedWork));
         }
         if lv {
             out.push("tasks were indented or outdented".into());
@@ -79,14 +105,22 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
         if bl {
             out.push("the baseline was set or cleared".into());
         }
+        if settings {
+            out.push("a task's calendar, effort driven setting or fixed work type was changed".into());
+        }
     }
     if base.resources.len() != cur.resources.len() || base.resources.iter().zip(&cur.resources).any(|(a, b)| a.uid != b.uid) {
         out.push("people were added or removed".into());
-    } else if base.resources.iter().zip(&cur.resources).any(|(a, b)| a.kind != b.kind || a.max_units != b.max_units || a.rate != b.rate || a.cost_per_use != b.cost_per_use) {
-        out.push("people's rates, type or availability were changed".into());
+    } else if base.resources.iter().zip(&cur.resources).any(|(a, b)| a.kind != b.kind || a.calendar != b.calendar) {
+        out.push("a resource's type or calendar was changed".into());
     }
-    if base.holidays != cur.holidays {
-        out.push("working time or holidays were changed".into());
+    if base.calendars != cur.calendars
+        || base.calendar_uid != cur.calendar_uid
+        || base.minutes_per_day != cur.minutes_per_day
+        || base.minutes_per_week != cur.minutes_per_week
+        || base.days_per_month != cur.days_per_month
+    {
+        out.push("working time or calendars were changed".into());
     }
     if base.custom_fields != cur.custom_fields {
         out.push("custom columns were changed".into());
@@ -97,7 +131,7 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
     out
 }
 
-fn timestamp_bytes(d: Option<NaiveDateTime>) -> [u8; 4] {
+pub(crate) fn timestamp_bytes(d: Option<NaiveDateTime>) -> [u8; 4] {
     match d {
         None => [0xFF; 4],
         Some(d) => {
@@ -111,7 +145,7 @@ fn timestamp_bytes(d: Option<NaiveDateTime>) -> [u8; 4] {
     }
 }
 
-fn utf16_bytes(s: &str) -> Vec<u8> {
+pub(crate) fn utf16_bytes(s: &str) -> Vec<u8> {
     let mut v: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     v.extend([0, 0]);
     v
@@ -241,7 +275,7 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
     let problems = unsupported_changes(base, cur);
     if !problems.is_empty() {
         return Err(format!(
-            "These changes can't be written into a .mpp file: {}.\n\nSaving into .mpp keeps the original file and updates task names, durations, dates, % complete, custom columns, notes and people's names. Use \"Save as\" and pick PlanDeck or Project XML to keep everything (Project XML opens in desktop project apps).",
+            "These changes can't be written into a .mpp file: {}.\n\nSaving into .mpp keeps the original file and updates task names, durations, dates, progress, constraints, deadlines, custom columns, notes, assignment units and work, and people's names and rates. Use \"Save as\" and pick PlanDeck or Project XML to keep everything (Project XML opens in desktop project apps).",
             problems.join("; ")
         ));
     }
@@ -258,8 +292,8 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
         let p = |s: &str| format!("/{}/{}", dir, s);
         let props = parse_props(&read_stream(&mut f, &p("Props"))?);
         let task_fm = FIELD_MAP_TASK.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0B40)).unwrap_or_default();
-        let mpd = minutes_per_day(&props);
-        let _res_fm = FIELD_MAP_RES.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0C40)).unwrap_or_default();
+        let res_fm = FIELD_MAP_RES.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0C40)).unwrap_or_default();
+        let assn_fm = FIELD_MAP_ASSN.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0F40)).unwrap_or_default();
         let off = |id: u16| task_fm.fixed.get(&id).and_then(|(blk, o)| if *blk == 0 { Some(*o) } else { None });
         let uid_off = off(F_UID).ok_or("This .mpp file has a layout that can't be updated.")?;
 
@@ -287,9 +321,23 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
             }
             false
         };
-        for (a, b) in base.tasks.iter().zip(&cur.tasks) {
+        // a summary that has started carries its tasks' first actual start (no later than its
+        // own start, as Project-saved files do) and, once all of them are finished, the last
+        // actual finish
+        let actuals = |p: &Project, i: usize| -> (Option<NaiveDateTime>, Option<NaiveDateTime>) {
+            let t = &p.tasks[i];
+            if !t.summary {
+                return (t.actual_start, t.actual_finish);
+            }
+            let leaves: Vec<&Task> = p.tasks[i + 1..].iter().take_while(|c| c.level > t.level).filter(|c| !c.summary).collect();
+            let s = leaves.iter().filter_map(|c| c.actual_start).min().map(|a| a.min(t.start));
+            let f = if !leaves.is_empty() && leaves.iter().all(|c| c.actual_finish.is_some()) { leaves.iter().filter_map(|c| c.actual_finish).max() } else { None };
+            (s, f)
+        };
+        for (ti, (a, b)) in base.tasks.iter().zip(&cur.tasks).enumerate() {
             let uid = b.uid as i32;
             let mut touched = false;
+            let (a_act, b_act) = (actuals(base, ti), actuals(cur, ti));
             if a.name != b.name {
                 tvar.set(uid, F_NAME, Some(&utf16_bytes(&b.name)));
                 touched = true;
@@ -315,34 +363,46 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
                 tvar.set(uid, field, bytes.as_deref());
                 touched = true;
             }
-            let (dur_ch, start_ch, fin_ch, pct_ch) = (a.duration != b.duration, a.start != b.start, a.finish != b.finish, a.percent != b.percent);
-            if dur_ch || start_ch || fin_ch || pct_ch {
+            let dur_ch = a.duration != b.duration;
+            let start_ch = a.start != b.start;
+            let fin_ch = a.finish != b.finish;
+            let pct_ch = a.percent != b.percent;
+            let act_ch = a_act != b_act;
+            let con_ch = a.constraint_type != b.constraint_type || a.constraint != b.constraint;
+            let other_ch = a.deadline != b.deadline || a.priority != b.priority || a.task_type != b.task_type;
+            if dur_ch || start_ch || fin_ch || pct_ch || act_ch || con_ch || other_ch {
                 if let Some(&rec) = rec_at.get(&uid) {
                     let mut c = false;
                     // write only what changed, so values the file computed itself stay as they were
                     if dur_ch {
-                        let dur = min_to_tenths(b.duration, mpd).clamp(0, i32::MAX as i64) as i32;
+                        let dur = min_to_tenths(b.duration).clamp(0, i32::MAX as i64) as i32;
                         c |= put(&mut fdata, rec, F_DURATION, &dur.to_le_bytes());
                     }
                     if start_ch {
                         c |= put(&mut fdata, rec, F_START, &timestamp_bytes(Some(b.start)));
                         c |= put(&mut fdata, rec, F_EARLY_START, &timestamp_bytes(Some(b.start)));
-                        if !b.summary && b.mode == TaskMode::Auto {
-                            // keep the new start when the file is recalculated: "start no earlier than"
-                            c |= put(&mut fdata, rec, F_CONSTRAINT_TYPE, &4u16.to_le_bytes());
-                            c |= put(&mut fdata, rec, F_CONSTRAINT_DATE, &timestamp_bytes(Some(b.start)));
-                        }
                     }
                     if fin_ch {
                         c |= put(&mut fdata, rec, F_FINISH, &timestamp_bytes(Some(b.finish)));
                         c |= put(&mut fdata, rec, F_EARLY_FINISH, &timestamp_bytes(Some(b.finish)));
                     }
-                    if pct_ch || dur_ch || start_ch || fin_ch {
-                        // progress fields follow the (possibly updated) values stored in the record
+                    if con_ch {
+                        c |= put(&mut fdata, rec, F_CONSTRAINT_TYPE, &(b.constraint_type.to_ms() as u16).to_le_bytes());
+                        c |= put(&mut fdata, rec, F_CONSTRAINT_DATE, &timestamp_bytes(if b.constraint_type.needs_date() { b.constraint } else { None }));
+                    }
+                    if a.deadline != b.deadline {
+                        c |= put(&mut fdata, rec, F_DEADLINE, &timestamp_bytes(b.deadline));
+                    }
+                    if a.priority != b.priority {
+                        c |= put(&mut fdata, rec, F_PRIORITY, &(b.priority.min(1000) as u16).to_le_bytes());
+                    }
+                    if a.task_type != b.task_type && b.task_type != TaskType::FixedWork {
+                        c |= put(&mut fdata, rec, F_TASK_TYPE, &(b.task_type.to_ms() as u16).to_le_bytes());
+                    }
+                    if pct_ch || dur_ch || act_ch {
+                        // progress fields follow the (possibly updated) duration stored in the record
                         let pct = b.percent.min(100) as i64;
                         let dur = off(F_DURATION).and_then(|o| i32_at(&fdata, rec.0 + o)).unwrap_or(0).max(0) as i64;
-                        let st = off(F_START).and_then(|o| fdata.get(rec.0 + o..rec.0 + o + 4)).map(|s| [s[0], s[1], s[2], s[3]]).unwrap_or([0xFF; 4]);
-                        let fi = off(F_FINISH).and_then(|o| fdata.get(rec.0 + o..rec.0 + o + 4)).map(|s| [s[0], s[1], s[2], s[3]]).unwrap_or([0xFF; 4]);
                         let actual = dur * pct / 100;
                         if pct_ch {
                             c |= put(&mut fdata, rec, F_PERCENT, &(pct as u16).to_le_bytes());
@@ -350,8 +410,8 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
                         }
                         c |= put(&mut fdata, rec, F_ACTUAL_DURATION, &(actual as i32).to_le_bytes());
                         c |= put(&mut fdata, rec, F_REMAINING_DURATION, &((dur - actual) as i32).to_le_bytes());
-                        c |= put(&mut fdata, rec, F_ACTUAL_START, &if pct > 0 { st } else { [0xFF; 4] });
-                        c |= put(&mut fdata, rec, F_ACTUAL_FINISH, &if pct >= 100 { fi } else { [0xFF; 4] });
+                        c |= put(&mut fdata, rec, F_ACTUAL_START, &timestamp_bytes(b_act.0));
+                        c |= put(&mut fdata, rec, F_ACTUAL_FINISH, &timestamp_bytes(b_act.1));
                     }
                     fixed_changed |= c;
                     touched |= c;
@@ -363,6 +423,88 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
         }
         if base.name != cur.name && !cur.name.trim().is_empty() {
             tvar.set(0, F_NAME, Some(&utf16_bytes(&cur.name)));
+        }
+
+        // ---- assignments: units and work ----
+        let ameta = read_stream(&mut f, &p("TBkndAssn/FixedMeta"))?;
+        let mut adata = read_stream(&mut f, &p("TBkndAssn/FixedData"))?;
+        let aoff = |id: u16| assn_fm.fixed.get(&id).and_then(|(blk, o)| if *blk == 0 { Some(*o) } else { None });
+        let mut assn_at: HashMap<(i32, i32), (usize, usize)> = HashMap::new();
+        if let (Some(ot), Some(or)) = (aoff(F_ASSN_TASK), aoff(F_ASSN_RES)) {
+            for (meta, (s0, s1)) in fixed_items(&ameta, &adata) {
+                if meta.first().is_some_and(|b| *b != 0) {
+                    continue; // deleted
+                }
+                if let (Some(t), Some(r)) = (i32_at(&adata[s0..s1], ot), i32_at(&adata[s0..s1], or)) {
+                    assn_at.entry((t, r)).or_insert((s0, s1));
+                }
+            }
+        }
+        let mut assn_changed = false;
+        let rates: HashMap<u32, (f64, f64, ResKind)> = cur.resources.iter().map(|r| (r.uid, (r.rate, r.cost_per_use, r.kind))).collect();
+        for (a, b) in base.tasks.iter().zip(&cur.tasks) {
+            for nb in &b.assignments {
+                let old = a.assignments.iter().find(|x| x.res == nb.res);
+                if old.is_some_and(|o| o.units == nb.units && o.work == nb.work) && a.percent == b.percent {
+                    continue;
+                }
+                let Some(&rec) = assn_at.get(&(b.uid as i32, nb.res as i32)) else {
+                    return Err(format!("The assignment of task {} can't be found in the .mpp file.", b.name));
+                };
+                let (rate, per_use, kind) = rates.get(&nb.res).copied().unwrap_or((0.0, 0.0, ResKind::Work));
+                let work = if kind == ResKind::Work { nb.work as f64 } else { 0.0 };
+                let actual = work * b.percent.min(100) as f64 / 100.0;
+                let cost = match kind {
+                    ResKind::Work => work / 60.0 * rate + per_use,
+                    ResKind::Material => nb.units * rate + per_use,
+                    ResKind::Cost => per_use,
+                };
+                for (field, v) in [
+                    (F_ASSN_UNITS, nb.units * 10000.0),
+                    (F_ASSN_WORK, work * 1000.0),
+                    (F_ASSN_ACTUAL_WORK, actual * 1000.0),
+                    (F_ASSN_REMAINING_WORK, (work - actual) * 1000.0),
+                    (F_ASSN_COST, cost * 100.0),
+                ] {
+                    if let Some(o) = aoff(field) {
+                        let at = rec.0 + o;
+                        if at + 8 <= rec.1 && adata[at..at + 8] != v.to_le_bytes() {
+                            adata[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                            assn_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- people: rates and availability ----
+        let rmeta = read_stream(&mut f, &p("TBkndRsc/FixedMeta"))?;
+        let mut rdata = read_stream(&mut f, &p("TBkndRsc/FixedData"))?;
+        let roff = |id: u16| res_fm.fixed.get(&id).and_then(|(blk, o)| if *blk == 0 { Some(*o) } else { None });
+        let mut rfixed_changed = false;
+        if base.resources.iter().zip(&cur.resources).any(|(a, b)| a.rate != b.rate || a.max_units != b.max_units || a.cost_per_use != b.cost_per_use) {
+            let ou = roff(F_RES_UID).ok_or("This .mpp file has a layout where people's rates can't be updated.")?;
+            let mut res_at: HashMap<i32, (usize, usize)> = HashMap::new();
+            for (s0, s1) in fixed_ranges(&rmeta, &rdata) {
+                if let Some(u) = i32_at(&rdata[s0..s1], ou) {
+                    res_at.entry(u).or_insert((s0, s1));
+                }
+            }
+            for (a, b) in base.resources.iter().zip(&cur.resources) {
+                if a.rate == b.rate && a.max_units == b.max_units && a.cost_per_use == b.cost_per_use {
+                    continue;
+                }
+                let rec = *res_at.get(&(b.uid as i32)).ok_or_else(|| format!("{} can't be found in the .mpp file.", b.name))?;
+                for (field, v) in [(F_RES_RATE, b.rate), (F_RES_MAX_UNITS, b.max_units * 10000.0), (F_RES_COST_PER_USE, b.cost_per_use * 100.0)] {
+                    if let Some(o) = roff(field) {
+                        let at = rec.0 + o;
+                        if at + 8 <= rec.1 && rdata[at..at + 8] != v.to_le_bytes() {
+                            rdata[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                            rfixed_changed = true;
+                        }
+                    }
+                }
+            }
         }
 
         // ---- people ----
@@ -378,13 +520,19 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
                     touched = true;
                 }
             }
-            if touched {
+            if touched || a.rate != b.rate || a.max_units != b.max_units || a.cost_per_use != b.cost_per_use {
                 res_changed += 1;
             }
         }
 
         if fixed_changed {
             write_stream(&mut f, &p("TBkndTask/FixedData"), &fdata)?;
+        }
+        if assn_changed {
+            write_stream(&mut f, &p("TBkndAssn/FixedData"), &adata)?;
+        }
+        if rfixed_changed {
+            write_stream(&mut f, &p("TBkndRsc/FixedData"), &rdata)?;
         }
         if tvar.changed {
             write_stream(&mut f, &p("TBkndTask/Var2Data"), &tvar.data)?;
@@ -399,21 +547,47 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
 
         // ---- read it back to make sure the file is sound ----
         let back = crate::mpp::read_mpp(&tmp).map_err(|e| format!("The updated file didn't read back correctly, so nothing was saved ({e})."))?;
-        let mismatch = back.tasks.len() != cur.tasks.len()
-            || back.tasks.iter().zip(&cur.tasks).any(|(x, y)| {
-                let cv = |p: &Project, t: &Task, f: &CustomField| {
-                    p.custom_fields.iter().position(|g| g.field_id == f.field_id).and_then(|k| t.custom.get(k)).map(|s| s.trim().to_string()).unwrap_or_default()
-                };
-                x.uid != y.uid
-                    || x.name != y.name
-                    || x.percent != y.percent
-                    || x.duration != y.duration
-                    || x.notes.trim() != y.notes.trim()
-                    || cur.custom_fields.iter().any(|f| cv(&back, x, f) != cv(cur, y, f))
-            })
-            || back.resources.iter().zip(&cur.resources).any(|(x, y)| x.name != y.name);
-        if mismatch {
-            return Err("The updated file didn't read back the same as the plan, so nothing was saved. Use \"Save as\" and pick Project XML instead.".into());
+        let mut diff: Vec<String> = vec![];
+        if back.tasks.len() != cur.tasks.len() {
+            diff.push(format!("{} tasks instead of {}", back.tasks.len(), cur.tasks.len()));
+        }
+        for (x, y) in back.tasks.iter().zip(&cur.tasks) {
+            let cv = |p: &Project, t: &Task, f: &CustomField| {
+                p.custom_fields.iter().position(|g| g.field_id == f.field_id).and_then(|k| t.custom.get(k)).map(|s| s.trim().to_string()).unwrap_or_default()
+            };
+            let asg = |t: &Task| {
+                let mut v: Vec<(u32, i64, i64)> = t.assignments.iter().map(|a| (a.res, (a.units * 1000.0).round() as i64, a.work)).collect();
+                v.sort();
+                v
+            };
+            let checks = [
+                ("id", x.uid != y.uid),
+                ("name", x.name != y.name),
+                ("% complete", x.percent != y.percent),
+                ("duration", x.duration != y.duration),
+                ("constraint", x.constraint_type != y.constraint_type || x.constraint != y.constraint),
+                ("deadline", x.deadline != y.deadline),
+                ("priority", x.priority != y.priority),
+                // a summary's actual dates follow its tasks
+                ("actual start", !y.summary && x.actual_start != y.actual_start),
+                ("actual finish", !y.summary && x.actual_finish != y.actual_finish),
+                ("assignments", asg(x) != asg(y)),
+                ("notes", x.notes.trim() != y.notes.trim()),
+                ("custom fields", cur.custom_fields.iter().any(|f| cv(&back, x, f) != cv(cur, y, f))),
+            ];
+            for (what, bad) in checks {
+                if bad && diff.len() < 3 {
+                    diff.push(format!("{what} of \"{}\"", y.name));
+                }
+            }
+        }
+        for (x, y) in back.resources.iter().zip(&cur.resources) {
+            if (x.name != y.name || x.rate != y.rate || (x.max_units - y.max_units).abs() > 1e-9 || x.cost_per_use != y.cost_per_use) && diff.len() < 3 {
+                diff.push(format!("details of {}", y.name));
+            }
+        }
+        if !diff.is_empty() {
+            return Err(format!("The updated file didn't read back the same as the plan ({}), so nothing was saved. Use \"Save as\" and pick Project XML instead.", diff.join("; ")));
         }
         Ok((tasks_changed, res_changed))
     })();

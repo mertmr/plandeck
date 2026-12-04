@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub(crate) const FIELD_MAP_TASK: [u32; 2] = [50331668, 131092];
 pub(crate) const FIELD_MAP_RES: [u32; 2] = [50331669, 131093];
+pub(crate) const FIELD_MAP_ASSN: [u32; 2] = [50331671, 131095];
 
 // Field identifiers (low 16 bits of the Project field id).
 const F_TASK_UID: u16 = 86;
@@ -24,6 +25,22 @@ const F_TASK_START: u16 = 35;
 const F_TASK_FINISH: u16 = 36;
 const F_TASK_PERCENT: u16 = 32;
 const F_TASK_OUTLINE: u16 = 249;
+const F_TASK_CONSTRAINT_TYPE: u16 = 17;
+const F_TASK_CONSTRAINT_DATE: u16 = 18;
+const F_TASK_PRIORITY: u16 = 25;
+const F_TASK_ACTUAL_START: u16 = 41;
+const F_TASK_ACTUAL_FINISH: u16 = 42;
+const F_TASK_TYPE: u16 = 128;
+const F_TASK_CALENDAR: u16 = 401;
+const F_TASK_DEADLINE: u16 = 437;
+const F_RES_UID: u16 = 27;
+const F_RES_MAX_UNITS: u16 = 4;
+const F_RES_RATE: u16 = 6;
+const F_RES_COST_PER_USE: u16 = 18;
+const F_ASSN_TASK: u16 = 1;
+const F_ASSN_RES: u16 = 2;
+const F_ASSN_UNITS: u16 = 7;
+const F_ASSN_WORK: u16 = 8;
 const F_RES_NAME: u16 = 1;
 const F_RES_INITIALS: u16 = 2;
 const F_RES_GROUP: u16 = 3;
@@ -32,11 +49,17 @@ const F_RES_GROUP: u16 = 3;
 const PROP_CALENDAR_NAME: u32 = 37748750;
 const PROP_CURRENCY_SYMBOL: u32 = 37748752;
 const PROP_MINUTES_PER_DAY: u32 = 37748765;
+const PROP_MINUTES_PER_WEEK: u32 = 37748766;
+const PROP_DAYS_PER_MONTH: u32 = 37753743;
+const PROP_PROJECT_START: u32 = 37748738;
+/// The default working hours (seven 60-byte day blocks) used by base calendar days left at default.
+const PROP_DEFAULT_WEEK: u32 = 37753736;
 const PROP_STATUS_DATE: u32 = 37748805;
 
-// Calendar variable data keys.
+// Calendar variable data keys (Project 2000-2003 keeps the calendar data under key 3).
 const CAL_NAME: u16 = 1;
 const CAL_DATA: u16 = 8;
+const CAL_DATA_9: u16 = 3;
 
 #[derive(Default, Debug)]
 pub(crate) struct FieldMap {
@@ -71,20 +94,38 @@ fn timestamp_at(b: &[u8], o: usize) -> Option<NaiveDateTime> {
     Some(epoch() + Duration::days(d as i64) + Duration::seconds(t as i64 * 6))
 }
 
-/// Working minutes in a day as set in the file ("Hours per day"); durations are stored in
-/// working time, so they are scaled to PlanDeck's 8-hour day to keep the same day counts.
+/// Working minutes in a day as set in the file ("Hours per day").
 pub(crate) fn minutes_per_day(props: &HashMap<u32, Vec<u8>>) -> i64 {
     props.get(&PROP_MINUTES_PER_DAY).and_then(|b| i32_at(b, 0)).map(|m| m as i64).filter(|m| (60..=1440).contains(m)).unwrap_or(DAY_MIN)
 }
 
-/// A stored duration (tenths of a minute) in PlanDeck minutes.
-pub(crate) fn tenths_to_min(tenths: i64, mpd: i64) -> i64 {
-    (tenths as f64 * DAY_MIN as f64 / (mpd as f64 * 10.0)).round() as i64
+/// A stored duration (tenths of a minute) in minutes.
+pub(crate) fn tenths_to_min(tenths: i64) -> i64 {
+    (tenths as f64 / 10.0).round() as i64
 }
 
-/// PlanDeck minutes as a stored duration (tenths of a minute).
-pub(crate) fn min_to_tenths(min: i64, mpd: i64) -> i64 {
-    (min as f64 * mpd as f64 * 10.0 / DAY_MIN as f64).round() as i64
+/// Minutes as a stored duration (tenths of a minute).
+pub(crate) fn min_to_tenths(min: i64) -> i64 {
+    min * 10
+}
+
+fn f64_at(b: &[u8], o: usize) -> Option<f64> {
+    b.get(o..o + 8).map(|s| f64::from_le_bytes(s.try_into().unwrap()))
+}
+
+/// Day number (days since 1983-12-31) as a date.
+fn date_of(v: u16) -> NaiveDate {
+    epoch().date() + Duration::days(v as i64)
+}
+
+/// The Microsoft Project version that saved the file (14 = 2010, 15 = 2013, 16 = 2016 and
+/// later), from the root CompObj stream ("Microsoft.Project 16.0" and the like).
+pub(crate) fn application_version(compobj: &[u8]) -> Option<u32> {
+    let n = i32_at(compobj, 28)? as usize;
+    let s = std::str::from_utf8(compobj.get(32..32 + n)?).ok()?;
+    let rest = &s[s.find("Project")? + 7..];
+    let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '.');
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 pub(crate) fn utf16_string(b: &[u8]) -> String {
@@ -131,6 +172,12 @@ pub(crate) fn parse_field_map(b: &[u8], prefix: u32) -> FieldMap {
         let off = u16_at(b, i + 4).unwrap_or(0xFFFF);
         let vk = b[i + 6] as u16;
         let ft = u32_at(b, i + 12).unwrap_or(0);
+        let category = u16_at(b, i + 20).unwrap_or(0);
+        if category == 0x0B || category == 0x64 {
+            // a yes/no flag kept as a bit of the record's meta data, not in the fixed data
+            i += 28;
+            continue;
+        }
         if off != 0xFFFF {
             if (off as usize) < last {
                 block = block.saturating_add(1);
@@ -193,11 +240,50 @@ fn parse_fixed(meta: &[u8], data: &[u8]) -> Vec<Vec<u8>> {
     fixed_ranges(meta, data).into_iter().map(|(a, b)| data[a..b].to_vec()).collect()
 }
 
+/// FixedData records together with their FixedMeta items (which hold flags such as "deleted").
+fn parse_fixed_with_meta(meta: &[u8], data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fixed_items(meta, data).into_iter().map(|(m, (a, b))| (m, data[a..b].to_vec())).collect()
+}
+
+/// FixedMeta items and the byte range of the FixedData record each describes.
+pub(crate) fn fixed_items(meta: &[u8], data: &[u8]) -> Vec<(Vec<u8>, (usize, usize))> {
+    let Some((isz, offs)) = fixed_layout(meta, data) else { return vec![] };
+    let mut sorted = offs.clone();
+    sorted.sort();
+    sorted.dedup();
+    let mut out = vec![];
+    for (k, &o) in offs.iter().enumerate() {
+        if o >= data.len() {
+            continue;
+        }
+        let next = sorted.iter().copied().find(|&x| x > o).unwrap_or(data.len()).min(data.len());
+        let item = meta.get(16 + k * isz..16 + (k + 1) * isz).unwrap_or(&[]).to_vec();
+        out.push((item, (o, next)));
+    }
+    out
+}
+
 /// Byte ranges of the FixedData records described by FixedMeta.
 pub(crate) fn fixed_ranges(meta: &[u8], data: &[u8]) -> Vec<(usize, usize)> {
     let mut out = vec![];
+    let Some((_, offs)) = fixed_layout(meta, data) else { return out };
+    let mut sorted = offs.clone();
+    sorted.sort();
+    sorted.dedup();
+    for &o in &offs {
+        if o >= data.len() {
+            continue;
+        }
+        let next = sorted.iter().copied().find(|&x| x > o).unwrap_or(data.len()).min(data.len());
+        out.push((o, next));
+    }
+    out
+}
+
+/// FixedMeta item size and the data offset of each item.
+pub(crate) fn fixed_layout(meta: &[u8], data: &[u8]) -> Option<(usize, Vec<usize>)> {
     if meta.len() < 16 || u32_at(meta, 0) != Some(0xFADFADBA) {
-        return out;
+        return None;
     }
     let declared = u32_at(meta, 8).unwrap_or(0) as usize;
     let body = meta.len() - 16;
@@ -238,24 +324,11 @@ pub(crate) fn fixed_ranges(meta: &[u8], data: &[u8]) -> Vec<(usize, usize)> {
         }
         best = found.map(|(_, isz, offs)| (isz, offs));
     }
-    let Some((_, offs)) = best else {
-        return out;
-    };
-    let mut sorted = offs.clone();
-    sorted.sort();
-    sorted.dedup();
-    for &o in &offs {
-        if o >= data.len() {
-            continue;
-        }
-        let next = sorted.iter().copied().find(|&x| x > o).unwrap_or(data.len()).min(data.len());
-        out.push((o, next));
-    }
-    out
+    best
 }
 
 struct Ole {
-    file: cfb::CompoundFile<std::fs::File>,
+    file: cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
 }
 
 impl Ole {
@@ -268,7 +341,14 @@ impl Ole {
 }
 
 pub fn read_mpp(path: &Path) -> Result<Project, String> {
-    let file = cfb::open(path).map_err(|e| format!("This file is not a readable .mpp file ({e})."))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Project".into());
+    read_mpp_bytes(bytes, &stem)
+}
+
+/// Read a .mpp file held in memory; `stem` names the project when the file has no title.
+pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
+    let file = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(|e| format!("This file is not a readable .mpp file ({e})."))?;
     let mut ole = Ole { file };
     let mut dir = None;
     let mut names = vec![];
@@ -293,6 +373,13 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
     let p = |s: &str| format!("/{}/{}", dir, s);
 
     let props = ole.read(&p("Props")).map(|b| parse_props(&b)).unwrap_or_default();
+    // Where some flags live depends on the version that saved the file (13 doesn't exist).
+    let app = ole.read("/\u{1}CompObj").and_then(|b| application_version(&b)).unwrap_or(match dir.trim() {
+        "19" => 9,
+        "112" => 12,
+        _ => 14,
+    });
+    let assn_fm = FIELD_MAP_ASSN.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0F40));
     let task_fm = FIELD_MAP_TASK
         .iter()
         .find_map(|k| props.get(k))
@@ -305,7 +392,6 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         .unwrap_or_default();
 
     let mpd = minutes_per_day(&props);
-    let holidays = read_holidays(&mut ole, &dir, &props);
     let is_old = dir.trim() == "19";
     let fixed_off = |id: u16, d9: usize, d14: usize| -> usize {
         match task_fm.fixed.get(&id) {
@@ -334,10 +420,30 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
     );
     let name_key = if tvar.wide { F_TASK_NAME } else { task_fm.var.get(&F_TASK_NAME).copied().unwrap_or(11) };
     let name_key = pick_text_key(&tvar, name_key);
-    let tfixed = parse_fixed(
-        &ole.read(&p("TBkndTask/FixedMeta")).unwrap_or_default(),
-        &ole.read(&p("TBkndTask/FixedData")).unwrap_or_default(),
-    );
+    let tmeta_raw = ole.read(&p("TBkndTask/FixedMeta")).unwrap_or_default();
+    let tdata_raw = ole.read(&p("TBkndTask/FixedData")).unwrap_or_default();
+    let tfixed: Vec<(Vec<u8>, Vec<u8>, usize)> = fixed_items(&tmeta_raw, &tdata_raw).into_iter().map(|(m, (a, b))| (m, tdata_raw[a..b].to_vec(), a)).collect();
+    // The second meta block (Fixed2Meta) has an item for each FixedMeta item, in the same order;
+    // it holds whether a task is manually scheduled.
+    let tmeta2: HashMap<usize, Vec<u8>> = {
+        let m2 = ole.read(&p("TBkndTask/Fixed2Meta")).unwrap_or_default();
+        let mut out = HashMap::new();
+        if let Some((_, offs)) = fixed_layout(&tmeta_raw, &tdata_raw) {
+            let n = offs.len();
+            if m2.len() > 16 && n > 0 && (m2.len() - 16) % n == 0 {
+                let isz2 = (m2.len() - 16) / n;
+                for (k, &o) in offs.iter().enumerate() {
+                    out.entry(o).or_insert_with(|| m2[16 + k * isz2..16 + (k + 1) * isz2].to_vec());
+                }
+            }
+        }
+        out
+    };
+    let manual_bit: Option<(usize, u8)> = match app {
+        14 => Some((8, 0x08)),
+        15.. => Some((8, 0x80)),
+        _ => None,
+    };
     let need = [off_uid, off_id, off_dur, off_start, off_finish, off_outline].iter().max().copied().unwrap_or(0) + 4;
 
     struct Raw {
@@ -349,12 +455,33 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         dur: i64,
         pct: u8,
         level: u32,
+        constraint: (u16, Option<NaiveDateTime>),
+        priority: Option<u16>,
+        actual: (Option<NaiveDateTime>, Option<NaiveDateTime>),
+        task_type: Option<u16>,
+        calendar: Option<i32>,
+        deadline: Option<NaiveDateTime>,
+        /// (effort driven, ignore resource calendar) where the file's version is known to store them
+        flags: Option<(bool, bool)>,
+        manual: bool,
     }
+    // Optional fields: read only where the file's field map places them in the fixed data.
+    let tf = |id: u16| match task_fm.fixed.get(&id) {
+        Some((0, o)) => Some(*o),
+        _ => None,
+    };
+    let ts = |rec: &[u8], id: u16| tf(id).and_then(|o| timestamp_at(rec, o));
+    let tu16 = |rec: &[u8], id: u16| tf(id).and_then(|o| u16_at(rec, o));
     let mut raws: BTreeMap<u32, Raw> = BTreeMap::new();
     let mut project_title = String::new();
-    for rec in &tfixed {
+    // a file holding only the project summary task is an empty project, not an unreadable one
+    let mut saw_summary = false;
+    for (meta, rec, at) in &tfixed {
         if rec.len() < need {
             continue;
+        }
+        if u32_at(meta, 0).is_some_and(|m| m & 2 != 0) {
+            continue; // deleted
         }
         let uid = i32_at(rec, off_uid).unwrap_or(-1);
         if !(0..10_000_000).contains(&uid) {
@@ -368,6 +495,7 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
             .unwrap_or_default();
         if uid == 0 {
             project_title = name;
+            saw_summary = true;
             continue;
         }
         let start = timestamp_at(rec, off_start);
@@ -379,24 +507,67 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         let level = u16_at(rec, off_outline).unwrap_or(1) as u32;
         let pct = u16_at(rec, off_pct).unwrap_or(0).min(100) as u8;
         let id = i32_at(rec, off_id).unwrap_or(uid);
-        raws.insert(uid as u32, Raw { uid: uid as u32, id, name, start, finish, dur: tenths_to_min(dur_tenths, mpd), pct, level: level.clamp(1, 60) });
+        let ctype = tu16(rec, F_TASK_CONSTRAINT_TYPE).filter(|c| *c <= 7).unwrap_or(0);
+        // Project 2000-2010 keep these flags in bits the 2013+ layout has moved; only those
+        // positions are known for sure.
+        let flags = if app <= 14 && meta.len() > 11 { Some((meta[11] & 0x10 != 0, meta[10] & 0x02 != 0)) } else { None };
+        raws.insert(
+            uid as u32,
+            Raw {
+                uid: uid as u32,
+                id,
+                name,
+                start,
+                finish,
+                dur: tenths_to_min(dur_tenths),
+                pct,
+                level: level.clamp(1, 60),
+                constraint: (ctype, ts(rec, F_TASK_CONSTRAINT_DATE)),
+                priority: tu16(rec, F_TASK_PRIORITY).filter(|v| *v <= 1000),
+                actual: (ts(rec, F_TASK_ACTUAL_START), ts(rec, F_TASK_ACTUAL_FINISH)),
+                task_type: tu16(rec, F_TASK_TYPE).filter(|v| *v <= 2),
+                calendar: tf(F_TASK_CALENDAR).and_then(|o| i32_at(rec, o)).filter(|c| *c > 0),
+                deadline: ts(rec, F_TASK_DEADLINE),
+                flags,
+                manual: manual_bit.zip(tmeta2.get(at)).is_some_and(|((i, mask), m2)| m2.get(i).is_some_and(|b| b & mask != 0)),
+            },
+        );
     }
-    if raws.is_empty() {
+    if raws.is_empty() && !saw_summary {
         return Err("No tasks could be read from this .mpp file. It may be password protected or use an unsupported layout.".into());
     }
     let mut list: Vec<Raw> = raws.into_values().collect();
     list.sort_by_key(|r| (r.id, r.uid));
 
     let min_start = list.iter().filter_map(|r| r.start).min().map(|d| d.date()).unwrap_or_else(|| chrono::Local::now().date_naive());
-    let mut proj = Project::new_blank(min_start);
-    proj.start = min_start;
+    let start = props.get(&PROP_PROJECT_START).and_then(|b| timestamp_at(b, 0)).map(|d| d.date()).unwrap_or(min_start);
+    let mut proj = Project::new_blank(start);
+    proj.start = start;
     proj.name = if project_title.is_empty() {
-        path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Project".into())
+        stem.to_string()
     } else {
         project_title
     };
     proj.source = version.into();
-    proj.holidays = holidays;
+    proj.minutes_per_day = mpd;
+    proj.minutes_per_week = props.get(&PROP_MINUTES_PER_WEEK).and_then(|b| i32_at(b, 0)).map(|m| m as i64).filter(|m| (60..=10080).contains(m)).unwrap_or(mpd * 5);
+    proj.days_per_month = props.get(&PROP_DAYS_PER_MONTH).and_then(|b| u16_at(b, 0)).map(|d| d as i64).filter(|d| (1..=31).contains(d)).unwrap_or(20);
+    let (calendars, cal_owner) = read_calendars(&mut ole, &dir, &props, app);
+    if !calendars.is_empty() {
+        let wanted = props.get(&PROP_CALENDAR_NAME).map(|b| utf16_string(b)).filter(|s| !s.is_empty());
+        let bases: Vec<&WorkCalendar> = calendars.iter().filter(|c| c.is_base()).collect();
+        let pick = wanted
+            .and_then(|w| bases.iter().find(|c| c.name.eq_ignore_ascii_case(&w)))
+            .or_else(|| bases.iter().find(|c| c.name == "Standard"))
+            .or_else(|| bases.first())
+            .map(|c| c.uid);
+        if let Some(uid) = pick {
+            proj.calendar_uid = uid;
+            proj.calendars = calendars;
+        }
+    }
+    let cal_uids: HashSet<u32> = proj.calendars.iter().map(|c| c.uid).collect();
+    let mut file_starts: HashMap<u32, NaiveDateTime> = HashMap::new();
     if let Some(c) = props.get(&PROP_CURRENCY_SYMBOL).map(|b| utf16_string(b)).filter(|c| !c.is_empty() && c.chars().count() <= 5) {
         proj.currency = c;
     }
@@ -405,10 +576,37 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         let mut t = Task::new(r.uid, if r.name.is_empty() { "(unnamed task)" } else { &r.name }, r.dur);
         t.level = r.level;
         t.percent = r.pct;
-        t.constraint = r.start;
+        if let Some(s) = r.start {
+            file_starts.insert(r.uid, s);
+        }
         if r.dur == 0 {
             t.milestone = true;
         }
+        t.constraint_type = ConstraintType::from_ms(r.constraint.0 as i64);
+        t.constraint = if t.constraint_type.needs_date() { r.constraint.1 } else { None };
+        if t.constraint_type.needs_date() && t.constraint.is_none() {
+            t.constraint_type = ConstraintType::Asap;
+        }
+        if let Some(v) = r.priority {
+            t.priority = v as u32;
+        }
+        if let Some(v) = r.task_type {
+            t.task_type = TaskType::from_ms(v as i64);
+        }
+        if let Some((effort, ignore)) = r.flags {
+            t.effort_driven = effort;
+            t.ignore_resource_calendar = ignore;
+        }
+        t.calendar = r.calendar.map(|c| c as u32).filter(|c| cal_uids.contains(c));
+        t.deadline = r.deadline;
+        if r.manual {
+            // a manually scheduled task stays where the file has it
+            t.mode = TaskMode::Manual;
+            t.manual_start = r.start;
+        }
+        // Progress implies an actual start (and 100 % an actual finish), as in Project.
+        t.actual_start = r.actual.0.or(if r.pct > 0 { r.start } else { None });
+        t.actual_finish = r.actual.1.or(if r.pct >= 100 { r.finish } else { None });
         let _ = r.finish;
         proj.tasks.push(t);
     }
@@ -481,7 +679,7 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         let pred = i32_at(rec, 4).unwrap_or(-1);
         let succ = i32_at(rec, 8).unwrap_or(-1);
         let kind = u16_at(rec, 12).unwrap_or(1);
-        let lag = tenths_to_min(i32_at(rec, lag_at).unwrap_or(0) as i64, mpd);
+        let lag = tenths_to_min(i32_at(rec, lag_at).unwrap_or(0) as i64);
         if pred < 1 || succ < 1 || kind > 3 || pred == succ {
             continue;
         }
@@ -521,11 +719,23 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
     let rname_key = rkey(F_RES_NAME, 1);
     let rinit_key = rkey(F_RES_INITIALS, 2);
     let rgroup_key = rkey(F_RES_GROUP, 3);
-    let rfixed = parse_fixed(
+    let rfixed = parse_fixed_with_meta(
         &ole.read(&p("TBkndRsc/FixedMeta")).unwrap_or_default(),
         &ole.read(&p("TBkndRsc/FixedData")).unwrap_or_default(),
     );
-    let mut res_uids_in_fixed: Vec<i32> = rfixed.iter().filter(|r| r.len() >= 8).filter_map(|r| i32_at(r, 0)).filter(|u| *u > 0).collect();
+    let rf = |id: u16| match res_fm.fixed.get(&id) {
+        Some((0, o)) => Some(*o),
+        _ => None,
+    };
+    // The unique ID comes first up to Project 2010; from 2013 the ID comes first.
+    let off_res_uid = rf(F_RES_UID).unwrap_or(if app >= 15 { 4 } else { 0 });
+    let mut res_recs: BTreeMap<i32, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+    for (meta, rec) in &rfixed {
+        if let Some(u) = i32_at(rec, off_res_uid).filter(|u| *u > 0) {
+            res_recs.entry(u).or_insert_with(|| (meta.clone(), rec.clone()));
+        }
+    }
+    let mut res_uids_in_fixed: Vec<i32> = res_recs.keys().copied().collect();
     if res_uids_in_fixed.is_empty() {
         res_uids_in_fixed = rvar.map.keys().copied().filter(|u| *u > 0).collect();
     }
@@ -548,22 +758,61 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
                 r.group = g;
             }
         }
+        if let Some((meta, rec)) = res_recs.get(&uid) {
+            let f = |id: u16| rf(id).and_then(|o| f64_at(rec, o)).filter(|v| v.is_finite() && *v >= 0.0);
+            if let Some(v) = f(F_RES_RATE) {
+                r.rate = v;
+            }
+            if let Some(v) = f(F_RES_MAX_UNITS) {
+                r.max_units = v / 10000.0;
+            }
+            if let Some(v) = f(F_RES_COST_PER_USE) {
+                r.cost_per_use = v / 100.0;
+            }
+            // Work or material: a flag bit whose place moved in Project 2013.
+            let work_bit = if app >= 15 { meta.get(12).map(|b| b & 0x10 != 0) } else { meta.get(9).map(|b| b & 0x02 != 0) };
+            if work_bit == Some(false) {
+                r.kind = ResKind::Material;
+            }
+        }
+        r.calendar = cal_owner.get(&(uid as u32)).copied().filter(|c| cal_uids.contains(c));
         proj.resources.push(r);
     }
     let res_uids: HashSet<u32> = proj.resources.iter().map(|r| r.uid).collect();
+    // Resource calendars carry their resource's name, as in Project. Those left over from
+    // resources that are gone (or the placeholder "unassigned" resource) are dropped, as
+    // Project's own XML export does.
+    let owners: HashMap<u32, String> = proj.resources.iter().filter_map(|r| Some((r.calendar?, r.name.clone()))).collect();
+    let task_cals: HashSet<u32> = proj.tasks.iter().filter_map(|t| t.calendar).collect();
+    proj.calendars.retain(|c| c.is_base() || owners.contains_key(&c.uid) || task_cals.contains(&c.uid));
+    for c in proj.calendars.iter_mut() {
+        if c.name.is_empty() {
+            c.name = owners.get(&c.uid).cloned().unwrap_or_else(|| format!("Calendar {}", c.uid));
+        }
+    }
 
     // --- assignments ---
-    let afixed = parse_fixed(
+    let afixed = parse_fixed_with_meta(
         &ole.read(&p("TBkndAssn/FixedMeta")).unwrap_or_default(),
         &ole.read(&p("TBkndAssn/FixedData")).unwrap_or_default(),
     );
+    let af = |id: u16, dflt: Option<usize>| match assn_fm.as_ref().and_then(|m| m.fixed.get(&id)) {
+        Some((0, o)) => Some(*o),
+        Some(_) => None,
+        None => dflt,
+    };
+    let (off_at, off_ar) = (af(F_ASSN_TASK, Some(4)).unwrap_or(4), af(F_ASSN_RES, Some(8)).unwrap_or(8));
+    let (off_units, off_work) = (af(F_ASSN_UNITS, None), af(F_ASSN_WORK, None));
     let mut seen_assn = HashSet::new();
-    for rec in &afixed {
-        if rec.len() < 100 {
+    for (meta, rec) in &afixed {
+        if rec.len() < 100 && assn_fm.is_none() {
             continue;
         }
-        let tu = i32_at(rec, 4).unwrap_or(-1);
-        let ru = i32_at(rec, 8).unwrap_or(-1);
+        if meta.first().is_some_and(|b| *b != 0) {
+            continue; // deleted
+        }
+        let tu = i32_at(rec, off_at).unwrap_or(-1);
+        let ru = i32_at(rec, off_ar).unwrap_or(-1);
         if tu < 1 || ru < 1 {
             continue;
         }
@@ -572,20 +821,28 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
             continue;
         }
         if let Some(i) = proj.index_of_uid(tu) {
-            proj.tasks[i].resources.push(ru);
+            let dur = proj.tasks[i].duration;
+            let units = off_units.and_then(|o| f64_at(rec, o)).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v / 10000.0).unwrap_or(1.0);
+            let work = off_work.and_then(|o| f64_at(rec, o)).filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v / 1000.0).round() as i64);
+            let work = match (work, proj.res_by_uid(ru).map(|r| r.kind)) {
+                (_, Some(ResKind::Material)) => 0,
+                (Some(w), _) => w,
+                (None, _) => (dur as f64 * units).round() as i64,
+            };
+            proj.tasks[i].assignments.push(Assignment::new(ru, units, work));
         }
     }
 
     proj.next_uid = proj.tasks.iter().map(|t| t.uid).max().unwrap_or(0) + 1;
     proj.next_res_uid = proj.resources.iter().map(|r| r.uid).max().unwrap_or(0) + 1;
-    proj.relax_import_constraints();
+    proj.schedule();
     // Summary tasks are computed from their children.
     for t in proj.tasks.iter_mut() {
         if t.summary {
             t.milestone = false;
         }
     }
-    proj.schedule();
+    proj.keep_file_starts(&file_starts);
     Ok(proj)
 }
 
@@ -752,63 +1009,153 @@ fn field_label(id: u16) -> String {
     task_field_name(id).unwrap_or_else(|| format!("Field {id}"))
 }
 
-/// Non-working days of the project calendar, from its exceptions (holidays). The calendar is
-/// found by the name the project properties give for it.
-fn read_holidays(ole: &mut Ole, dir: &str, props: &HashMap<u32, Vec<u8>>) -> Vec<NaiveDate> {
-    let p = |s: &str| format!("/{}/{}", dir, s);
-    let var = parse_var(&ole.read(&p("TBkndCal/VarMeta")).unwrap_or_default(), &ole.read(&p("TBkndCal/Var2Data")).unwrap_or_default());
-    if !var.wide {
-        return vec![]; // Project 2000-2003 keeps exceptions in another layout
+/// One day block (60 bytes): 1 = use the default (base calendars) or the base calendar
+/// (derived ones); otherwise up to five working periods, start and length in tenths of a minute.
+fn day_block(d: &[u8], o: usize) -> Option<Option<Periods>> {
+    let flag = u16_at(d, o)?;
+    let n = u16_at(d, o + 2)? as usize;
+    if flag == 1 {
+        return Some(None);
     }
-    let mut cals: Vec<(i32, String)> = var
-        .map
-        .iter()
-        .filter(|(_, m)| m.contains_key(&CAL_DATA))
-        .map(|(u, m)| (*u, m.get(&CAL_NAME).map(|b| utf16_string(b)).unwrap_or_default()))
-        .collect();
-    cals.sort();
-    let wanted = props.get(&PROP_CALENDAR_NAME).map(|b| utf16_string(b)).filter(|s| !s.is_empty());
-    let pick = wanted
-        .and_then(|w| cals.iter().find(|(_, n)| n.eq_ignore_ascii_case(&w)))
-        .or_else(|| cals.iter().find(|(_, n)| n == "Standard"))
-        .or_else(|| cals.iter().find(|(_, n)| !n.is_empty() && !n.contains("Project 98")));
-    match pick {
-        Some((uid, _)) => calendar_holidays(&var.map[uid][&CAL_DATA]),
-        None => vec![],
+    let mut periods = vec![];
+    for k in 0..n.min(5) {
+        let start = u16_at(d, o + 8 + 2 * k)? as u32 / 10;
+        let len = u32_at(d, o + 20 + 4 * k)? / 10;
+        let end = (start + len).min(1440);
+        if end > start {
+            periods.push((start as u16, end as u16));
+        }
     }
+    crate::calendar::normalize(&mut periods);
+    Some(Some(periods))
 }
 
-/// Calendar data: seven 60-byte day definitions, then an exception count (at 420) and the
-/// exceptions, each a 92-byte block (first and last day, occurrences, number of working periods,
-/// ..., name length at 88) followed by its name.
-fn calendar_holidays(d: &[u8]) -> Vec<NaiveDate> {
+/// Exception working periods: `count` periods with starts (u16) at `starts` and lengths (u32) at `lens`.
+fn exception_periods(d: &[u8], count: usize, starts: usize, lens: usize) -> Periods {
+    let mut periods = vec![];
+    for k in 0..count.min(5) {
+        let (Some(s), Some(l)) = (u16_at(d, starts + 2 * k), u32_at(d, lens + 4 * k)) else { break };
+        let (s, e) = (s as u32 / 10, (s as u32 / 10 + l / 10).min(1440));
+        if e > s {
+            periods.push((s as u16, e as u16));
+        }
+    }
+    crate::calendar::normalize(&mut periods);
+    periods
+}
+
+/// Exceptions of a Project 2007+ calendar: a count at 420, then 92-byte blocks (first and last
+/// day, occurrences, working periods, recurrence ...) each followed by its name.
+fn exceptions_12(d: &[u8]) -> Vec<CalException> {
     let mut out = vec![];
     let Some(count) = u16_at(d, 420) else { return out };
-    let day = |v: u16| epoch().date() + Duration::days(v as i64);
     let mut off = 424;
     for _ in 0..count {
         let (Some(a), Some(b), Some(name_len)) = (u16_at(d, off), u16_at(d, off + 2), u32_at(d, off + 88)) else { break };
         let occurrences = u16_at(d, off + 4).unwrap_or(0) as i64;
-        let working_periods = u16_at(d, off + 6).unwrap_or(0);
+        let n_periods = u16_at(d, off + 14).unwrap_or(0) as usize;
+        let periods = exception_periods(d, n_periods, off + 20, off + 32);
+        let name = d.get(off + 92..off + 92 + name_len as usize).map(utf16_string).unwrap_or_default();
         off += 92 + (name_len as usize).div_ceil(4) * 4;
-        // Working-time exceptions (periods > 0) can't be shown with PlanDeck's fixed hours.
-        if working_periods != 0 || a < 100 || b < a || b == 0xFFFF {
+        if a < 100 || b < a || b == 0xFFFF {
             continue;
         }
-        let (from, to) = (day(a), day(b));
+        let (from, to) = (date_of(a), date_of(b));
         let span = (to - from).num_days() + 1;
+        let name = if name.is_empty() { "Exception".to_string() } else { name };
         if occurrences == span || (occurrences == 0 && span <= 31) {
-            out.extend((0..span).map(|k| from + Duration::days(k)));
+            out.push(CalException { name, from, to, periods });
         } else if from.month() == to.month() && from.day() == to.day() && (to.year() - from.year() + 1) as i64 == occurrences {
             // the same day every year
-            out.extend((from.year()..=to.year()).filter_map(|y| NaiveDate::from_ymd_opt(y, from.month(), from.day())));
+            for y in from.year()..=to.year() {
+                if let Some(day) = NaiveDate::from_ymd_opt(y, from.month(), from.day()) {
+                    out.push(CalException { name: name.clone(), from: day, to: day, periods: periods.clone() });
+                }
+            }
         }
         // other recurring patterns are left out rather than guessed
     }
-    out.retain(|d| !is_weekend(*d));
-    out.sort();
-    out.dedup();
     out
+}
+
+/// Exceptions of a Project 2000-2003 calendar: a count at 0, then 64-byte blocks after the week.
+fn exceptions_9(d: &[u8]) -> Vec<CalException> {
+    let mut out = vec![];
+    let Some(count) = u16_at(d, 0) else { return out };
+    for k in 0..count as usize {
+        let off = 4 + 7 * 60 + k * 64;
+        let (Some(a), Some(b)) = (u16_at(d, off), u16_at(d, off + 2)) else { break };
+        if a < 100 || b < a || b == 0xFFFF {
+            continue;
+        }
+        let n = u16_at(d, off + 6).unwrap_or(0) as usize;
+        out.push(CalException { name: "Exception".into(), from: date_of(a), to: date_of(b), periods: exception_periods(d, n, off + 12, off + 24) });
+    }
+    out
+}
+
+/// All calendars of the file, and which calendar belongs to which resource.
+fn read_calendars(ole: &mut Ole, dir: &str, props: &HashMap<u32, Vec<u8>>, app: u32) -> (Vec<WorkCalendar>, HashMap<u32, u32>) {
+    let p = |s: &str| format!("/{}/{}", dir, s);
+    let old = dir.trim() == "19";
+    let var = parse_var(&ole.read(&p("TBkndCal/VarMeta")).unwrap_or_default(), &ole.read(&p("TBkndCal/Var2Data")).unwrap_or_default());
+    let recs = parse_fixed(&ole.read(&p("TBkndCal/FixedMeta")).unwrap_or_default(), &ole.read(&p("TBkndCal/FixedData")).unwrap_or_default());
+    // The working hours that base calendar days "at default" use.
+    let mut default_week: [Periods; 7] = std::array::from_fn(|d| if d == 0 || d == 6 { vec![] } else { crate::calendar::standard_day() });
+    if let Some(b) = props.get(&PROP_DEFAULT_WEEK) {
+        let base = if b.len() >= 424 { 4 } else { 0 };
+        for (d, w) in default_week.iter_mut().enumerate() {
+            if let Some(Some(periods)) = day_block(b, base + d * 60) {
+                *w = periods;
+            }
+        }
+    }
+    let mut cals: Vec<WorkCalendar> = vec![];
+    let mut owner = HashMap::new();
+    for rec in &recs {
+        let (Some(a), Some(b), Some(c)) = (i32_at(rec, 0), i32_at(rec, 4), i32_at(rec, 8)) else { continue };
+        let (uid, base, res) = if app >= 15 { (c, a, b) } else { (a, b, c) };
+        if uid <= 0 || cals.iter().any(|x| x.uid == uid as u32) {
+            continue;
+        }
+        let m = var.map.get(&uid);
+        let name = m.and_then(|m| m.get(&CAL_NAME)).map(|b| utf16_string(b)).unwrap_or_default();
+        let data = m.and_then(|m| m.get(if old { &CAL_DATA_9 } else { &CAL_DATA }));
+        let derived = base > 0;
+        let mut cal = WorkCalendar { uid: uid as u32, name, base: if derived { Some(base as u32) } else { None }, week: Default::default(), exceptions: vec![] };
+        let wstart = if old { 4 } else { 0 };
+        for d in 0..7 {
+            let block = data.and_then(|data| day_block(data, wstart + d * 60)).unwrap_or(None);
+            cal.week[d] = match block {
+                Some(periods) => Some(periods),
+                None if derived => None,
+                None => Some(default_week[d].clone()),
+            };
+        }
+        if let Some(data) = data {
+            cal.exceptions = if old { exceptions_9(data) } else { exceptions_12(data) };
+        }
+        if derived && res > 0 {
+            owner.insert(res as u32, uid as u32);
+        }
+        cals.push(cal);
+    }
+    // A calendar based on one that isn't there becomes a base calendar of its own.
+    let base_uids: HashSet<u32> = cals.iter().filter(|c| c.is_base()).map(|c| c.uid).collect();
+    for c in cals.iter_mut() {
+        if c.base.is_some_and(|b| !base_uids.contains(&b)) {
+            c.base = None;
+            for d in 0..7 {
+                if c.week[d].is_none() {
+                    c.week[d] = Some(default_week[d].clone());
+                }
+            }
+        }
+        if c.name.is_empty() && c.is_base() {
+            c.name = format!("Calendar {}", c.uid);
+        }
+    }
+    (cals, owner)
 }
 
 /// If the expected key holds no text, pick the key that most tasks have text for.
