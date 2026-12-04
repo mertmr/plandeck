@@ -264,7 +264,7 @@ impl PlanApp {
             let id = Id::new("plandeck_res_edit");
             let r = ui.put(
                 cell.shrink(1.5),
-                TextEdit::singleline(&mut e.text).id(id).frame(Frame::NONE).font(FontId::proportional(13.0)).margin(vec2(4.0, 3.0)),
+                TextEdit::singleline(&mut e.text).id(id).frame(Frame::NONE).font(FontId::proportional(13.0)).margin(vec2(4.0, 0.0)).vertical_align(Align::Center),
             );
             if !e.focused {
                 r.request_focus();

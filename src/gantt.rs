@@ -4,12 +4,6 @@ use crate::app::*;
 use crate::model::*;
 use egui::*;
 
-
-/// Draw text in the semibold face.
-pub fn bold_text(p: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
-    p.text(pos, align, text, crate::modern::sb(size), color);
-}
-
 /// Left margin of a view (kept blank in the current look).
 pub fn draw_view_strip(ui: &Ui, rect: Rect, _label: &str) {
     let _ = (ui, rect);
@@ -448,7 +442,8 @@ impl PlanApp {
             .id(id)
             .frame(Frame::NONE)
             .font(FontId::proportional(font_size))
-            .margin(vec2(4.0, ((cell.height() - font_size * 1.3) / 2.0 - 1.5).max(2.0)))
+            .margin(vec2(4.0, 0.0))
+            .vertical_align(Align::Center)
             .desired_width(cell.width() - 6.0);
         let r = ui.put(cell.shrink(1.5), te);
         if !e.focused {
@@ -521,6 +516,11 @@ impl PlanApp {
         let n = self.proj.tasks.len();
         let font = FontId::proportional(14.0);
         let lc = pos2(cell.left() + 5.0, cell.center().y);
+        // Left-aligned text, cut with "…" so it never runs into the next column.
+        let text_at = |pos: Pos2, s: &str, font: FontId, col: Color32| {
+            let g = crate::modern::trunc(&p, s, font, col, cell.right() - 2.0 - pos.x);
+            crate::modern::put(&p, pos, g, col);
+        };
         let is_parent = i + 1 < n && self.proj.tasks[i + 1].level > t.level;
         match c {
             Col::Id => {
@@ -569,7 +569,7 @@ impl PlanApp {
                 }
             }
             Col::Wbs => {
-                p.text(lc, Align2::LEFT_CENTER, wbs.get(i).cloned().unwrap_or_default(), font, th().ink);
+                text_at(lc, &wbs.get(i).cloned().unwrap_or_default(), font, th().ink);
             }
             Col::Name => {
                 let indent = (t.level as f32 - 1.0) * 16.0;
@@ -584,28 +584,22 @@ impl PlanApp {
                         p.add(Shape::convex_polygon(vec![pos2(cx - 5.0, cy - 3.0), pos2(cx + 5.0, cy - 3.0), pos2(cx, cy + 3.0)], col, Stroke::NONE));
                     }
                 }
-                if t.summary {
-                    bold_text(&p, pos2(tx, cell.center().y), Align2::LEFT_CENTER, &t.name, 13.0, th().ink);
-                } else {
-                    p.text(pos2(tx, cell.center().y), Align2::LEFT_CENTER, &t.name, font, th().ink);
-                }
+                let f = if t.summary { crate::modern::sb(13.0) } else { font };
+                text_at(pos2(tx, cell.center().y), &t.name, f, th().ink);
             }
             Col::Work => {
                 let s = format!("{} hrs", fmt_num(roll.get(i).map(|r| r.1).unwrap_or(0.0)));
-                p.text(lc, Align2::LEFT_CENTER, s, font, th().ink);
+                text_at(lc, &s, font, th().ink);
             }
             Col::Cost => {
                 let s = money(roll.get(i).map(|r| r.0).unwrap_or(0.0), &self.proj.currency);
-                p.text(pos2(cell.right() - 5.0, cell.center().y), Align2::RIGHT_CENTER, s, font, th().ink);
+                p.text(pos2(cell.right() - 8.0, cell.center().y), Align2::RIGHT_CENTER, s, font, th().ink);
             }
             _ => {
                 let s = self.cell_text(i, c);
                 let col = if c == Col::Slack && t.slack <= 0 && !t.summary { th().danger } else { th().ink };
-                if t.summary {
-                    bold_text(&p, lc, Align2::LEFT_CENTER, &s, 13.0, col);
-                } else {
-                    p.text(lc, Align2::LEFT_CENTER, s, font, col);
-                }
+                let f = if t.summary { crate::modern::sb(13.0) } else { font };
+                text_at(lc, &s, f, col);
             }
         }
     }

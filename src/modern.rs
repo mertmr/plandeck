@@ -15,7 +15,7 @@ pub const SIDEBAR_W: f32 = 236.0;
 pub const SIDEBAR_MIN: f32 = 64.0;
 pub const TOPBAR_H: f32 = 72.0;
 pub const TOOLBAR_H: f32 = 52.0;
-pub const SUMMARY_H: f32 = 100.0;
+pub const SUMMARY_H: f32 = 104.0;
 /// Space between the window edge and the content card.
 pub const PAD: f32 = 16.0;
 pub const CARD_R: f32 = 12.0;
@@ -212,7 +212,8 @@ pub fn button_width(p: &Painter, icon: Option<Icon>, label: &str, h: f32) -> f32
         return h;
     }
     let tw = p.layout_no_wrap(label.to_string(), md(13.5), Color32::WHITE).size().x;
-    tw + if icon.is_some() { 38.0 } else { 24.0 }
+    // 12 px padding on both sides; the icon takes 22 px (15 px glyph and a gap) before the text.
+    tw + if icon.is_some() { 46.0 } else { 24.0 }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -621,9 +622,14 @@ impl PlanApp {
             }
         }
         p.line_segment([pos2(rect.left(), foot), pos2(rect.right() - 1.0, foot)], Stroke::new(1.0, t.line));
-        let dark = th().dark;
+        let mode = self.prefs.theme;
+        let (theme_icon, theme_tip) = match mode {
+            ThemeMode::System => (Icon::Auto, "Theme: match system  (click for light)"),
+            ThemeMode::Light => (Icon::Sun, "Theme: light  (click for dark)"),
+            ThemeMode::Dark => (Icon::Moon, "Theme: dark  (click to match system)"),
+        };
         let mut items: Vec<(&str, Icon, &str)> = vec![
-            ("theme", if dark { Icon::Sun } else { Icon::Moon }, if dark { "Switch to light theme" } else { "Switch to dark theme" }),
+            ("theme", theme_icon, theme_tip),
             ("settings", Icon::Gear, "Settings and display options"),
             ("help", Icon::Help, "Help and keyboard shortcuts"),
         ];
@@ -644,7 +650,11 @@ impl PlanApp {
             let resp = draw_button(ui, r, Id::new(("foot", id)), Btn::Ghost, Some(ic), "", true, false).on_hover_text(tip);
             if resp.clicked() {
                 match id {
-                    "theme" => self.actions.push(Action::SetTheme(if dark { ThemeMode::Light } else { ThemeMode::Dark })),
+                    "theme" => self.actions.push(Action::SetTheme(match mode {
+                        ThemeMode::System => ThemeMode::Light,
+                        ThemeMode::Light => ThemeMode::Dark,
+                        ThemeMode::Dark => ThemeMode::System,
+                    })),
                     "settings" => {
                         let at = if collapsed { pos2(rect.right() + 6.0, r.bottom()) } else { pos2(r.left(), r.top() - 8.0) };
                         self.toggle_menu(Menu::Settings, at);
@@ -786,7 +796,8 @@ impl PlanApp {
             .frame(Frame::NONE)
             .font(rg(13.5))
             .hint_text(RichText::new("Search tasks, people, notes").color(t.ink3))
-            .margin(vec2(2.0, 7.0))
+            .margin(vec2(2.0, 0.0))
+            .vertical_align(Align::Center)
             .desired_width(er.width());
         let r = ui.put(er, te);
         if self.focus_search {
@@ -824,7 +835,7 @@ impl PlanApp {
     pub fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
         let t = th();
         let p = ui.painter().clone();
-        let compact = rect.width() < 1380.0;
+        let mut compact = rect.width() < 1380.0;
         let very_compact = rect.width() < 900.0;
         let (title, ic) = view_title(self.view);
         let mut row = Row { l: rect.left() + PAD + 6.0, r: rect.right() - PAD - 4.0, top: rect.top() + 9.0, h: 34.0 };
@@ -835,6 +846,19 @@ impl PlanApp {
         p.galley(pos2(row.l + 26.0, rect.center().y - g.size().y / 2.0), g, t.ink);
         row.l += 26.0 + gw + 8.0;
         row.divider_left(ui);
+        // In the table views the right-hand tools are only a few toggles: label them whenever
+        // the task tools on the left still keep their labels (see `avail` below).
+        if matches!(self.view, View::Grid | View::TaskSheet | View::Board) {
+            let bw = |ic: Icon, l: &str| button_width(&p, Some(ic), l, row.h) + 4.0;
+            let mut right_full = 0.0;
+            if self.view != View::TaskSheet {
+                right_full += bw(Icon::Sparkle, "Insights");
+            }
+            if self.view != View::Board {
+                right_full += bw(Icon::ChevronDown, "Expand") + bw(Icon::ChevronRight, "Collapse");
+            }
+            compact = row.r - row.l - 8.0 - right_full < 760.0;
+        }
         let lbl = |s: &'static str| if compact { "" } else { s };
         let has_sel = !self.sel.is_empty();
 
@@ -1186,11 +1210,11 @@ impl PlanApp {
                         }
                         Menu::Settings => {
                             heading(ui, "Appearance");
-                            for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System] {
+                            for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
                                 let ic = match mode {
                                     ThemeMode::Light => Icon::Sun,
                                     ThemeMode::Dark => Icon::Moon,
-                                    ThemeMode::System => Icon::Gear,
+                                    ThemeMode::System => Icon::Auto,
                                 };
                                 if menu_item(ui, Some(ic), mode.label(), "", true, theme_mode == mode) {
                                     theme_pick = Some(mode);
@@ -1328,7 +1352,7 @@ impl PlanApp {
             ("Collapse all", "", Icon::ChevronRight, Action::CollapseAll),
             ("Light theme", "", Icon::Sun, Action::SetTheme(ThemeMode::Light)),
             ("Dark theme", "", Icon::Moon, Action::SetTheme(ThemeMode::Dark)),
-            ("Match system theme", "", Icon::Gear, Action::SetTheme(ThemeMode::System)),
+            ("Match system theme", "", Icon::Auto, Action::SetTheme(ThemeMode::System)),
             ("Save", "⌘S", Icon::Save, Action::Save),
             ("Save as…", "⇧⌘S", Icon::Save, Action::SaveAs),
             ("Open project…", "⌘O", Icon::Folder, Action::Open),
@@ -1419,7 +1443,8 @@ impl PlanApp {
                         .frame(Frame::NONE)
                         .font(rg(17.0))
                         .hint_text(RichText::new("Type a command, view or task name…").color(t.ink3))
-                        .margin(vec2(0.0, 8.0))
+                        .margin(vec2(0.0, 0.0))
+                        .vertical_align(Align::Center)
                         .desired_width(er.width()),
                 );
                 if !pal.focused {

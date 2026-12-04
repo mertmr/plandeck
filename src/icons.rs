@@ -52,6 +52,8 @@ pub enum Icon {
     Today,
     Download,
     Sparkle,
+    /// Half-filled circle: follow the system light/dark setting.
+    Auto,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
@@ -144,6 +146,13 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
                 let a = i as f32 / 8.0 * TAU;
                 seg((5.3 * a.cos(), 5.3 * a.sin()), (7.3 * a.cos(), 7.3 * a.sin()));
             }
+        }
+        Icon::Auto => {
+            let r = 6.5 * k;
+            p.circle_stroke(c, r, st);
+            let mut half = arc(c, r, PI * 0.5, PI * 1.5, 24);
+            half.push(pos2(c.x, c.y - r));
+            p.add(Shape::convex_polygon(half, color, Stroke::NONE));
         }
         Icon::Moon => {
             let mut pts = arc(pt(0.0, 0.0), 6.5 * k, -PI * 0.35, PI * 1.35 + 0.0, 24);
