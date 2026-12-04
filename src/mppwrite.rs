@@ -606,3 +606,85 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpp::{read_mpp, read_mpp_bytes};
+    use crate::mppbuild::{build_mpp, Template};
+    use crate::xmlio::tests::{full_project, not_plan_data};
+    use serde_json::Value;
+
+    /// Custom values are a list by column; trailing empty values don't matter.
+    fn trim(v: &Value) -> Value {
+        match v.as_array() {
+            Some(l) if !l.is_empty() && l.iter().all(|x| x.is_string()) => Value::from(l[..l.iter().rposition(|s| s != "").map_or(0, |i| i + 1)].to_vec()),
+            _ => v.clone(),
+        }
+    }
+
+    /// Saving into a .mpp file never drops a change without saying so: each saved field, changed on
+    /// its own, is either written into the file or reported (by `unsupported_changes`, or by
+    /// `write_mpp` refusing to save).
+    #[test]
+    fn every_saved_field_is_written_to_mpp_or_reported() {
+        // the plan has the custom column the fixture has, with a value elsewhere so the column is kept
+        let mut plan = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+        plan.custom_fields = full_project().custom_fields;
+        plan.set_custom_value(plan.tasks.len() - 1, 0, "Site".into());
+        let built = build_mpp(Template::Seed, &plan).unwrap();
+        let dir = std::env::temp_dir().join(format!("plandeck-mppwrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("base.mpp");
+        std::fs::write(&src, &built).unwrap();
+        let base = read_mpp_bytes(built, "base").unwrap();
+        let (b, donor) = (serde_json::to_value(&base).unwrap(), serde_json::to_value(full_project()).unwrap());
+
+        // (field, where it is in the saved form, a different value for it)
+        let mut changes: Vec<(String, String, Value)> = vec![];
+        let leaf = base.tasks.iter().position(|t| !t.summary).unwrap();
+        for (list, ty, i) in [("tasks", "Task", leaf), ("resources", "Resource", 0)] {
+            for (k, v) in b[list][i].as_object().unwrap().iter().filter(|(k, _)| !not_plan_data(ty, k)) {
+                if let Some(new) = donor[list].as_array().unwrap().iter().map(|x| &x[k]).find(|x| trim(x) != trim(v)) {
+                    changes.push((format!("{ty}.{k}"), format!("/{list}/{i}/{k}"), new.clone()));
+                }
+            }
+        }
+        for (k, v) in b.as_object().unwrap().iter().filter(|(k, _)| !not_plan_data("Project", k) && *k != "tasks" && *k != "resources") {
+            if trim(&donor[k]) != trim(v) {
+                changes.push((format!("Project.{k}"), format!("/{k}"), donor[k].clone()));
+            }
+        }
+
+        let mut silent = vec![];
+        for (name, at, new) in changes {
+            let mut j = b.clone();
+            *j.pointer_mut(&at).unwrap() = new;
+            let Ok(mut cur) = serde_json::from_value::<Project>(j) else { continue };
+            cur.schedule();
+            if !unsupported_changes(&base, &cur).is_empty() {
+                continue;
+            }
+            let out = dir.join("out.mpp");
+            // write_mpp also refuses when the file doesn't read back as the plan; that only counts
+            // when the reason names this field, not when the change happened to move some date
+            if let Err(e) = write_mpp(&src, &out, &base, &cur) {
+                let field = name.rsplit('.').next().unwrap().replace('_', " ");
+                if !e.to_lowercase().contains(&field) {
+                    silent.push(format!("{name}: refused for another reason ({e})"));
+                }
+                continue;
+            }
+            let back = serde_json::to_value(read_mpp(&out).unwrap()).unwrap();
+            let want = serde_json::to_value(&cur).unwrap();
+            let (w, g) = (trim(want.pointer(&at).unwrap()), back.pointer(&at).map(trim).unwrap_or(Value::Null));
+            // values that aren't used: the manual start of an automatically scheduled task (here and in
+            // Microsoft Project)
+            let unused = name == "Task.manual_start" && cur.tasks[leaf].mode == TaskMode::Auto;
+            if w != g && !unused {
+                silent.push(format!("{name}: saved {w}, read back {g}"));
+            }
+        }
+        assert!(silent.is_empty(), "a .mpp save drops these changes without reporting them:\n{}", silent.join("\n"));
+    }
+}

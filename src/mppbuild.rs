@@ -1108,6 +1108,15 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         out_tasks.push(r);
     }
     write_table(&mut f, &ttab, &out_tasks, 0x0B40)?;
+    // the names of the custom columns; Project shows a custom field's values under its name
+    if let Some(props) = f.read("TBkndTask/Props") {
+        if let Some(old) = parse_props(&props).get(&TASK_FIELD_NAMES) {
+            let names = p.custom_fields.iter().filter(|c| c.field_id >> 16 == 0x0B40 && !c.name.trim().is_empty()).map(|c| (c.field_id, c.name.trim()));
+            if let Some(new) = with_field_names(old, names) {
+                f.write("TBkndTask/Props", &edit_props(&props, &HashMap::from([(TASK_FIELD_NAMES, new)]), None))?;
+            }
+        }
+    }
 
     // ---------------- calendars (uids and GUIDs are needed by resources) ----------------
     let cal_uid_at = if app >= 15 { 8 } else { 0 };
@@ -1634,6 +1643,54 @@ fn calendar_data(c: &WorkCalendar, derived: bool) -> Vec<u8> {
     d
 }
 
+/// TBkndTask/Props: the names given to custom task fields.
+const TASK_FIELD_NAMES: u32 = 0x0440_0001;
+
+/// The block of custom field names with `names` given to their fields, or None when nothing changes
+/// (or the block isn't one this understands). The block starts with its length less four bytes
+/// (twice) and a count of (field id, offset of the name from byte 4) entries, then the names, each
+/// ending with a zero; what follows it is kept as it is.
+fn with_field_names<'a>(old: &[u8], names: impl Iterator<Item = (u32, &'a str)>) -> Option<Vec<u8>> {
+    let len = u32_at(old, 4)? as usize;
+    let end = (4 + len).min(old.len());
+    let count = u32_at(old, 8)? as usize;
+    let mut fields: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    for k in 0..count {
+        let (id, off) = (u32_at(old, 12 + k * 8)?, u32_at(old, 16 + k * 8)? as usize);
+        let start = 4 + off;
+        let mut stop = start;
+        while stop + 1 < end && !(old[stop] == 0 && old[stop + 1] == 0) {
+            stop += 2;
+        }
+        fields.insert(id, old.get(start..stop)?.to_vec());
+    }
+    let before = fields.clone();
+    for (id, name) in names {
+        fields.insert(id, name.encode_utf16().flat_map(|u| u.to_le_bytes()).collect());
+    }
+    if fields == before {
+        return None;
+    }
+    let first = 8 + 8 * fields.len();
+    let mut head = vec![];
+    let mut text = vec![];
+    for (id, name) in &fields {
+        head.extend(id.to_le_bytes());
+        head.extend(((first + text.len()) as u32).to_le_bytes());
+        text.extend(name);
+        text.extend([0, 0]);
+    }
+    let len = (first + text.len()) as u32;
+    let mut out = vec![];
+    out.extend(len.to_le_bytes());
+    out.extend(len.to_le_bytes());
+    out.extend((fields.len() as u32).to_le_bytes());
+    out.extend(head);
+    out.extend(text);
+    out.extend(&old[end..]);
+    Some(out)
+}
+
 /// Read the built file back and make sure it holds the plan.
 fn check(bytes: &[u8], p: &Project) -> Result<(), String> {
     let back = crate::mpp::read_mpp_bytes(bytes.to_vec(), &p.name).map_err(|e| format!("The new file didn't read back ({e}), so it wasn't saved."))?;
@@ -1717,6 +1774,31 @@ fn check(bytes: &[u8], p: &Project) -> Result<(), String> {
     };
     if cal_sig(&back) != cal_sig(p) {
         problems.push("calendars".into());
+    }
+    // custom columns with a value somewhere, and their values (columns without any aren't kept)
+    let columns = |q: &Project| {
+        let mut v: Vec<(u32, String, Vec<String>)> = q
+            .custom_fields
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.field_id >> 16 == 0x0B40)
+            .map(|(k, c)| {
+                let value = |t: &Task| {
+                    let s = t.custom.get(k).map(|s| s.trim()).unwrap_or("");
+                    match s.trim_end_matches('%').replace(',', ".").parse::<f64>() {
+                        Ok(x) if c.numeric => fmt_custom_number(x),
+                        _ => s.to_string(),
+                    }
+                };
+                (c.field_id, c.name.trim().to_string(), q.tasks.iter().map(value).collect::<Vec<_>>())
+            })
+            .filter(|(_, _, vals)| vals.iter().any(|s| !s.is_empty()))
+            .collect();
+        v.sort();
+        v
+    };
+    if columns(&back) != columns(p) {
+        problems.push("custom columns".into());
     }
     if problems.is_empty() {
         Ok(())
@@ -1836,6 +1918,41 @@ mod tests {
         let out = build_mpp(Template::Seed, &p).unwrap();
         let q = read_mpp_bytes(out, "empty").unwrap();
         assert!(q.tasks.is_empty());
+    }
+
+    #[test]
+    fn custom_columns_are_saved_with_their_names() {
+        let mut p = Project::sample(day());
+        p.custom_fields.push(CustomField { name: "Owner".into(), field: "Text2".into(), field_id: 0x0B40_0000 + 54, numeric: false });
+        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.set_custom_value(leaf, 0, "Ann".into());
+        p.set_custom_value(leaf, 1, "12.5".into());
+        let cols = |q: &Project| q.custom_fields.iter().map(|c| (c.name.clone(), c.field_id, c.numeric)).collect::<Vec<_>>();
+        let first = build_mpp(Template::Seed, &p).unwrap();
+        let q = read_mpp_bytes(first.clone(), "first").unwrap();
+        assert_eq!(cols(&q), cols(&p));
+        assert_eq!(q.tasks[leaf].custom, ["Ann", "12.5"]);
+
+        // saved again from that file, with one column renamed and another added
+        let mut r = q.clone();
+        r.custom_fields[0].name = "Lead".into();
+        r.custom_fields.push(CustomField { name: "Site".into(), field: "Text1".into(), field_id: 0x0B40_0000 + 51, numeric: false });
+        r.set_custom_value(leaf, 2, "Leeds".into());
+        let back = read_mpp_bytes(build_mpp(Template::Original(&first, &q), &r).unwrap(), "second").unwrap();
+        let mut want = cols(&r);
+        want.sort_by_key(|c| c.1);
+        assert_eq!(cols(&back), want);
+    }
+
+    #[test]
+    fn a_custom_column_that_doesnt_read_back_stops_the_save() {
+        let mut p = Project::sample(day());
+        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.set_custom_value(leaf, 0, "not a number".into());
+        let e = build_mpp(Template::Seed, &p).unwrap_err();
+        assert!(e.contains("custom columns"), "{e}");
     }
 
     #[test]
