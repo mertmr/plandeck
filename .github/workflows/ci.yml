@@ -22,5 +22,11 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Same task you run locally. The release tools in mise.toml aren't needed for tests.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install: false
       - name: Test
-        run: cargo test --locked
+        env:
+          MISE_TASK_RUN_AUTO_INSTALL: 'false'
+        run: mise run test

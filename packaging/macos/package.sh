@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # Builds PlanDeck.app from the two release binaries, signs it with a Developer ID certificate,
-# notarizes and staples it, and writes a .zip and a .dmg to dist/.
+# notarizes and staples it, and writes a .zip and a .dmg to dist/. Run through `mise run dist:macos`.
 #
 # Usage: packaging/macos/package.sh <version>    (for example 0.1.0)
 #
-# Environment:
-#   SIGN_IDENTITY          Developer ID Application identity (name or SHA-1) to sign with
-#   SIGN_KEYCHAIN          optional keychain that holds the identity
-#   APPLE_API_KEY_PATH     App Store Connect API key (.p8) used to notarize
-#   APPLE_API_KEY_ID       its key ID
-#   APPLE_API_ISSUER_ID    its issuer ID
+# Environment (all optional):
+#   SIGN_IDENTITY          identity to sign with (default: the Developer ID Application identity in the keychain)
+#   SIGN_KEYCHAIN          keychain that holds the identity
+#   NOTARY_PROFILE         notarytool keychain profile (default: plandeck-notary), see `xcrun notarytool store-credentials`
+#   APPLE_API_KEY_PATH, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
+#                          App Store Connect API key to notarize with instead of the keychain profile (used in CI)
 #   SKIP_NOTARIZE=1        sign only (for a quick local check)
 set -euo pipefail
 
 version="${1:?usage: package.sh <version>}"
-: "${SIGN_IDENTITY:?SIGN_IDENTITY must be set}"
+if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning ${SIGN_KEYCHAIN:+"$SIGN_KEYCHAIN"} \
+    | awk '/Developer ID Application/ {print $2; exit}')"
+  [[ -n "$SIGN_IDENTITY" ]] || { echo "No Developer ID Application certificate in the keychain" >&2; exit 1; }
+fi
+if [[ -n "${APPLE_API_KEY_PATH:-}" ]]; then
+  notary_auth=(--key "$APPLE_API_KEY_PATH" --key-id "${APPLE_API_KEY_ID:?}" --issuer "${APPLE_API_ISSUER_ID:?}")
+else
+  notary_auth=(--keychain-profile "${NOTARY_PROFILE:-plandeck-notary}")
+fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
@@ -40,28 +49,26 @@ codesign --verify --strict --verbose=2 "$app"
 
 notarize() {
   if [[ "${SKIP_NOTARIZE:-}" == 1 ]]; then echo "Skipping notarization of $1"; return; fi
-  : "${APPLE_API_KEY_PATH:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER_ID:?}"
   local out id status
-  out="$(xcrun notarytool submit "$1" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" \
-    --issuer "$APPLE_API_ISSUER_ID" --wait --timeout 4h --output-format json)"
+  echo "Notarizing $1 (Apple usually takes a few minutes)"
+  out="$(xcrun notarytool submit "$1" "${notary_auth[@]}" --wait --timeout 4h --output-format json)"
   echo "$out"
   id="$(plutil -extract id raw - <<<"$out")"
   status="$(plutil -extract status raw - <<<"$out")"
   if [[ "$status" != "Accepted" ]]; then
-    xcrun notarytool log "$id" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" \
-      --issuer "$APPLE_API_ISSUER_ID" || true
+    xcrun notarytool log "$id" "${notary_auth[@]}" || true
     echo "Notarization of $1 failed: $status" >&2
     exit 1
   fi
 }
 
 # Notarize the app (submitted as a zip), then staple the ticket so it opens offline too.
-ditto -c -k --keepParent "$app" "$dist/notarize.zip"
+ditto -c -k --norsrc --noextattr --keepParent "$app" "$dist/notarize.zip"
 notarize "$dist/notarize.zip"
 rm "$dist/notarize.zip"
 [[ "${SKIP_NOTARIZE:-}" == 1 ]] || xcrun stapler staple "$app"
 
-ditto -c -k --keepParent "$app" "$zip"
+ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip"
 
 # Disk image with an Applications shortcut to drag the app onto.
 mkdir -p "$dist/dmg"

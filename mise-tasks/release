@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#MISE description="Build every platform and publish the GitHub release for the version in Cargo.toml"
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+tag="v$version"
+die() { echo "release: $*" >&2; exit 1; }
+
+[[ -z "$(git status --porcelain)" ]] || die "commit or stash your changes first"
+git fetch -q origin main
+git merge-base --is-ancestor HEAD origin/main || die "push this commit to main first"
+if gh release view "$tag" >/dev/null 2>&1; then
+  die "release $tag already exists; bump the version in Cargo.toml"
+fi
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  [[ "$(git rev-parse "$tag^{commit}")" == "$(git rev-parse HEAD)" ]] || die "tag $tag points at another commit"
+fi
+
+mise run dist
+
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -a "$tag" -m "PlanDeck $version"
+git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null || git push origin "$tag"
+
+sed "s/__VERSION__/$tag/g" packaging/release-notes.md > dist/release-notes.md
+gh release create "$tag" dist/PlanDeck-"$tag"-* dist/SHA256SUMS.txt \
+  --verify-tag --title "PlanDeck $tag" --notes-file dist/release-notes.md

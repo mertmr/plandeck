@@ -1,68 +1,35 @@
 name: Release
 
-# Push a tag like v0.1.0 to build PlanDeck for Windows, macOS and Linux and
-# publish the downloads as a GitHub release.
-on:
-  push:
-    tags: ['v*']
+# Releases are normally made on a Mac with `mise run release` (see README). This workflow runs the
+# same task on a GitHub macOS runner, as a fallback. Start it on a tag:
+#   git tag v0.2.0 && git push origin v0.2.0
+#   gh workflow run release.yml --ref v0.2.0
+on: workflow_dispatch
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Build
-        # Static C runtime, so the .exe runs without installing the Visual C++ redistributable.
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked
-      - name: Package
-        shell: pwsh
-        run: |
-          $v = "${{ github.ref_name }}"
-          New-Item -ItemType Directory -Force dist/PlanDeck | Out-Null
-          Copy-Item target/release/plandeck.exe dist/PlanDeck/PlanDeck.exe
-          Copy-Item CREDITS.md, assets/fonts/OFL.txt dist/PlanDeck/
-          Compress-Archive -Path dist/PlanDeck -DestinationPath "dist/PlanDeck-$v-windows-x64.zip"
-          Copy-Item target/release/plandeck.exe "dist/PlanDeck-$v-windows-x64.exe"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: windows
-          path: |
-            dist/*.zip
-            dist/*.exe
-
-  macos:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     # Signing secrets live in the "release" environment, which only v* tags can use.
     environment: release
     # Apple usually notarizes in minutes, but can take hours.
     timeout-minutes: 300
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build (Apple silicon and Intel)
-        run: |
-          cargo build --release --locked --target aarch64-apple-darwin
-          cargo build --release --locked --target x86_64-apple-darwin
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          # No tool cache in a job that publishes: a cache could carry files into the release.
+          cache: false
       - name: Load signing certificate and notarization key
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
@@ -73,92 +40,27 @@ jobs:
           kc="$RUNNER_TEMP/signing.keychain-db"
           kc_pass="$(openssl rand -hex 24)"
           security create-keychain -p "$kc_pass" "$kc"
-          security set-keychain-settings -lut 3600 "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
           security unlock-keychain -p "$kc_pass" "$kc"
           printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -f pkcs12 -T /usr/bin/codesign
           rm "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          identity="$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ {print $2; exit}')"
-          test -n "$identity"
           printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
           chmod 600 "$RUNNER_TEMP/notary.p8"
           {
-            echo "SIGN_IDENTITY=$identity"
             echo "SIGN_KEYCHAIN=$kc"
             echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/notary.p8"
           } >> "$GITHUB_ENV"
-      - name: Package, sign and notarize
+      - name: Build, sign, notarize and publish
         env:
+          GH_TOKEN: ${{ github.token }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: packaging/macos/package.sh "${GITHUB_REF_NAME#v}"
+        run: mise run release
       - name: Remove signing material
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: macos
-          path: |
-            dist/*.zip
-            dist/*.dmg
-
-  linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Build
-        run: cargo build --release --locked
-      - name: Package
-        run: |
-          set -euo pipefail
-          v="${GITHUB_REF_NAME}"
-          mkdir -p dist/PlanDeck
-          cp target/release/plandeck CREDITS.md assets/fonts/OFL.txt dist/PlanDeck/
-          tar -C dist -czf "dist/PlanDeck-$v-linux-x64.tar.gz" PlanDeck
-      - uses: actions/upload-artifact@v7
-        with:
-          name: linux
-          path: dist/*.tar.gz
-
-  publish:
-    needs: [windows, macos, linux]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "PlanDeck $GITHUB_REF_NAME" \
-            --notes-file - <<'NOTES'
-          ## Downloads
-
-          | System | File |
-          |---|---|
-          | Windows 10/11 (64-bit) | `PlanDeck-…-windows-x64.zip`, or the single `.exe` |
-          | macOS 11+ (Apple silicon and Intel) | `PlanDeck-…-macos-universal.dmg` (or `.zip`) |
-          | Linux (x86-64) | `PlanDeck-…-linux-x64.tar.gz` |
-
-          The macOS app is signed and notarized by Apple: open the `.dmg` and drag PlanDeck to Applications.
-
-          The Windows build isn't code-signed yet: if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
-
-          Check a download against `SHA256SUMS.txt` if you want to be sure it wasn't altered.
-          NOTES
