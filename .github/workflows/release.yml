@@ -16,7 +16,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Rust
@@ -35,7 +35,7 @@ jobs:
           Copy-Item CREDITS.md, assets/fonts/OFL.txt dist/PlanDeck/
           Compress-Archive -Path dist/PlanDeck -DestinationPath "dist/PlanDeck-$v-windows-x64.zip"
           Copy-Item target/release/plandeck.exe "dist/PlanDeck-$v-windows-x64.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
@@ -47,7 +47,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Rust
@@ -74,7 +74,7 @@ jobs:
           codesign --force --deep --sign - "$app"
           (cd dist && ditto -c -k --keepParent PlanDeck.app "PlanDeck-$v-macos-universal.zip")
           hdiutil create -volname PlanDeck -srcfolder "$app" -ov -format UDZO "dist/PlanDeck-$v-macos-universal.dmg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: |
@@ -84,7 +84,7 @@ jobs:
   linux:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Rust
@@ -98,7 +98,7 @@ jobs:
           mkdir -p dist/PlanDeck
           cp target/release/plandeck CREDITS.md assets/fonts/OFL.txt dist/PlanDeck/
           tar -C dist -czf "dist/PlanDeck-$v-linux-x64.tar.gz" PlanDeck
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist/*.tar.gz
@@ -109,7 +109,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
