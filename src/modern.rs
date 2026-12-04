@@ -26,13 +26,13 @@ pub const PAGE_H: f32 = 92.0;
 
 pub fn install_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
-    f.font_data.insert("selawik".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/selawk.ttf"))));
-    f.font_data.insert("selawik-sb".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/selawksb.ttf"))));
+    f.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).tweak(FontTweak { scale: 0.94, ..Default::default() })));
+    f.font_data.insert("inter-sb".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")).tweak(FontTweak { scale: 0.94, ..Default::default() })));
     let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut prop = vec!["selawik".to_string()];
+    let mut prop = vec!["inter".to_string()];
     prop.extend(rest.iter().cloned());
     f.families.insert(FontFamily::Proportional, prop);
-    let mut semi = vec!["selawik-sb".to_string()];
+    let mut semi = vec!["inter-sb".to_string()];
     semi.extend(rest);
     f.families.insert(FontFamily::Name("semibold".into()), semi);
     ctx.set_fonts(f);
