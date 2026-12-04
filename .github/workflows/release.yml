@@ -44,6 +44,10 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    # Signing secrets live in the "release" environment, which only v* tags can use.
+    environment: release
+    # Apple usually notarizes in minutes, but can take hours.
+    timeout-minutes: 300
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
@@ -59,21 +63,42 @@ jobs:
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-      - name: Package
+      - name: Load signing certificate and notarization key
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           set -euo pipefail
-          v="${GITHUB_REF_NAME}"
-          app="dist/PlanDeck.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          lipo -create -output "$app/Contents/MacOS/plandeck" \
-            target/aarch64-apple-darwin/release/plandeck \
-            target/x86_64-apple-darwin/release/plandeck
-          sed "s/__VERSION__/${v#v}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-          cp CREDITS.md assets/fonts/OFL.txt "$app/Contents/Resources/"
-          # Ad-hoc signature: required for Apple silicon. The app isn't notarized.
-          codesign --force --deep --sign - "$app"
-          (cd dist && ditto -c -k --keepParent PlanDeck.app "PlanDeck-$v-macos-universal.zip")
-          hdiutil create -volname PlanDeck -srcfolder "$app" -ov -format UDZO "dist/PlanDeck-$v-macos-universal.dmg"
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "$kc" | awk '/Developer ID Application/ {print $2; exit}')"
+          test -n "$identity"
+          printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          chmod 600 "$RUNNER_TEMP/notary.p8"
+          {
+            echo "SIGN_IDENTITY=$identity"
+            echo "SIGN_KEYCHAIN=$kc"
+            echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/notary.p8"
+          } >> "$GITHUB_ENV"
+      - name: Package, sign and notarize
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: packaging/macos/package.sh "${GITHUB_REF_NAME#v}"
+      - name: Remove signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/cert.p12"
       - uses: actions/upload-artifact@v7
         with:
           name: macos
@@ -131,12 +156,9 @@ jobs:
           | macOS 11+ (Apple silicon and Intel) | `PlanDeck-…-macos-universal.dmg` (or `.zip`) |
           | Linux (x86-64) | `PlanDeck-…-linux-x64.tar.gz` |
 
-          The builds aren't code-signed by a paid certificate yet, so the first launch needs one extra step:
+          The macOS app is signed and notarized by Apple: open the `.dmg` and drag PlanDeck to Applications.
 
-          - **Windows:** if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
-          - **macOS:** PlanDeck isn't notarized by Apple yet, so macOS refuses to open the download ("This Mac could not verify the app").
-            After downloading, run `xattr -d com.apple.quarantine ~/Downloads/PlanDeck-*-macos-universal.dmg` once in Terminal,
-            then open the `.dmg` and drag PlanDeck to Applications.
+          The Windows build isn't code-signed yet: if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
 
           Check a download against `SHA256SUMS.txt` if you want to be sure it wasn't altered.
           NOTES

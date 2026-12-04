@@ -23,18 +23,11 @@ Get the latest build from the [Releases](../../releases/latest) page:
 | macOS 11+ (Apple silicon and Intel) | `PlanDeck-<version>-macos-universal.dmg` |
 | Linux (x86-64) | `PlanDeck-<version>-linux-x64.tar.gz` |
 
-The builds aren't signed with a paid certificate yet, so the first launch needs one extra step:
+The macOS app is signed with a Developer ID and notarized by Apple, so it opens like any other app: open the
+`.dmg` and drag PlanDeck to Applications.
 
-- **Windows:** if SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
-- **macOS:** PlanDeck isn't notarized by Apple yet, so macOS refuses to open the download ("This Mac could not
-  verify the app"). After downloading, run this once in Terminal, then open the `.dmg` and drag PlanDeck to
-  Applications:
-
-  ```sh
-  xattr -d com.apple.quarantine ~/Downloads/PlanDeck-*-macos-universal.dmg
-  ```
-
-  If you already copied the app to Applications, run `xattr -dr com.apple.quarantine /Applications/PlanDeck.app`.
+The Windows build isn't code-signed yet: if SmartScreen says "Windows protected your PC", click
+**More info → Run anyway**.
 
 ## Build from source
 
@@ -55,8 +48,18 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The [Release workflow](.github/workflows/release.yml) builds Windows, macOS (universal) and Linux packages and
-publishes them, with SHA-256 checksums, as a GitHub release.
+The [Release workflow](.github/workflows/release.yml) builds Windows, macOS (universal) and Linux packages,
+signs and notarizes the macOS app and disk image, and publishes everything, with SHA-256 checksums, as a GitHub
+release. The signing certificate and the App Store Connect API key used for notarization are secrets in the
+repository's `release` environment, which only `v*` tags can use:
+
+| Secret | Contents |
+|---|---|
+| `MACOS_CERT_P12_BASE64` | Developer ID Application certificate and private key, as a base64-encoded `.p12` |
+| `MACOS_CERT_PASSWORD` | Password of that `.p12` |
+| `APPLE_API_KEY_P8` | App Store Connect API key (`.p8` contents) |
+| `APPLE_API_KEY_ID` | Its key ID |
+| `APPLE_API_ISSUER_ID` | Its issuer ID |
 
 ## Credits
 
