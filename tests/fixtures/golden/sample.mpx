@@ -1,0 +1,82 @@
+MPX,Microsoft Project for Windows,4.0,ANSI
+10,$,1,2,",",.
+11,2,0,1,8.00,40.00,$0.00/h,$0.00/h,1,1
+12,1,0,480,/,:,am,pm,20,20
+20,Standard,0,1,1,1,1,1,0
+25,1
+25,2,08:00 am,12:00 pm,01:00 pm,05:00 pm
+25,3,08:00 am,12:00 pm,01:00 pm,05:00 pm
+25,4,08:00 am,12:00 pm,01:00 pm,05:00 pm
+25,5,08:00 am,12:00 pm,01:00 pm,05:00 pm
+25,6,08:00 am,12:00 pm,01:00 pm,05:00 pm
+25,7
+30,Office Relocation,,Project Manager,Standard,16/11/2026,22/12/2026,0
+40,Name,Initials,Group,ID,Max Units,Standard Rate,Cost Per Use,Unique ID
+41,1,2,3,40,41,42,44,49
+50,Alex Morgan,AM,Management,1,1,$65.00/h,$0.00,1
+50,Sam Rivera,SR,Facilities,2,1,$45.00/h,$0.00,2
+50,Jordan Lee,JL,IT,3,1,$55.00/h,$0.00,3
+50,Taylor Kim,TK,IT,4,1,$50.00/h,$0.00,4
+50,Moving Crew,MC,Vendors,5,1,$80.00/h,$0.00,5
+60,Name,WBS,Outline Level,Work,Cost,Duration,Baseline Duration,Actual Duration,Remaining Duration,% Complete,Start,Finish,Baseline Start,Baseline Finish,Actual Start,Actual Finish,Predecessors,Fixed,Milestone,Critical,ID,Constraint Type,Priority,Unique ID,Outline Number,Summary
+61,1,2,3,20,30,40,41,42,43,44,50,51,56,57,58,59,70,80,81,82,90,91,95,98,99,120
+70,Office Relocation,0,0,456h,$25760.00,27d,,,,,16/11/2026,22/12/2026,,,,,,No,No,,0,As Soon As Possible,Medium,0,0,Yes
+70,Planning,1,1,104h,$5960.00,8d,8d,,,100%,16/11/2026,25/11/2026,16/11/2026,25/11/2026,,,,Yes,No,No,1,As Soon As Possible,Medium,1,1,Yes
+70,Define requirements,1.1,2,24h,$1560.00,3d,3d,3d,0d,100%,16/11/2026,18/11/2026,16/11/2026,18/11/2026,16/11/2026,18/11/2026,,No,No,No,2,As Soon As Possible,Medium,2,1.1,No
+75,1,1,24h,,24h,,$1560.00,,,16/11/2026,18/11/2026,,1
+76,,0,0,NA,NA
+70,Select new location,1.2,2,80h,$4400.00,5d,5d,5d,0d,100%,19/11/2026,25/11/2026,19/11/2026,25/11/2026,19/11/2026,25/11/2026,2,No,No,No,3,As Soon As Possible,Medium,3,1.2,No
+75,1,1,40h,,40h,,$2600.00,,,19/11/2026,25/11/2026,,1
+76,,0,0,NA,NA
+75,2,1,40h,,40h,,$1800.00,,,19/11/2026,25/11/2026,,2
+76,,0,0,NA,NA
+70,Sign lease,1.3,2,0h,$0.00,0d,0d,0d,0d,100%,25/11/2026,25/11/2026,25/11/2026,25/11/2026,25/11/2026,25/11/2026,3,No,Yes,No,4,As Soon As Possible,Medium,4,1.3,No
+75,1,1,0h,,0h,,$0.00,,,25/11/2026,25/11/2026,,1
+76,,0,0,NA,NA
+70,Preparation,2,1,136h,$7160.00,8d,7d,,,36%,26/11/2026,07/12/2026,26/11/2026,04/12/2026,,,,Yes,No,Yes,5,As Soon As Possible,Medium,5,2,Yes
+70,Floor plan and seating,2.1,2,32h,$1440.00,4d,4d,2.4d,1.6d,60%,26/11/2026,01/12/2026,26/11/2026,01/12/2026,26/11/2026,,4,No,No,No,6,As Soon As Possible,Medium,6,2.1,No
+71,Confirm seating with each team lead before ordering furniture.
+75,2,1,32h,,19.2h,,$1440.00,,,26/11/2026,01/12/2026,,2
+76,,0,0,NA,NA
+70,Order furniture,2.2,2,16h,$720.00,2d,2d,0.4d,1.6d,20%,30/11/2026,01/12/2026,30/11/2026,01/12/2026,30/11/2026,,6SS+2d,No,No,No,7,As Soon As Possible,Medium,7,2.2,No
+75,2,1,16h,,3.2h,,$720.00,,,30/11/2026,01/12/2026,,2
+76,,0,0,NA,NA
+70,Network design,2.3,2,48h,$2640.00,6d,5d,2.4d,3.6d,40%,26/11/2026,03/12/2026,26/11/2026,02/12/2026,26/11/2026,,4,No,No,Yes,8,As Soon As Possible,Medium,8,2.3,No
+75,3,1,48h,,19.2h,,$2640.00,,,26/11/2026,03/12/2026,,3
+76,,0,0,NA,NA
+70,Order network equipment,2.4,2,16h,$800.00,2d,2d,0d,2d,0%,04/12/2026,07/12/2026,03/12/2026,04/12/2026,,,8,No,No,Yes,9,As Soon As Possible,Medium,9,2.4,No
+75,4,1,16h,,0h,,$800.00,,,04/12/2026,07/12/2026,,4
+76,,0,0,NA,NA
+70,Hire moving company,2.5,2,24h,$1560.00,3d,3d,0.9d,2.1d,30%,27/11/2026,01/12/2026,27/11/2026,01/12/2026,27/11/2026,,4FS+1d,No,No,No,10,As Soon As Possible,Medium,10,2.5,No
+75,1,1,24h,,7.2h,,$1560.00,,,27/11/2026,01/12/2026,,1
+76,,0,0,NA,NA
+70,Moving,3,1,144h,$8920.00,12d,11d,,,0%,02/12/2026,17/12/2026,02/12/2026,16/12/2026,,,,Yes,No,Yes,11,As Soon As Possible,Medium,11,3,Yes
+70,Install network and phones,3.1,2,64h,$3360.00,4d,4d,0d,4d,0%,10/12/2026,15/12/2026,09/12/2026,14/12/2026,,,9FS+2d,No,No,Yes,12,As Soon As Possible,Medium,12,3.1,No
+75,3,1,32h,,0h,,$1760.00,,,10/12/2026,15/12/2026,,3
+76,,0,0,NA,NA
+75,4,1,32h,,0h,,$1600.00,,,10/12/2026,15/12/2026,,4
+76,,0,0,NA,NA
+70,Furniture delivery,3.2,2,16h,$1280.00,2d,2d,0d,2d,0%,09/12/2026,10/12/2026,09/12/2026,10/12/2026,,,7FS+5d,No,No,No,13,As Soon As Possible,Medium,13,3.2,No
+75,5,1,16h,,0h,,$1280.00,,,09/12/2026,10/12/2026,,5
+76,,0,0,NA,NA
+70,Pack offices,3.3,2,48h,$3000.00,3d,3d,0d,3d,0%,02/12/2026,04/12/2026,02/12/2026,04/12/2026,,,10,No,No,No,14,As Soon As Possible,Medium,14,3.3,No
+75,2,1,24h,,0h,,$1080.00,,,02/12/2026,04/12/2026,,2
+76,,0,0,NA,NA
+75,5,1,24h,,0h,,$1920.00,,,02/12/2026,04/12/2026,,5
+76,,0,0,NA,NA
+70,Moving weekend,3.4,2,16h,$1280.00,2d,2d,0d,2d,0%,16/12/2026,17/12/2026,15/12/2026,16/12/2026,,,"12,13,14",No,No,Yes,15,As Soon As Possible,Medium,15,3.4,No
+75,5,1,16h,,0h,,$1280.00,,,16/12/2026,17/12/2026,,5
+76,,0,0,NA,NA
+70,Wrap-up,4,1,72h,$3720.00,3d,3d,,,0%,18/12/2026,22/12/2026,17/12/2026,21/12/2026,,,,Yes,No,Yes,16,As Soon As Possible,Medium,16,4,Yes
+70,Unpack and set up desks,4.1,2,48h,$2400.00,3d,3d,0d,3d,0%,18/12/2026,22/12/2026,17/12/2026,21/12/2026,,,15,No,No,Yes,17,As Soon As Possible,Medium,17,4.1,No
+75,2,1,24h,,0h,,$1080.00,,,18/12/2026,22/12/2026,,2
+76,,0,0,NA,NA
+75,3,1,24h,,0h,,$1320.00,,,18/12/2026,22/12/2026,,3
+76,,0,0,NA,NA
+70,Post-move IT check,4.2,2,16h,$800.00,2d,2d,0d,2d,0%,21/12/2026,22/12/2026,18/12/2026,21/12/2026,,,17SS+1d,No,No,Yes,18,As Soon As Possible,Medium,18,4.2,No
+75,4,1,16h,,0h,,$800.00,,,21/12/2026,22/12/2026,,4
+76,,0,0,NA,NA
+70,Return old keys,4.3,2,8h,$520.00,1d,1d,0d,1d,0%,18/12/2026,18/12/2026,17/12/2026,17/12/2026,,,15,No,No,No,19,As Soon As Possible,Medium,19,4.3,No
+75,1,1,8h,,0h,,$520.00,,,18/12/2026,18/12/2026,,1
+76,,0,0,NA,NA
+70,Move complete,4.4,2,0h,$0.00,0d,0d,0d,0d,0%,22/12/2026,22/12/2026,21/12/2026,21/12/2026,,,"17,18,19",No,Yes,Yes,20,As Soon As Possible,Medium,20,4.4,No

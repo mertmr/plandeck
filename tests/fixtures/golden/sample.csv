@@ -1,0 +1,21 @@
+ID,WBS,Task Name,Duration,Start,Finish,Predecessors,Resource Names,% Complete,Cost
+1,"1","Planning","8 days",2026-11-16 08:00,2026-11-25 17:00,"","",100%,5960.00
+2,"1.1","  Define requirements","3 days",2026-11-16 08:00,2026-11-18 17:00,"","Alex Morgan",100%,1560.00
+3,"1.2","  Select new location","5 days",2026-11-19 08:00,2026-11-25 17:00,"2","Alex Morgan, Sam Rivera",100%,4400.00
+4,"1.3","  Sign lease","0 days",2026-11-25 17:00,2026-11-25 17:00,"3","Alex Morgan",100%,0.00
+5,"2","Preparation","8 days",2026-11-26 08:00,2026-12-07 17:00,"","",36%,7160.00
+6,"2.1","  Floor plan and seating","4 days",2026-11-26 08:00,2026-12-01 17:00,"4","Sam Rivera",60%,1440.00
+7,"2.2","  Order furniture","2 days",2026-11-30 08:00,2026-12-01 17:00,"6SS+2 days","Sam Rivera",20%,720.00
+8,"2.3","  Network design","6 days",2026-11-26 08:00,2026-12-03 17:00,"4","Jordan Lee",40%,2640.00
+9,"2.4","  Order network equipment","2 days",2026-12-04 08:00,2026-12-07 17:00,"8","Taylor Kim",0%,800.00
+10,"2.5","  Hire moving company","3 days",2026-11-27 08:00,2026-12-01 17:00,"4FS+1 day","Alex Morgan",30%,1560.00
+11,"3","Moving","12 days",2026-12-02 08:00,2026-12-17 17:00,"","",0%,8920.00
+12,"3.1","  Install network and phones","4 days",2026-12-10 08:00,2026-12-15 17:00,"9FS+2 days","Jordan Lee, Taylor Kim",0%,3360.00
+13,"3.2","  Furniture delivery","2 days",2026-12-09 08:00,2026-12-10 17:00,"7FS+1 wk","Moving Crew",0%,1280.00
+14,"3.3","  Pack offices","3 days",2026-12-02 08:00,2026-12-04 17:00,"10","Sam Rivera, Moving Crew",0%,3000.00
+15,"3.4","  Moving weekend","2 days",2026-12-16 08:00,2026-12-17 17:00,"12,13,14","Moving Crew",0%,1280.00
+16,"4","Wrap-up","3 days",2026-12-18 08:00,2026-12-22 17:00,"","",0%,3720.00
+17,"4.1","  Unpack and set up desks","3 days",2026-12-18 08:00,2026-12-22 17:00,"15","Sam Rivera, Jordan Lee",0%,2400.00
+18,"4.2","  Post-move IT check","2 days",2026-12-21 08:00,2026-12-22 17:00,"17SS+1 day","Taylor Kim",0%,800.00
+19,"4.3","  Return old keys","1 day",2026-12-18 08:00,2026-12-18 17:00,"15","Alex Morgan",0%,520.00
+20,"4.4","  Move complete","0 days",2026-12-22 17:00,2026-12-22 17:00,"17,18,19","",0%,-0.00

@@ -11,6 +11,8 @@
 
 - `assets/new-project.mpp`, the empty project that new `.mpp` files start from, is made from Project 2010
   sample files in the test data of [MPXJ](https://github.com/joniles/mpxj) (GNU LGPL 2.1).
+- `src/mspdi_elements.txt`, the element names of Microsoft Project's XML schema that a test checks exports
+  against, is taken from MPXJ's encoding of that schema.
 
 ## Libraries
 

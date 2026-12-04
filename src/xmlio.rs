@@ -905,7 +905,7 @@ pub fn write_csv(p: &Project) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -1049,6 +1049,156 @@ mod tests {
         for (a, b) in p.tasks.iter().zip(&back.tasks) {
             assert_eq!((a.start, a.finish, a.percent), (b.start, b.finish, b.percent), "{}", a.name);
             assert_eq!(a.constraint_kind(), b.constraint_kind(), "{}", a.name);
+        }
+    }
+
+    /// Saved keys that are bookkeeping or view settings, or that are compared in another form.
+    pub(crate) const NOT_PLAN_DATA: [(&str, &str); 10] = [
+        ("Project.source", "where the file came from, set on load"),
+        ("Project.next_uid", "id counter, recomputed from the tasks"),
+        ("Project.next_res_uid", "id counter, recomputed from the resources"),
+        ("Project.holidays", "legacy, moved into the project calendar on load"),
+        ("Project.grid_order", "column layout, a view setting"),
+        ("Project.grid_hidden", "column layout, a view setting"),
+        ("Task.collapsed", "outline display state, a view setting"),
+        ("Task.constraint_type", "compared as constraint_kind(): a dated type without a date is ASAP"),
+        ("Task.constraint", "compared with constraint_kind(): ASAP and ALAP have no date"),
+        ("Task.milestone", "compared as is_milestone(): a zero duration is a milestone too"),
+    ];
+
+    pub(crate) fn not_plan_data(ty: &str, key: &str) -> bool {
+        NOT_PLAN_DATA.iter().any(|(f, _)| *f == format!("{ty}.{key}"))
+    }
+
+    /// A plan with every saved field set to something other than its default.
+    pub(crate) fn full_project() -> Project {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.manager = "Pat <PM>".into();
+        p.currency = "€".into();
+        p.status_date = Some(d(2026, 12, 1));
+        p.minutes_per_day = 450;
+        p.minutes_per_week = 2250;
+        p.days_per_month = 21;
+        p.custom_fields.push(CustomField { name: "Owner".into(), field: "Text2".into(), field_id: 0x0B40_0000 + 54, numeric: false });
+        p.set_custom_value(3, 0, "Ops".into());
+        let mut six_days = WorkCalendar::standard(8);
+        six_days.name = "Six days".into();
+        six_days.week[6] = Some(vec![(480, 720)]);
+        p.calendars.push(six_days);
+        p.calendar_uid = 8;
+        p.calendars.push(WorkCalendar::derived(9, "Night", 8));
+        {
+            let t = &mut p.tasks[3];
+            t.mode = TaskMode::Manual;
+            t.manual_start = Some(t.start);
+            t.constraint_type = ConstraintType::Snet;
+            t.constraint = Some(t.start);
+            t.deadline = Some(t.start + chrono::Duration::days(30));
+            t.task_type = TaskType::FixedWork;
+            t.effort_driven = true;
+            t.calendar = Some(9);
+            t.ignore_resource_calendar = true;
+            t.priority = 900;
+            t.notes = "note & <more>".into();
+            t.percent = 40;
+            t.actual_start = Some(t.start);
+            t.preds[0].lag = DAY_MIN;
+            t.assignments[0].units = 0.5;
+        }
+        let mut steel = Resource::new(p.next_res_uid, "Steel");
+        steel.kind = ResKind::Material;
+        p.next_res_uid += 1;
+        p.resources.push(steel);
+        p.resources[2].group = "IT".into();
+        p.resources[2].max_units = 0.5;
+        p.resources[2].cost_per_use = 12.5;
+        p.resources[2].calendar = p.ensure_resource_calendar(p.resources[2].uid);
+        p.schedule();
+        p.set_baseline();
+        p.tasks[5].percent = 100;
+        p.tasks[5].actual_start = Some(p.tasks[5].start);
+        p.tasks[5].actual_finish = Some(p.tasks[5].finish);
+        p.schedule();
+        p
+    }
+
+    /// Project XML files only hold elements Microsoft Project's schema has, where it has them:
+    /// Microsoft Project skips anything else, so data written that way is lost there.
+    #[test]
+    fn export_uses_only_elements_of_the_project_xml_schema() {
+        let allowed: HashSet<&str> = include_str!("mspdi_elements.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
+        let root = parse_xml(&write_mspdi(&full_project())).unwrap();
+        let mut bad = vec![];
+        fn walk(n: &Node, allowed: &HashSet<&str>, bad: &mut Vec<String>) {
+            for c in &n.children {
+                let pair = format!("{}/{}", n.name, c.name);
+                if n.name != "#root" && !allowed.contains(pair.as_str()) && !bad.contains(&pair) {
+                    bad.push(pair);
+                }
+                walk(c, allowed, bad);
+            }
+        }
+        walk(&root, &allowed, &mut bad);
+        assert!(bad.is_empty(), "not in Microsoft Project's XML schema: {bad:?}");
+    }
+
+    /// Every field PlanDeck saves must survive Microsoft Project's XML format, so a plan never holds
+    /// data Microsoft Project can't. This compares every key of the saved (.plandeck) form before
+    /// and after a round trip through `write_mspdi` and `read_mspdi`, so a new field fails here
+    /// until Project XML carries it, or it is listed in `NOT_PLAN_DATA` with the reason.
+    #[test]
+    fn every_saved_field_survives_project_xml() {
+        let skip = not_plan_data;
+
+        let p = full_project();
+        let back = read_mspdi(&write_mspdi(&p), "x").unwrap();
+
+        let json = |p: &Project| serde_json::to_value(p).unwrap();
+        let (a, b) = (json(&p), json(&back));
+        let blank_task = serde_json::to_value(Task::new(1, "", 0)).unwrap();
+        let blank_res = serde_json::to_value(Resource::new(1, "")).unwrap();
+        let blank = serde_json::to_value(Project::new_blank(d(2020, 1, 1))).unwrap();
+        // The fixture must set every saved field, or a new one would pass by staying at its default.
+        for k in blank.as_object().unwrap().keys().filter(|k| !skip("Project", k)) {
+            assert!(a[k] != blank[k], "set Project.{k} in this test so its round trip is checked");
+        }
+        for (ty, items, blank) in [("Task", &a["tasks"], &blank_task), ("Resource", &a["resources"], &blank_res)] {
+            for k in blank.as_object().unwrap().keys().filter(|k| !skip(ty, k)) {
+                let set = items.as_array().unwrap().iter().any(|x| x[k] != blank[k]);
+                assert!(set, "set {ty}.{k} on some {ty} in this test so its round trip is checked");
+            }
+        }
+        for (k, v) in a.as_object().unwrap() {
+            if skip("Project", k) || k == "tasks" || k == "resources" {
+                continue;
+            }
+            assert_eq!(v, &b[k], "Project.{k} changed after a round trip through Project XML");
+        }
+        for (ty, list) in [("Task", "tasks"), ("Resource", "resources")] {
+            let (xs, ys) = (a[list].as_array().unwrap(), b[list].as_array().unwrap());
+            assert_eq!(xs.len(), ys.len(), "number of {list}");
+            for (x, y) in xs.iter().zip(ys) {
+                for (k, v) in x.as_object().unwrap() {
+                    if skip(ty, k) {
+                        continue;
+                    }
+                    // custom values are a list by field index; trailing empty values don't matter
+                    let trim = |v: &serde_json::Value| match v.as_array() {
+                        Some(l) if k == "custom" => {
+                            let n = l.iter().rposition(|s| s != "").map_or(0, |i| i + 1);
+                            serde_json::Value::from(l[..n].to_vec())
+                        }
+                        _ => v.clone(),
+                    };
+                    assert_eq!(trim(v), trim(&y[k]), "{ty}.{k} of '{}' changed after a round trip through Project XML", x["name"]);
+                }
+            }
+        }
+        for (x, y) in p.tasks.iter().zip(&back.tasks) {
+            assert_eq!((x.constraint_kind(), x.is_milestone()), (y.constraint_kind(), y.is_milestone()), "{}", x.name);
+            if x.constraint_kind().needs_date() {
+                assert_eq!(x.constraint, y.constraint, "{}", x.name);
+            }
         }
     }
 }

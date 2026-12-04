@@ -202,4 +202,30 @@ mod project_file_tests {
         assert_eq!(names(&q), names(&p));
         assert_eq!(q.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>(), p.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>());
     }
+
+    /// Exports of the sample plan, byte for byte. A change that alters them for a plan that doesn't
+    /// use it (a new CSV column, a reordered element) shows up here; when that's intended, run
+    /// `PLANDECK_UPDATE_GOLDEN=1 cargo test` and commit the files.
+    #[test]
+    fn exports_match_the_golden_files() {
+        let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+        p.schedule();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden");
+        let update = std::env::var_os("PLANDECK_UPDATE_GOLDEN").is_some();
+        let mut changed = vec![];
+        for (name, bytes) in [
+            ("sample.csv", crate::xmlio::write_csv(&p).into_bytes()),
+            ("sample.xml", crate::xmlio::write_mspdi(&p).into_bytes()),
+            ("sample.mpx", crate::mpx::write_mpx_bytes(&p)),
+        ] {
+            let path = dir.join(name);
+            if update {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            } else if std::fs::read(&path).ok().as_deref() != Some(&bytes[..]) {
+                changed.push(name);
+            }
+        }
+        assert!(changed.is_empty(), "exports differ from tests/fixtures/golden {changed:?}; if that's intended, run PLANDECK_UPDATE_GOLDEN=1 cargo test and commit them");
+    }
 }

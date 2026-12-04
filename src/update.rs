@@ -403,18 +403,25 @@ fn parse_release(json: &str, suffix: Option<&str>) -> Result<Release, String> {
         })
     };
     let asset = suffix.and_then(|suf| find(&|n: &str| n.starts_with("PlanDeck-") && n.ends_with(suf)));
-    let sums = find(&|n: &str| n == "SHA256SUMS.txt").map(|x| x.0);
+    let sums = find(&|n: &str| n == SUMS_FILE).map(|x| x.0);
     Ok(Release { version, page, asset, sums, can_install: false })
 }
+
+/// The ends of the release file names installed copies download, for macOS, Windows and Linux.
+/// The release scripts must keep writing these (a test checks them).
+const MACOS_SUFFIX: &str = "-macos-universal.zip";
+const WINDOWS_SUFFIX: &str = "-windows-x64.exe";
+const LINUX_SUFFIX: &str = "-linux-x64.tar.gz";
+const SUMS_FILE: &str = "SHA256SUMS.txt";
 
 /// The end of the release file name for this system.
 fn asset_suffix() -> Option<&'static str> {
     if cfg!(target_os = "macos") {
-        Some("-macos-universal.zip")
+        Some(MACOS_SUFFIX)
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some("-windows-x64.exe")
+        Some(WINDOWS_SUFFIX)
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("-linux-x64.tar.gz")
+        Some(LINUX_SUFFIX)
     } else {
         None
     }
@@ -692,5 +699,24 @@ mod tests {
         assert_eq!(parse_release(j, Some("-windows-x64.exe")).unwrap().asset.unwrap().1, "PlanDeck-v0.1.4-windows-x64.exe");
         assert!(parse_release(j, None).unwrap().asset.is_none());
         assert!(parse_release(r#"{"tag_name":"latest"}"#, None).is_err());
+    }
+
+    /// Installed copies only find an update whose files are named the way they expect.
+    #[test]
+    fn release_scripts_write_the_files_updates_look_for() {
+        let scripts = [
+            (MACOS_SUFFIX, include_str!("../packaging/macos/package.sh")),
+            (WINDOWS_SUFFIX, include_str!("../mise-tasks/dist/windows")),
+            (LINUX_SUFFIX, include_str!("../mise-tasks/dist/linux")),
+        ];
+        for (suffix, script) in scripts {
+            let stem = suffix.rsplit_once('.').map_or(suffix, |x| x.0).trim_end_matches(".tar");
+            let ext = &suffix[stem.len()..];
+            assert!(script.contains(&format!("PlanDeck-v$version{stem}")), "a release script no longer writes PlanDeck-v<version>{suffix}");
+            assert!(script.contains(ext), "a release script no longer writes a {ext} file");
+        }
+        // the checksums file: written by `mise run dist`, published by `mise run release`
+        assert!(include_str!("../mise.toml").contains(&format!("> {SUMS_FILE}")));
+        assert!(include_str!("../mise-tasks/release").contains(&format!("dist/PlanDeck-\"$tag\"-* dist/{SUMS_FILE}")));
     }
 }

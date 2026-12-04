@@ -1311,6 +1311,9 @@ mod tests {
         p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
         p.set_custom_value(2, 0, "Ops, Facilities".into());
         p.set_custom_value(3, 1, "4.5".into());
+        // Text1 too: the first free text column, where a new feature is most likely to look
+        p.custom_fields.push(CustomField { name: "Site".into(), field: "Text1".into(), field_id: 0x0B40_0000 + 51, numeric: false });
+        p.set_custom_value(4, 2, "Leeds".into());
         p.schedule();
 
         let text = write_mpx(&p);
@@ -1337,8 +1340,13 @@ mod tests {
             assert_eq!((a.max_units, a.rate, a.cost_per_use, a.calendar), (b.max_units, b.rate, b.cost_per_use, b.calendar), "{}", a.name);
         }
         assert_eq!(back.resources.len(), p.resources.len());
-        assert_eq!(back.custom_fields.iter().map(|f| f.field.as_str()).collect::<Vec<_>>(), ["Text2", "Number1"]);
-        assert_eq!((back.custom_value(2, 0), back.custom_value(3, 1)), ("Ops, Facilities", "4.5"));
+        let col = |f: &str| back.custom_fields.iter().position(|c| c.field == f).unwrap();
+        assert_eq!(back.custom_fields.len(), 3);
+        // MPX has no column names: a reader that guesses one (say, that some Text column is a
+        // category) mislabels the same column in other people's files
+        assert!(back.custom_fields.iter().all(|f| f.name == f.field), "{:?}", back.custom_fields);
+        assert_eq!((back.custom_value(2, col("Text2")), back.custom_value(3, col("Number1"))), ("Ops, Facilities", "4.5"));
+        assert_eq!(back.custom_value(4, col("Text1")), "Leeds");
         // what MPX has no field for
         assert_eq!(back.tasks[19].deadline, None);
         assert!(p.tasks[19].deadline.is_some());

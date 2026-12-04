@@ -65,9 +65,6 @@ mise run dist         # build everything into dist/ without publishing
 mise run release      # build everything and publish the release
 ```
 
-Installed copies update themselves from the latest published release, so keep its file names
-(`PlanDeck-v<version>-macos-universal.zip`, `-windows-x64.exe`, `-linux-x64.tar.gz`) and `SHA256SUMS.txt`.
-
 `mise run release` publishes the version in `Cargo.toml`: bump it, commit and push to `main`, then run it. It
 builds the three platforms in parallel (Windows and Linux are cross-compiled), signs, notarizes and staples the
 macOS app and disk image, and writes `SHA256SUMS.txt`. It then uploads everything as a draft release and starts
@@ -121,7 +118,7 @@ Store out.
 [`packaging/windows/store.json`](packaging/windows/store.json) holds the app's Store identity, copied from
 Partner Center → PlanDeck → Product management → Product identity (`Package/Identity/Name`,
 `Package/Identity/Publisher` and `Package/Properties/PublisherDisplayName`). Its icons are made from
-[`assets/icon/plandeck-icon.png`](assets/icon/plandeck-icon.png); after changing it, run `mise run icons`.
+[`assets/icon/plandeck-icon.png`](assets/icon/plandeck-icon.png) by `mise run icons`.
 
 ## Credits
 

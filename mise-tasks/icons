@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #MISE description="Make the Windows Store icons from assets/icon/plandeck-icon.png"
 #MISE tools={resvg="0.50.0"}
-# The PNGs it writes are committed, so this only needs to run after the icon changes. (The macOS app uses
+# The PNGs it writes are committed; `cargo test` says when the icon has changed since. (The macOS app uses
 # assets/icon/PlanDeck.icns, and the window icon is built into the program from assets/icon.)
 set -euo pipefail
 src="$(pwd)/assets/icon/plandeck-icon.png"
@@ -42,4 +42,6 @@ for px in 16 20 24 30 32 36 40 48 60 64 72 80 96 256; do
   cp "$a/Square44x44Logo.targetsize-$px.png" "$a/Square44x44Logo.targetsize-${px}_altform-unplated.png"
   cp "$a/Square44x44Logo.targetsize-$px.png" "$a/Square44x44Logo.targetsize-${px}_altform-lightunplated.png"
 done
+# The test in tests/packaging.rs compares this with the icon, so a changed icon isn't shipped with old PNGs.
+shasum -a 256 "$src" | cut -d' ' -f1 > "$a/source.sha256"
 echo "Wrote $a"
