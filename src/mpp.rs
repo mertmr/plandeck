@@ -7,7 +7,7 @@
 //! The layout was worked out from public sample files and their XML exports.
 
 use crate::model::*;
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -27,6 +27,16 @@ const F_TASK_OUTLINE: u16 = 249;
 const F_RES_NAME: u16 = 1;
 const F_RES_INITIALS: u16 = 2;
 const F_RES_GROUP: u16 = 3;
+
+// Project properties ("Props" stream keys).
+const PROP_CALENDAR_NAME: u32 = 37748750;
+const PROP_CURRENCY_SYMBOL: u32 = 37748752;
+const PROP_MINUTES_PER_DAY: u32 = 37748765;
+const PROP_STATUS_DATE: u32 = 37748805;
+
+// Calendar variable data keys.
+const CAL_NAME: u16 = 1;
+const CAL_DATA: u16 = 8;
 
 #[derive(Default, Debug)]
 pub(crate) struct FieldMap {
@@ -59,6 +69,22 @@ fn timestamp_at(b: &[u8], o: usize) -> Option<NaiveDateTime> {
     }
     let t = if t == 0xFFFF { 0 } else { t };
     Some(epoch() + Duration::days(d as i64) + Duration::seconds(t as i64 * 6))
+}
+
+/// Working minutes in a day as set in the file ("Hours per day"); durations are stored in
+/// working time, so they are scaled to PlanDeck's 8-hour day to keep the same day counts.
+pub(crate) fn minutes_per_day(props: &HashMap<u32, Vec<u8>>) -> i64 {
+    props.get(&PROP_MINUTES_PER_DAY).and_then(|b| i32_at(b, 0)).map(|m| m as i64).filter(|m| (60..=1440).contains(m)).unwrap_or(DAY_MIN)
+}
+
+/// A stored duration (tenths of a minute) in PlanDeck minutes.
+pub(crate) fn tenths_to_min(tenths: i64, mpd: i64) -> i64 {
+    (tenths as f64 * DAY_MIN as f64 / (mpd as f64 * 10.0)).round() as i64
+}
+
+/// PlanDeck minutes as a stored duration (tenths of a minute).
+pub(crate) fn min_to_tenths(min: i64, mpd: i64) -> i64 {
+    (min as f64 * mpd as f64 * 10.0 / DAY_MIN as f64).round() as i64
 }
 
 pub(crate) fn utf16_string(b: &[u8]) -> String {
@@ -278,6 +304,8 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         .map(|b| parse_field_map(b, 0x0C40))
         .unwrap_or_default();
 
+    let mpd = minutes_per_day(&props);
+    let holidays = read_holidays(&mut ole, &dir, &props);
     let is_old = dir.trim() == "19";
     let fixed_off = |id: u16, d9: usize, d14: usize| -> usize {
         match task_fm.fixed.get(&id) {
@@ -351,7 +379,7 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         let level = u16_at(rec, off_outline).unwrap_or(1) as u32;
         let pct = u16_at(rec, off_pct).unwrap_or(0).min(100) as u8;
         let id = i32_at(rec, off_id).unwrap_or(uid);
-        raws.insert(uid as u32, Raw { uid: uid as u32, id, name, start, finish, dur: dur_tenths / 10, pct, level: level.clamp(1, 60) });
+        raws.insert(uid as u32, Raw { uid: uid as u32, id, name, start, finish, dur: tenths_to_min(dur_tenths, mpd), pct, level: level.clamp(1, 60) });
     }
     if raws.is_empty() {
         return Err("No tasks could be read from this .mpp file. It may be password protected or use an unsupported layout.".into());
@@ -368,6 +396,11 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         project_title
     };
     proj.source = version.into();
+    proj.holidays = holidays;
+    if let Some(c) = props.get(&PROP_CURRENCY_SYMBOL).map(|b| utf16_string(b)).filter(|c| !c.is_empty() && c.chars().count() <= 5) {
+        proj.currency = c;
+    }
+    proj.status_date = props.get(&PROP_STATUS_DATE).and_then(|b| timestamp_at(b, 0)).map(|d| d.date());
     for r in &list {
         let mut t = Task::new(r.uid, if r.name.is_empty() { "(unnamed task)" } else { &r.name }, r.dur);
         t.level = r.level;
@@ -448,7 +481,7 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         let pred = i32_at(rec, 4).unwrap_or(-1);
         let succ = i32_at(rec, 8).unwrap_or(-1);
         let kind = u16_at(rec, 12).unwrap_or(1);
-        let lag = i32_at(rec, lag_at).unwrap_or(0) as i64 / 10;
+        let lag = tenths_to_min(i32_at(rec, lag_at).unwrap_or(0) as i64, mpd);
         if pred < 1 || succ < 1 || kind > 3 || pred == succ {
             continue;
         }
@@ -553,15 +586,6 @@ pub fn read_mpp(path: &Path) -> Result<Project, String> {
         }
     }
     proj.schedule();
-    if std::env::var("MPP_DIAG").is_ok() {
-        for r in &list {
-            if let Some(t) = proj.tasks.iter().find(|t| t.uid == r.uid) {
-                if !t.summary && (Some(t.start) != r.start || Some(t.finish) != r.finish) {
-                    eprintln!("DIFF uid={} {:?} file {:?}->{:?} ours {}->{} dur={}", r.uid, r.name.chars().take(30).collect::<String>(), r.start, r.finish, t.start, t.finish, r.dur);
-                }
-            }
-        }
-    }
     Ok(proj)
 }
 
@@ -725,11 +749,66 @@ fn looks_like_number(b: &[u8]) -> bool {
 
 /// The underlying field name for a task field id, where it is a well-known custom field.
 fn field_label(id: u16) -> String {
-    match id {
-        51 => "Text1".into(),
-        87..=91 => format!("Number{}", id - 86),
-        _ => format!("Field {id}"),
+    task_field_name(id).unwrap_or_else(|| format!("Field {id}"))
+}
+
+/// Non-working days of the project calendar, from its exceptions (holidays). The calendar is
+/// found by the name the project properties give for it.
+fn read_holidays(ole: &mut Ole, dir: &str, props: &HashMap<u32, Vec<u8>>) -> Vec<NaiveDate> {
+    let p = |s: &str| format!("/{}/{}", dir, s);
+    let var = parse_var(&ole.read(&p("TBkndCal/VarMeta")).unwrap_or_default(), &ole.read(&p("TBkndCal/Var2Data")).unwrap_or_default());
+    if !var.wide {
+        return vec![]; // Project 2000-2003 keeps exceptions in another layout
     }
+    let mut cals: Vec<(i32, String)> = var
+        .map
+        .iter()
+        .filter(|(_, m)| m.contains_key(&CAL_DATA))
+        .map(|(u, m)| (*u, m.get(&CAL_NAME).map(|b| utf16_string(b)).unwrap_or_default()))
+        .collect();
+    cals.sort();
+    let wanted = props.get(&PROP_CALENDAR_NAME).map(|b| utf16_string(b)).filter(|s| !s.is_empty());
+    let pick = wanted
+        .and_then(|w| cals.iter().find(|(_, n)| n.eq_ignore_ascii_case(&w)))
+        .or_else(|| cals.iter().find(|(_, n)| n == "Standard"))
+        .or_else(|| cals.iter().find(|(_, n)| !n.is_empty() && !n.contains("Project 98")));
+    match pick {
+        Some((uid, _)) => calendar_holidays(&var.map[uid][&CAL_DATA]),
+        None => vec![],
+    }
+}
+
+/// Calendar data: seven 60-byte day definitions, then an exception count (at 420) and the
+/// exceptions, each a 92-byte block (first and last day, occurrences, number of working periods,
+/// ..., name length at 88) followed by its name.
+fn calendar_holidays(d: &[u8]) -> Vec<NaiveDate> {
+    let mut out = vec![];
+    let Some(count) = u16_at(d, 420) else { return out };
+    let day = |v: u16| epoch().date() + Duration::days(v as i64);
+    let mut off = 424;
+    for _ in 0..count {
+        let (Some(a), Some(b), Some(name_len)) = (u16_at(d, off), u16_at(d, off + 2), u32_at(d, off + 88)) else { break };
+        let occurrences = u16_at(d, off + 4).unwrap_or(0) as i64;
+        let working_periods = u16_at(d, off + 6).unwrap_or(0);
+        off += 92 + (name_len as usize).div_ceil(4) * 4;
+        // Working-time exceptions (periods > 0) can't be shown with PlanDeck's fixed hours.
+        if working_periods != 0 || a < 100 || b < a || b == 0xFFFF {
+            continue;
+        }
+        let (from, to) = (day(a), day(b));
+        let span = (to - from).num_days() + 1;
+        if occurrences == span || (occurrences == 0 && span <= 31) {
+            out.extend((0..span).map(|k| from + Duration::days(k)));
+        } else if from.month() == to.month() && from.day() == to.day() && (to.year() - from.year() + 1) as i64 == occurrences {
+            // the same day every year
+            out.extend((from.year()..=to.year()).filter_map(|y| NaiveDate::from_ymd_opt(y, from.month(), from.day())));
+        }
+        // other recurring patterns are left out rather than guessed
+    }
+    out.retain(|d| !is_weekend(*d));
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// If the expected key holds no text, pick the key that most tasks have text for.

@@ -156,7 +156,7 @@ impl PlanApp {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Files").strong());
                     ui.label("• Opens Microsoft Project .mpp files (Project 2000 to current) and Project XML files.");
-                    ui.label("• Reads tasks, outline, dates, durations, % complete, links, resources and assignments from .mpp files.");
+                    ui.label("• Reads tasks, outline, dates, durations, % complete, links, resources, assignments, notes, custom fields and the project calendar's holidays.");
                     ui.label("• Saves as .plandeck, and exports Project XML (opens in Microsoft Project and others) or CSV.");
                     ui.add_space(6.0);
                     ui.label(RichText::new("Keys").strong());
