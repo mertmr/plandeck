@@ -35,6 +35,7 @@ Copy-Item "$root/CREDITS.md", "$root/assets/fonts/OFL.txt" $layout
 Copy-Item "$here/Assets/*.png" "$layout/Assets"
 (Get-Content "$here/AppxManifest.xml" -Raw).
   Replace('__IDENTITY_NAME__', $store.identityName).
+  Replace('__DISPLAY_NAME__', $store.displayName).
   Replace('__PUBLISHER_DISPLAY_NAME__', $store.publisherDisplayName).
   Replace('__PUBLISHER__', $store.publisher).
   Replace('__VERSION__', $Version) |

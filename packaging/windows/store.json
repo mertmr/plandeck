@@ -1,6 +1,7 @@
 {
-  "_comment": "From Partner Center > PlanDeck > Product identity. Placeholders until the name is reserved.",
-  "identityName": "PlanDeck.Placeholder",
-  "publisher": "CN=00000000-0000-0000-0000-000000000000",
-  "publisherDisplayName": "PlanDeck"
+  "_comment": "From Partner Center > PlanDeck Project Planner > Product management > Product identity. Store ID 9N1NWDHKRK1S.",
+  "displayName": "PlanDeck Project Planner",
+  "identityName": "MertMeral.PlanDeckProjectPlanner",
+  "publisher": "CN=0894D816-5BC5-49B8-8221-4C83674915EB",
+  "publisherDisplayName": "Mert Meral"
 }
