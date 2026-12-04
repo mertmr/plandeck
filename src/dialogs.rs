@@ -107,7 +107,7 @@ impl WorkingTimeState {
     }
 }
 
-/// Keys shown on the help screen ("⌘" is Ctrl on Windows and Linux).
+/// Keys shown on the help screen, written the macOS way; `modern::keys` shows them as Ctrl+… on Windows and Linux.
 const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘K", "Command palette: find any command or task"),
     ("⌘F", "Search the task list"),
@@ -185,7 +185,7 @@ impl PlanApp {
                     ui.label("• Saves as .plandeck, and exports Project XML (opens in Microsoft Project and others) or CSV.");
                     ui.add_space(6.0);
                     ui.label(RichText::new("Getting around").strong());
-                    ui.label("• Press ⌘K to find any command or task by typing; ⌘F searches the task list.");
+                    ui.label(crate::modern::keys("• Press ⌘K to find any command or task by typing; ⌘F searches the task list."));
                     ui.label("• Select a row and just start typing to rename it; Enter edits, Tab moves to the next cell.");
                     ui.label("• Click the circle in front of a task to mark it complete. Right-click a task for more.");
                     ui.add_space(6.0);
@@ -193,7 +193,7 @@ impl PlanApp {
                     ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         for (k, v) in SHORTCUTS {
                             ui.horizontal(|ui| {
-                                ui.add_sized([150.0, 18.0], Label::new(RichText::new(*k).monospace().size(11.5)));
+                                ui.add_sized([150.0, 18.0], Label::new(RichText::new(crate::modern::keys(k)).monospace().size(11.5)));
                                 ui.label(*v);
                             });
                         }

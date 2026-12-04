@@ -20,6 +20,38 @@ pub const SUMMARY_H: f32 = 104.0;
 pub const PAD: f32 = 16.0;
 pub const CARD_R: f32 = 12.0;
 
+/// Shortcut labels are written the macOS way ("⇧⌘S"). On Windows and Linux they read
+/// "Ctrl+Shift+S": ⌘ (egui's COMMAND) and ⌃ are Ctrl there, ⌥ is Alt and ⇧ is Shift.
+pub fn keys(s: &str) -> String {
+    if cfg!(target_os = "macos") {
+        s.to_string()
+    } else {
+        keys_for_pc(s)
+    }
+}
+
+fn keys_for_pc(s: &str) -> String {
+    let mut out = String::new();
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    for ch in s.chars() {
+        match ch {
+            '⌘' | '⌃' => ctrl = true,
+            '⌥' => alt = true,
+            '⇧' => shift = true,
+            _ => {
+                for (on, name) in [(ctrl, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")] {
+                    if on {
+                        out.push_str(name);
+                    }
+                }
+                (ctrl, alt, shift) = (false, false, false);
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Fonts and text
 // ---------------------------------------------------------------------------
@@ -507,14 +539,14 @@ impl PlanApp {
         if collapsed {
             let lr = Rect::from_center_size(pos2(rect.center().x, by), vec2(36.0, 36.0));
             logo(&p, lr.center(), 30.0);
-            if ui.interact(lr, Id::new("logo"), Sense::click()).on_hover_text("Expand the sidebar  (⌘\\)").clicked() {
+            if ui.interact(lr, Id::new("logo"), Sense::click()).on_hover_text(keys("Expand the sidebar  (⌘\\)")).clicked() {
                 self.actions.push(Action::ToggleSidebar);
             }
         } else {
             logo(&p, pos2(x0 + 15.0, by), 30.0);
             p.text(pos2(x0 + 40.0, by), Align2::LEFT_CENTER, "PlanDeck", display(17.0), t.ink);
             let cr = Rect::from_center_size(pos2(x1 - 14.0, by), vec2(28.0, 28.0));
-            if draw_button(ui, cr, Id::new("collapse"), Btn::Ghost, Some(Icon::Sidebar), "", true, false).on_hover_text("Collapse the sidebar  (⌘\\)").clicked() {
+            if draw_button(ui, cr, Id::new("collapse"), Btn::Ghost, Some(Icon::Sidebar), "", true, false).on_hover_text(keys("Collapse the sidebar  (⌘\\)")).clicked() {
                 self.actions.push(Action::ToggleSidebar);
             }
         }
@@ -523,7 +555,7 @@ impl PlanApp {
         let mut y = rect.top() + 70.0;
         let nr = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 36.0));
         let label = if collapsed { "" } else { "New task" };
-        if draw_button(ui, nr, Id::new("new_task"), Btn::Primary, Some(Icon::Plus), label, true, false).on_hover_text("Add a task above the selected one  (⌘I)").clicked() {
+        if draw_button(ui, nr, Id::new("new_task"), Btn::Primary, Some(Icon::Plus), label, true, false).on_hover_text(keys("Add a task above the selected one  (⌘I)")).clicked() {
             self.actions.push(Action::InsertTask);
         }
         y += 52.0;
@@ -557,7 +589,7 @@ impl PlanApp {
                 pp.circle_filled(c, 4.0, t.sidebar);
                 pp.circle_filled(c, 3.0, dc);
             }
-            let resp = if collapsed { resp.on_hover_text(tip) } else { resp };
+            let resp = if collapsed { resp.on_hover_text(keys(tip)) } else { resp };
             resp.clicked()
         };
 
@@ -670,13 +702,17 @@ impl PlanApp {
         }
         if !collapsed {
             // command palette hint
-            let kr = Rect::from_min_max(pos2(x1 - 74.0, foot + 13.0), pos2(x1, foot + 43.0));
+            let key = p.layout_no_wrap(keys("⌘K"), md(12.5), t.ink2);
+            let go = p.layout_no_wrap("Go".into(), rg(12.5), t.ink3);
+            let w = 8.0 + key.size().x + 8.0 + go.size().x + 10.0;
+            let kr = Rect::from_min_max(pos2(x1 - w, foot + 13.0), pos2(x1, foot + 43.0));
             let resp = ui.interact(kr, Id::new("palette_hint"), Sense::click());
             if resp.hovered() {
                 p.rect_filled(kr, 8.0, t.hover);
             }
-            p.text(pos2(kr.left() + 8.0, kr.center().y), Align2::LEFT_CENTER, "⌘K", md(12.5), t.ink2);
-            p.text(pos2(kr.left() + 36.0, kr.center().y), Align2::LEFT_CENTER, "Go", rg(12.5), t.ink3);
+            let kx = kr.left() + 8.0;
+            p.galley(pos2(kx, kr.center().y - key.size().y / 2.0), key.clone(), t.ink2);
+            p.galley(pos2(kx + key.size().x + 8.0, kr.center().y - go.size().y / 2.0), go, t.ink3);
             if resp.on_hover_text("Command palette – find any action or task").clicked() {
                 self.actions.push(Action::CommandPalette);
             }
@@ -749,17 +785,17 @@ impl PlanApp {
             self.toggle_menu(Menu::Launcher, at);
         }
         let save_kind = if self.dirty { Btn::Primary } else { Btn::Outline };
-        if row.right(ui, "save", save_kind, Some(Icon::Save), "Save", true, false).on_hover_text("Save  (⌘S)").clicked() {
+        if row.right(ui, "save", save_kind, Some(Icon::Save), "Save", true, false).on_hover_text(keys("Save  (⌘S)")).clicked() {
             self.actions.push(Action::Save);
         }
-        if row.right(ui, "open", Btn::Ghost, Some(Icon::Folder), "", true, false).on_hover_text("Open a project  (⌘O)").clicked() {
+        if row.right(ui, "open", Btn::Ghost, Some(Icon::Folder), "", true, false).on_hover_text(keys("Open a project  (⌘O)")).clicked() {
             self.actions.push(Action::Open);
         }
         row.divider_right(ui);
-        if row.right(ui, "redo", Btn::Ghost, Some(Icon::Redo), "", !self.redo.is_empty(), false).on_hover_text("Redo  (⇧⌘Z)").clicked() {
+        if row.right(ui, "redo", Btn::Ghost, Some(Icon::Redo), "", !self.redo.is_empty(), false).on_hover_text(keys("Redo  (⇧⌘Z)")).clicked() {
             self.actions.push(Action::Redo);
         }
-        if row.right(ui, "undo", Btn::Ghost, Some(Icon::Undo), "", !self.undo.is_empty(), false).on_hover_text("Undo  (⌘Z)").clicked() {
+        if row.right(ui, "undo", Btn::Ghost, Some(Icon::Undo), "", !self.undo.is_empty(), false).on_hover_text(keys("Undo  (⌘Z)")).clicked() {
             self.actions.push(Action::Undo);
         }
         row.divider_right(ui);
@@ -824,9 +860,11 @@ impl PlanApp {
             }
             p.text(pos2(cr.left() - 6.0, sr.center().y), Align2::RIGHT_CENTER, format!("{n} found"), md(11.5), if n == 0 { t.danger } else { t.accent_ink });
         } else if !focused {
-            let kr = Rect::from_center_size(pos2(sr.right() - 22.0, sr.center().y), vec2(28.0, 20.0));
+            let key = p.layout_no_wrap(keys("⌘F"), md(10.5), t.ink3);
+            let w = (key.size().x + 12.0).max(28.0);
+            let kr = Rect::from_min_max(pos2(sr.right() - 8.0 - w, sr.center().y - 10.0), pos2(sr.right() - 8.0, sr.center().y + 10.0));
             p.rect(kr, 5.0, t.surface, Stroke::new(1.0, t.line), StrokeKind::Inside);
-            p.text(kr.center(), Align2::CENTER_CENTER, "⌘F", md(10.5), t.ink3);
+            p.galley(kr.center() - key.size() / 2.0, key, t.ink3);
         }
     }
 
@@ -868,7 +906,7 @@ impl PlanApp {
                 if row.right(ui, "fit", Btn::Ghost, Some(Icon::Fit), "", true, false).on_hover_text("Show the whole project").clicked() {
                     self.actions.push(Action::ZoomEntire);
                 }
-                if row.right(ui, "zin", Btn::Ghost, Some(Icon::ZoomIn), "", self.zoom + 1 < ZOOMS.len(), false).on_hover_text("Zoom in  (⌘+)").clicked() {
+                if row.right(ui, "zin", Btn::Ghost, Some(Icon::ZoomIn), "", self.zoom + 1 < ZOOMS.len(), false).on_hover_text(keys("Zoom in  (⌘+)")).clicked() {
                     self.actions.push(Action::ZoomIn);
                 }
                 let zl = match self.zoom {
@@ -877,7 +915,7 @@ impl PlanApp {
                     _ => "Days",
                 };
                 row.text_right(ui, zl, md(12.5), t.ink2, 52.0);
-                if row.right(ui, "zout", Btn::Ghost, Some(Icon::ZoomOut), "", self.zoom > 0, false).on_hover_text("Zoom out  (⌘−)").clicked() {
+                if row.right(ui, "zout", Btn::Ghost, Some(Icon::ZoomOut), "", self.zoom > 0, false).on_hover_text(keys("Zoom out  (⌘−)")).clicked() {
                     self.actions.push(Action::ZoomOut);
                 }
                 if row.right(ui, "today", Btn::Outline, None, "Today", true, false).on_hover_text("Scroll to today").clicked() {
@@ -968,7 +1006,7 @@ impl PlanApp {
         let lbl = |s: &'static str| if compact { "" } else { s };
         let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet | View::Board);
         if task_view {
-            if row.left(ui, "add", Btn::Soft, Some(Icon::Plus), if very_compact { "" } else { "Task" }, true, false).on_hover_text("Insert a task  (⌘I)").clicked() {
+            if row.left(ui, "add", Btn::Soft, Some(Icon::Plus), if very_compact { "" } else { "Task" }, true, false).on_hover_text(keys("Insert a task  (⌘I)")).clicked() {
                 self.actions.push(Action::InsertTask);
             }
             if row.left(ui, "ms", Btn::Ghost, Some(Icon::Milestone), lbl("Milestone"), true, false).on_hover_text("Insert a milestone").clicked() {
@@ -979,13 +1017,13 @@ impl PlanApp {
                     self.actions.push(Action::InsertSummary);
                 }
                 row.divider_left(ui);
-                if row.left(ui, "outdent", Btn::Ghost, Some(Icon::Outdent), "", has_sel, false).on_hover_text("Outdent  (⇧Tab)").clicked() {
+                if row.left(ui, "outdent", Btn::Ghost, Some(Icon::Outdent), "", has_sel, false).on_hover_text(keys("Outdent  (⇧Tab)")).clicked() {
                     self.actions.push(Action::Outdent);
                 }
                 if row.left(ui, "indent", Btn::Ghost, Some(Icon::Indent), "", has_sel, false).on_hover_text("Indent – make a subtask  (Tab)").clicked() {
                     self.actions.push(Action::Indent);
                 }
-                if row.left(ui, "link", Btn::Ghost, Some(Icon::Link), "", self.sel.len() > 1, false).on_hover_text("Link the selected tasks, finish to start  (⌘L)").clicked() {
+                if row.left(ui, "link", Btn::Ghost, Some(Icon::Link), "", self.sel.len() > 1, false).on_hover_text(keys("Link the selected tasks, finish to start  (⌘L)")).clicked() {
                     self.actions.push(Action::Link);
                 }
                 if row.left(ui, "unlink", Btn::Ghost, Some(Icon::Unlink), "", has_sel, false).on_hover_text("Remove links of the selected tasks").clicked() {
@@ -997,7 +1035,7 @@ impl PlanApp {
             if row.left(ui, "done", Btn::Ghost, Some(Icon::Check), lbl(if all_done { "Reopen" } else { "Complete" }), has_sel, all_done).on_hover_text("Mark the selected tasks complete").clicked() {
                 self.actions.push(Action::Percent(if all_done { 0 } else { 100 }));
             }
-            if row.left(ui, "details", Btn::Ghost, Some(Icon::Info), lbl("Details"), self.primary().is_some(), false).on_hover_text("Task details  (⇧F2 or double-click)").clicked() {
+            if row.left(ui, "details", Btn::Ghost, Some(Icon::Info), lbl("Details"), self.primary().is_some(), false).on_hover_text(keys("Task details  (⇧F2 or double-click)")).clicked() {
                 self.actions.push(Action::TaskInfo);
             }
             if row.left(ui, "del", Btn::Ghost, Some(Icon::Trash), "", has_sel, false).on_hover_text("Delete the selected tasks  (Delete)").clicked() {
@@ -1174,7 +1212,7 @@ impl PlanApp {
                     ui.set_width(258.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut item = |ui: &mut Ui, ic: Option<Icon>, label: &str, key: &str, enabled: bool, act: Action| {
-                        if menu_item(ui, ic, label, key, enabled, false) {
+                        if menu_item(ui, ic, label, &keys(key), enabled, false) {
                             acts.push(act);
                             close = true;
                         }
@@ -1319,6 +1357,7 @@ impl PlanApp {
         let mut out: Vec<(i32, PalItem)> = vec![];
         let q = q.trim().to_lowercase();
         let mut add = |group: &'static str, label: &str, detail: &str, icon: Icon, kind: PalKind, boost: i32| {
+            let detail = &keys(detail);
             if let Some(s) = fuzzy(label, &q).or_else(|| fuzzy(detail, &q).map(|s| s / 3)) {
                 out.push((s + boost, PalItem { group, label: label.to_string(), detail: detail.to_string(), icon, kind }));
             }
@@ -1663,5 +1702,22 @@ fn check_item(ui: &mut Ui, label: &str, value: &mut bool) {
     p.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, label, rg(13.5), t.ink);
     if resp.clicked() {
         *value = !*value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shortcut_labels_for_windows_and_linux() {
+        let pc = super::keys_for_pc;
+        assert_eq!(pc("⌘K"), "Ctrl+K");
+        assert_eq!(pc("⇧⌘S"), "Ctrl+Shift+S");
+        assert_eq!(pc("⌥⇧↑"), "Alt+Shift+↑");
+        assert_eq!(pc("⌃⇧F5"), "Ctrl+Shift+F5");
+        assert_eq!(pc("⇧Tab"), "Shift+Tab");
+        assert_eq!(pc("Insert / ⌘I"), "Insert / Ctrl+I");
+        assert_eq!(pc("⌘1 … ⌘8"), "Ctrl+1 … Ctrl+8");
+        assert_eq!(pc("Undo  (⌘Z)"), "Undo  (Ctrl+Z)");
+        assert_eq!(pc("F1"), "F1");
     }
 }
