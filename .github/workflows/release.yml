@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 300
     permissions:
       contents: write
+      actions: write  # to start the Verify release workflow
     steps:
       - uses: actions/checkout@v7
         with:

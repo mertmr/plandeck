@@ -54,7 +54,11 @@ mise run release      # build everything and publish the release
 
 `mise run release` publishes the version in `Cargo.toml`: bump it, commit and push to `main`, then run it. It
 builds the three platforms in parallel (Windows and Linux are cross-compiled), signs, notarizes and staples the
-macOS app and disk image, writes `SHA256SUMS.txt`, tags the commit and creates the GitHub release. Building the
+macOS app and disk image, and writes `SHA256SUMS.txt`. It then uploads everything as a draft release and starts
+the [Verify release](.github/workflows/verify-release.yml) workflow, which downloads those exact files and runs
+them on GitHub's Windows, Linux (current Ubuntu, Debian 10, and with a window on a virtual display) and macOS
+machines ([`packaging/smoke-test.sh`](packaging/smoke-test.sh)). Only when that passes is the release published
+and tagged; otherwise it stays a draft. Building the
 Windows version downloads Microsoft's C runtime and Windows SDK libraries through cargo-xwin, under Microsoft's
 license.
 
