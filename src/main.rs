@@ -2,7 +2,6 @@
 
 mod app;
 mod chart;
-mod commands;
 mod dialogs;
 mod files;
 mod gantt;
@@ -11,7 +10,9 @@ mod modern;
 mod mpp;
 mod mppwrite;
 mod grid;
+mod icons;
 mod shell;
+mod theme;
 mod views;
 mod xmlio;
 
@@ -93,7 +94,10 @@ fn main() -> eframe::Result<()> {
         .with_title("PlanDeck")
         .with_inner_size([1440.0, 880.0])
         .with_min_inner_size([800.0, 500.0]);
-    if shot.is_some() {
+    // PLANDECK_SHOT_FOREGROUND=1 lets the screenshot window take focus; on macOS a window
+    // that never becomes active may not be redrawn, so the capture would never happen.
+    let background_shot = shot.is_some() && std::env::var_os("PLANDECK_SHOT_FOREGROUND").is_none();
+    if background_shot {
         viewport = viewport.with_active(false);
         #[cfg(target_os = "windows")]
         {
@@ -102,7 +106,7 @@ fn main() -> eframe::Result<()> {
     }
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     #[cfg(target_os = "macos")]
-    if shot.is_some() {
+    if background_shot {
         options.event_loop_builder = Some(Box::new(|b| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             b.with_activate_ignoring_other_apps(false);

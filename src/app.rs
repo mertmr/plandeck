@@ -5,17 +5,10 @@ use crate::model::*;
 use chrono::{Duration, NaiveDate};
 use egui::*;
 use std::path::PathBuf;
+pub use crate::theme::{deepen, mix, phase, th};
 
 pub const ROW_H: f32 = 30.0;
 pub const HEADER_H: f32 = 44.0;
-pub const GREEN: Color32 = Color32::from_rgb(50, 117, 47);
-pub const GREEN_DARK: Color32 = Color32::from_rgb(38, 96, 36);
-pub const GREEN_LIGHT: Color32 = Color32::from_rgb(236, 244, 235);
-pub const SEL_BG: Color32 = Color32::from_rgb(234, 244, 233);
-pub const GRID: Color32 = Color32::from_rgb(234, 232, 230);
-pub const HEADER_BG: Color32 = Color32::from_rgb(255, 255, 255);
-pub const TEXT: Color32 = Color32::from_rgb(50, 49, 48);
-pub const MUTED: Color32 = Color32::from_rgb(96, 94, 92);
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum View {
@@ -32,7 +25,7 @@ pub enum View {
 impl View {
     pub fn label(self) -> &'static str {
         match self {
-            View::Grid => "GRID",
+            View::Grid => "th().line",
             View::Board => "BOARD",
             View::Gantt => "GANTT CHART",
             View::Tracking => "TRACKING GANTT",
@@ -175,23 +168,18 @@ pub enum Action {
     MoveColumn(crate::grid::GCol, usize),
     ShowColumn(crate::grid::GCol, bool),
     ResetColumns,
-    /// Turn a display option on or off.
-    Toggle(Opt),
-    SelectAll,
-    /// Open the command palette in "find a task" mode.
-    FindTask,
+    ToggleCritical,
+    ToggleBaseline,
+    ToggleSummaryCards,
+    ToggleTimelineStrip,
+    ToggleSidebar,
+    SetTheme(crate::theme::ThemeMode),
     CommandPalette,
-    /// Select a task (opening its collapsed parents) and scroll to it.
-    GoToTask(usize),
-}
-
-/// Display options that can be switched on and off.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Opt {
-    Critical,
-    Baseline,
-    Wbs,
-    Timeline,
+    SelectAll,
+    FocusSearch,
+    GoToToday,
+    /// Select a task, open its outline and bring it into view.
+    RevealTask(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -224,7 +212,6 @@ pub struct CellEdit {
 pub enum Menu {
     Launcher,
     Settings,
-    More,
     Row(usize),
     Column(crate::grid::GCol),
 }
@@ -241,6 +228,12 @@ pub struct Prefs {
     /// Recently opened or saved project files, newest first.
     #[serde(default)]
     pub recent: Vec<String>,
+    #[serde(default)]
+    pub theme: crate::theme::ThemeMode,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub hide_summary: bool,
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
@@ -313,7 +306,12 @@ pub struct PlanApp {
     pub toast_undo: bool,
     /// Set by an action whose message should offer Undo.
     pub offer_undo: bool,
-    pub palette: Option<crate::commands::Palette>,
+    /// Text typed in the search box; only matching tasks (and their outline parents) are shown.
+    pub filter: String,
+    pub focus_search: bool,
+    pub palette: Option<crate::modern::Palette>,
+    /// Whether the dark theme is currently applied (None before the first frame).
+    pub dark_applied: Option<bool>,
 }
 
 pub const ZOOMS: [f32; 8] = [1.5, 3.0, 6.0, 10.0, 16.0, 24.0, 36.0, 56.0];
@@ -322,21 +320,7 @@ impl PlanApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, shot: Option<PathBuf>) -> PlanApp {
         let ctx = &cc.egui_ctx;
         crate::modern::install_fonts(ctx);
-        let mut vis = Visuals::light();
-        vis.selection.bg_fill = Color32::from_rgb(160, 205, 175);
-        vis.selection.stroke = Stroke::new(1.0, GREEN_DARK);
-        vis.panel_fill = Color32::WHITE;
-        vis.window_fill = Color32::WHITE;
-        vis.extreme_bg_color = Color32::WHITE;
-        vis.widgets.hovered.weak_bg_fill = GREEN_LIGHT;
-        vis.widgets.hovered.bg_fill = GREEN_LIGHT;
-        vis.hyperlink_color = GREEN;
-        ctx.set_visuals(vis);
-        ctx.global_style_mut(|s| {
-            s.spacing.item_spacing = vec2(6.0, 4.0);
-            s.spacing.button_padding = vec2(8.0, 3.0);
-            s.interaction.tooltip_delay = 0.35;
-        });
+        crate::theme::apply(ctx, false);
         let today = chrono::Local::now().date_naive();
         let mut app = PlanApp {
             proj: Project::sample(today),
@@ -386,7 +370,10 @@ impl PlanApp {
             toast_at: 0.0,
             toast_undo: false,
             offer_undo: false,
+            filter: String::new(),
+            focus_search: false,
             palette: None,
+            dark_applied: None,
         };
         app.sel = vec![6];
         app.prefs = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -504,7 +491,58 @@ impl PlanApp {
         }
     }
 
+    /// Whether task `i` matches the search box (name, people or notes).
+    pub fn task_matches(&self, i: usize) -> bool {
+        let q = self.filter.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let t = &self.proj.tasks[i];
+        t.name.to_lowercase().contains(&q) || self.proj.resource_names(t).to_lowercase().contains(&q) || t.notes.to_lowercase().contains(&q)
+    }
+
+    /// Colour of each task's top-level group, so a phase reads as one colour everywhere.
+    pub fn phase_colors(&self) -> Vec<Color32> {
+        let mut k = 0usize;
+        let mut started = false;
+        let top = self.proj.tasks.iter().map(|t| t.level).min().unwrap_or(1);
+        self.proj
+            .tasks
+            .iter()
+            .map(|t| {
+                if t.level == top {
+                    if started {
+                        k += 1;
+                    }
+                    started = true;
+                }
+                phase(k)
+            })
+            .collect()
+    }
+
+    pub fn filtering(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+
     pub fn visible_rows(&self) -> Vec<usize> {
+        if self.filtering() {
+            // matching tasks plus the summary tasks above them, so the outline still reads
+            let n = self.proj.tasks.len();
+            let parents = self.proj.parents();
+            let mut keep = vec![false; n];
+            for i in 0..n {
+                if self.task_matches(i) {
+                    keep[i] = true;
+                    let mut j = parents[i];
+                    while let Some(k) = j {
+                        keep[k] = true;
+                        j = parents[k];
+                    }
+                }
+            }
+            return (0..n).filter(|&i| keep[i]).collect();
+        }
         let mut out = vec![];
         let mut hide_below: Option<u32> = None;
         for (i, t) in self.proj.tasks.iter().enumerate() {
@@ -1103,41 +1141,84 @@ impl PlanApp {
                 self.table_order.clear();
                 self.proj.grid_order.clear();
                 self.proj.grid_hidden.clear();
-                self.prefs = Prefs { recent: std::mem::take(&mut self.prefs.recent), ..Prefs::default() };
+                self.prefs.grid_order.clear();
+                self.prefs.grid_hidden.clear();
+                self.prefs.table_order.clear();
                 self.save_prefs();
                 self.status = "Columns are back in their original order.".into();
             }
             Action::AssignResources => {}
-            Action::Toggle(o) => {
-                let v = match o {
-                    Opt::Critical => &mut self.show_critical,
-                    Opt::Baseline => &mut self.show_baseline,
-                    Opt::Wbs => &mut self.show_wbs,
-                    Opt::Timeline => &mut self.show_timeline,
-                };
-                *v = !*v;
-                let on = *v;
-                let what = match o {
-                    Opt::Critical => "Critical path",
-                    Opt::Baseline => "Baseline bars",
-                    Opt::Wbs => "Outline numbers",
-                    Opt::Timeline => "Summary timeline strip",
-                };
-                if on && matches!(o, Opt::Critical | Opt::Baseline | Opt::Timeline) && !matches!(self.view, View::Gantt | View::Tracking | View::TaskSheet | View::Calendar) {
-                    self.view = View::Gantt;
+            Action::ToggleCritical => {
+                self.show_critical = !self.show_critical;
+                self.status = if self.show_critical { "Critical path highlighted" } else { "Critical path hidden" }.into();
+            }
+            Action::ToggleBaseline => {
+                self.show_baseline = !self.show_baseline;
+                if self.show_baseline && self.proj.tasks.iter().all(|t| t.baseline.is_none()) {
+                    self.status = "No baseline yet – use Set baseline to save the current plan.".into();
                 }
-                self.status = format!("{what} {}", if on { "shown" } else { "hidden" });
+            }
+            Action::ToggleSummaryCards => {
+                self.prefs.hide_summary = !self.prefs.hide_summary;
+                self.save_prefs();
+            }
+            Action::ToggleTimelineStrip => self.show_timeline = !self.show_timeline,
+            Action::ToggleSidebar => {
+                self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
+                self.save_prefs();
+            }
+            Action::SetTheme(m) => {
+                self.prefs.theme = m;
+                self.save_prefs();
+                self.status = format!("Theme: {}", m.label());
+            }
+            Action::CommandPalette => {
+                self.menu = None;
+                self.palette = if self.palette.is_some() { None } else { Some(crate::modern::Palette::default()) };
+            }
+            Action::FocusSearch => self.focus_search = true,
+            Action::GoToToday => match self.view {
+                View::Calendar => self.cal_month = self.today,
+                _ => {
+                    if !matches!(self.view, View::Gantt | View::Tracking) {
+                        self.view = View::Gantt;
+                    }
+                    let x = ((self.today.and_hms_opt(0, 0, 0).unwrap() - self.origin()).num_minutes() as f32 / 1440.0) * self.ppd();
+                    self.scroll_x = (x - self.gantt_w / 3.0).max(0.0);
+                }
+            },
+            Action::RevealTask(i) => {
+                if i < self.proj.tasks.len() {
+                    let parents = self.proj.parents();
+                    let mut j = parents[i];
+                    while let Some(k) = j {
+                        self.proj.tasks[k].collapsed = false;
+                        j = parents[k];
+                    }
+                    if !self.task_matches(i) {
+                        self.filter.clear();
+                    }
+                    self.sel = vec![i];
+                    self.anchor = Some(i);
+                    self.pending_scroll_to = Some(i);
+                    if !matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet | View::Board) {
+                        self.view = View::Grid;
+                    }
+                    if matches!(self.view, View::Gantt | View::Tracking) {
+                        let t = &self.proj.tasks[i];
+                        let x = ((t.start - self.origin()).num_minutes() as f32 / 1440.0) * self.ppd();
+                        if x < self.scroll_x || x > self.scroll_x + self.gantt_w - 60.0 {
+                            self.scroll_x = (x - 80.0).max(0.0);
+                        }
+                    }
+                }
             }
             Action::SelectAll => {
-                if matches!(self.view, View::Resources) {
-                    return;
+                if self.view != View::Resources {
+                    self.sel = self.visible_rows();
+                    self.anchor = self.sel.first().copied();
                 }
-                self.sel = self.visible_rows();
-                self.anchor = self.sel.first().copied();
             }
-            Action::FindTask => self.open_palette(true),
-            Action::CommandPalette => self.open_palette(false),
-            Action::GoToTask(i) => self.go_to_task(i),
         }
     }
 

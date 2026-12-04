@@ -113,11 +113,11 @@ pub fn due_state(finish: NaiveDateTime, percent: u8, today: NaiveDate) -> Option
     }
     let f = finish.date();
     if f < today {
-        Some((PILL_LATE, false))
+        Some((th().danger_soft, false))
     } else if f == today {
-        Some((PILL_SOON, true))
+        Some((th().warn_soft, true))
     } else if (f - today).num_days() <= 7 {
-        Some((PILL_SOON, false))
+        Some((th().warn_soft, false))
     } else {
         None
     }
@@ -305,7 +305,7 @@ impl PlanApp {
         let clip_for = |c: GCol| if matches!(c, GCol::Num | GCol::Check | GCol::Name) { frozen_clip } else { scroll_clip };
 
         let painter = ui.painter_at(full);
-        painter.rect_filled(full, 0.0, Color32::WHITE);
+        painter.rect_filled(full, 0.0, th().surface);
 
         // header
         for &(c, cx, cw) in &col_x {
@@ -315,13 +315,13 @@ impl PlanApp {
             }
             let hp = painter.with_clip_rect(Rect::from_min_max(pos2(cx, area.top()), pos2(cx + cw, area.top() + G_HEAD_H)).intersect(clip_for(c)));
             let cy = area.top() + G_HEAD_H / 2.0;
-            let g = trunc(&hp, &title, rg(14.0), INK2, cw - 34.0);
+            let g = trunc(&hp, &title, rg(14.0), th().ink2, cw - 34.0);
             let gw = g.size().x;
             let tx = if c.right() { cx + cw - 16.0 - gw - 14.0 } else if c == GCol::Name { cx + 30.0 } else { cx + 8.0 };
-            put(&hp, pos2(tx, cy), g, INK2);
-            chevron_down(&hp, pos2(tx + gw + 10.0, cy + 1.0), 4.0, INK2);
+            put(&hp, pos2(tx, cy), g, th().ink2);
+            chevron_down(&hp, pos2(tx + gw + 10.0, cy + 1.0), 4.0, th().ink2);
         }
-        painter.line_segment([pos2(area.left(), body.top()), pos2(area.right(), body.top())], Stroke::new(1.0, LINE));
+        painter.line_segment([pos2(area.left(), body.top()), pos2(area.right(), body.top())], Stroke::new(1.0, th().line));
 
         // ---- moving columns: drag a header, or click it for a menu ----
         let head_top = area.top();
@@ -335,7 +335,7 @@ impl PlanApp {
             }
             let r = ui.interact(hr, Id::new(("grid_head", c.key())), Sense::click_and_drag());
             if r.hovered() && self.col_drag.is_none() {
-                painter.with_clip_rect(hr).rect_filled(hr.shrink2(vec2(2.0, 6.0)), 3.0, Color32::from_black_alpha(8));
+                painter.with_clip_rect(hr).rect_filled(hr.shrink2(vec2(2.0, 6.0)), 3.0, th().hover);
                 ctx.set_cursor_icon(CursorIcon::Grab);
             }
             if r.drag_started() {
@@ -357,13 +357,13 @@ impl PlanApp {
                 let gap_x = if target == 0 { others.first().map(|x| x.1).unwrap_or(frozen_right) } else { others[target - 1].1 + others[target - 1].2 };
                 let gap_x = gap_x.clamp(frozen_right, area.right());
                 let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("col_drag")));
-                lp.line_segment([pos2(gap_x, head_top + 4.0), pos2(gap_x, area.bottom())], Stroke::new(2.0, HDR_GREEN));
+                lp.line_segment([pos2(gap_x, head_top + 4.0), pos2(gap_x, area.bottom())], Stroke::new(2.0, th().accent));
                 let title = self.gcol_title(dc);
-                let g = lp.layout_no_wrap(title, rg(14.0), INK);
+                let g = lp.layout_no_wrap(title, rg(14.0), th().ink);
                 let ghost = Rect::from_min_size(pos2(pp.x - 20.0, head_top + 6.0), vec2(g.size().x + 24.0, G_HEAD_H - 12.0));
-                lp.rect_filled(ghost, 4.0, Color32::WHITE);
-                lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, HDR_GREEN), StrokeKind::Inside);
-                lp.galley(pos2(ghost.left() + 12.0, ghost.center().y - g.size().y / 2.0), g, INK);
+                lp.rect_filled(ghost, 6.0, th().raised);
+                lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
+                lp.galley(pos2(ghost.left() + 12.0, ghost.center().y - g.size().y / 2.0), g, th().ink);
                 // scroll sideways near the edges
                 if pp.x > area.right() - 40.0 {
                     self.grid_scroll_x = (self.grid_scroll_x + 10.0).min(max_sx);
@@ -395,14 +395,14 @@ impl PlanApp {
                 // "add new task" row
                 let hovered = hover.map(|p| row.contains(p)).unwrap_or(false);
                 if hovered {
-                    bp.rect_filled(row, 0.0, HOVER);
+                    bp.rect_filled(row, 0.0, th().hover);
                 }
                 if editing_row != Some(n) {
                     let x0 = area.left() + frozen_fixed + 30.0;
                     let c = pos2(x0 - 16.0, row.center().y);
-                    bp.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(1.4, ACCENT));
-                    bp.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], Stroke::new(1.4, ACCENT));
-                    bp.text(pos2(x0, row.center().y), Align2::LEFT_CENTER, "Add new task", rg(14.5), INK2);
+                    bp.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(1.4, th().accent));
+                    bp.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], Stroke::new(1.4, th().accent));
+                    bp.text(pos2(x0, row.center().y), Align2::LEFT_CENTER, "Add new task", rg(14.5), th().ink2);
                 }
                 continue;
             }
@@ -411,11 +411,11 @@ impl PlanApp {
             let selected = self.sel.contains(&i);
             let hovered = hover.map(|p| row.contains(p)).unwrap_or(false);
             if selected && self.sel.len() > 1 {
-                bp.rect_filled(row, 0.0, Color32::from_rgb(243, 249, 243));
+                bp.rect_filled(row, 0.0, th().accent_soft);
             } else if hovered {
-                bp.rect_filled(row, 0.0, HOVER);
+                bp.rect_filled(row, 0.0, th().hover);
             }
-            bp.line_segment([pos2(area.left(), row.bottom()), pos2(area.right(), row.bottom())], Stroke::new(1.0, LINE));
+            bp.line_segment([pos2(area.left(), row.bottom()), pos2(area.right(), row.bottom())], Stroke::new(1.0, th().line));
             let done = t.percent >= 100;
             let bold = t.summary;
             let font = |s: f32| if bold { sb(s) } else { rg(s) };
@@ -425,25 +425,25 @@ impl PlanApp {
                 let cy = cell.center().y;
                 let right_text = |text: &str, f: FontId| {
                     if !text.is_empty() {
-                        let g = trunc(&p, text, f, INK, cw - 20.0);
+                        let g = trunc(&p, text, f, th().ink, cw - 20.0);
                         let w = g.size().x;
-                        put(&p, pos2(cell.right() - 16.0 - w, cy), g, INK);
+                        put(&p, pos2(cell.right() - 16.0 - w, cy), g, th().ink);
                     }
                 };
                 match c {
                     GCol::Num => {
-                        p.text(pos2(cell.center().x, cy), Align2::CENTER_CENTER, (i + 1).to_string(), rg(14.0), INK);
+                        p.text(pos2(cell.center().x, cy), Align2::CENTER_CENTER, (i + 1).to_string(), rg(14.0), th().ink);
                     }
                     GCol::Check => {
                         let cc = pos2(cell.center().x, cy);
                         if done {
-                            p.circle_filled(cc, 9.5, ACCENT);
-                            check_mark(&p, cc, 4.5, Stroke::new(1.8, Color32::WHITE));
+                            p.circle_filled(cc, 9.5, th().accent);
+                            check_mark(&p, cc, 4.5, Stroke::new(1.8, th().on_accent));
                         } else {
                             let ch = hover.map(|h| h.distance(cc) < 11.0).unwrap_or(false);
-                            p.circle_stroke(cc, 9.0, Stroke::new(1.2, INK));
+                            p.circle_stroke(cc, 9.0, Stroke::new(1.2, th().ink));
                             if ch {
-                                check_mark(&p, cc, 4.0, Stroke::new(1.3, INK2));
+                                check_mark(&p, cc, 4.0, Stroke::new(1.3, th().ink2));
                             }
                         }
                     }
@@ -453,44 +453,44 @@ impl PlanApp {
                         let is_parent = i + 1 < n && self.proj.tasks[i + 1].level > t.level;
                         if is_parent {
                             if t.collapsed {
-                                chevron_right(&p, pos2(x0 + 6.0, cy), 5.0, INK);
+                                chevron_right(&p, pos2(x0 + 6.0, cy), 5.0, th().ink);
                             } else {
-                                chevron_down(&p, pos2(x0 + 6.0, cy), 5.5, INK);
+                                chevron_down(&p, pos2(x0 + 6.0, cy), 5.5, th().ink);
                             }
                         }
                         let tx = x0 + 22.0;
                         let selected_one = selected && self.sel.len() == 1;
                         let reserve = if selected_one { 64.0 } else { 12.0 };
-                        let col = if done && !t.summary { INK2 } else { INK };
+                        let col = if done && !t.summary { th().ink2 } else { th().ink };
                         if editing_row != Some(i) || self.edit.as_ref().map(|e| e.col != Col::Name).unwrap_or(true) {
                             let g = trunc(&p, &t.name, font(15.0), col, cell.right() - tx - reserve);
                             let gw = g.size().x;
                             put(&p, pos2(tx, cy), g, col);
                             if done && !t.summary {
-                                p.line_segment([pos2(tx, cy + 1.0), pos2(tx + gw, cy + 1.0)], Stroke::new(1.0, INK2));
+                                p.line_segment([pos2(tx, cy + 1.0), pos2(tx + gw, cy + 1.0)], Stroke::new(1.0, th().ink2));
                             }
                             if t.is_milestone() {
                                 let dx = tx + gw + 10.0;
                                 let r = 4.5;
                                 p.add(Shape::convex_polygon(
                                     vec![pos2(dx, cy - r), pos2(dx + r, cy), pos2(dx, cy + r), pos2(dx - r, cy)],
-                                    INK2,
+                                    th().ink2,
                                     Stroke::NONE,
                                 ));
                             }
                         }
                         if selected_one {
                             let br = Rect::from_min_max(pos2(cell.left() + 2.0, y + 1.0), pos2(cell.right() - 2.0, y + G_ROW_H - 1.0));
-                            p.rect_stroke(br, 0.0, Stroke::new(1.5, HDR_GREEN), StrokeKind::Inside);
+                            p.rect_stroke(br, 0.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
                             let ic = pos2(cell.right() - 46.0, cy);
-                            p.circle_stroke(ic, 8.0, Stroke::new(1.2, ACCENT));
-                            p.text(ic + vec2(0.0, 0.5), Align2::CENTER_CENTER, "i", sb(11.0), ACCENT);
+                            p.circle_stroke(ic, 8.0, Stroke::new(1.2, th().accent));
+                            p.text(ic + vec2(0.0, 0.5), Align2::CENTER_CENTER, "i", sb(11.0), th().accent);
                             let dc = pos2(cell.right() - 18.0, cy);
                             for d in [-5.0, 0.0, 5.0] {
-                                p.circle_filled(dc + vec2(0.0, d), 1.4, INK);
+                                p.circle_filled(dc + vec2(0.0, d), 1.4, th().ink);
                             }
                         } else if !t.notes.trim().is_empty() {
-                            p.text(pos2(cell.right() - 14.0, cy), Align2::CENTER_CENTER, "📝", rg(12.0), INK3);
+                            crate::icons::draw(&p, crate::icons::Icon::Note, pos2(cell.right() - 14.0, cy), 13.0, th().ink3);
                         }
                     }
                     GCol::Assigned => {
@@ -498,8 +498,8 @@ impl PlanApp {
                         let mut ax = cell.left() + 8.0 + 13.0;
                         if names.len() == 1 {
                             avatar(&p, pos2(ax, cy), 13.0, &names[0]);
-                            let g = trunc(&p, &names[0], rg(15.0), INK, cw - 52.0);
-                            put(&p, pos2(ax + 21.0, cy), g, INK);
+                            let g = trunc(&p, &names[0], rg(15.0), th().ink, cw - 52.0);
+                            put(&p, pos2(ax + 21.0, cy), g, th().ink);
                         } else {
                             let fit = (((cw - 16.0) / 32.0).floor() as usize).max(1);
                             let shown = if names.len() > fit { fit - 1 } else { names.len() };
@@ -508,8 +508,8 @@ impl PlanApp {
                                 ax += 32.0;
                             }
                             if names.len() > shown {
-                                p.circle_filled(pos2(ax, cy), 13.0, CHIP);
-                                p.text(pos2(ax, cy), Align2::CENTER_CENTER, format!("+{}", names.len() - shown), sb(11.0), INK);
+                                p.circle_filled(pos2(ax, cy), 13.0, th().chip);
+                                p.text(pos2(ax, cy), Align2::CENTER_CENTER, format!("+{}", names.len() - shown), sb(11.0), th().ink);
                             }
                         }
                     }
@@ -518,16 +518,16 @@ impl PlanApp {
                         let ids: Vec<usize> = t.preds.iter().filter_map(|l| self.proj.index_of_uid(l.pred)).map(|r| r + 1).collect();
                         for (m, id) in ids.iter().enumerate() {
                             let label = id.to_string();
-                            let g = p.layout_no_wrap(label, rg(14.0), INK);
+                            let g = p.layout_no_wrap(label, rg(14.0), th().ink);
                             let w = (g.size().x + 16.0).max(28.0);
                             if dx + w > cell.right() - 6.0 {
                                 let more = ids.len() - m;
-                                p.text(pos2(dx + 2.0, cy), Align2::LEFT_CENTER, format!("+{more}"), rg(13.0), INK2);
+                                p.text(pos2(dx + 2.0, cy), Align2::LEFT_CENTER, format!("+{more}"), rg(13.0), th().ink2);
                                 break;
                             }
                             let chip = Rect::from_min_size(pos2(dx, cy - 14.0), vec2(w, 28.0));
-                            p.rect_filled(chip, 2.0, CHIP);
-                            p.galley(pos2(chip.center().x - g.size().x / 2.0, cy - g.size().y / 2.0), g, INK);
+                            p.rect_filled(chip, 2.0, th().chip);
+                            p.galley(pos2(chip.center().x - g.size().x / 2.0, cy - g.size().y / 2.0), g, th().ink);
                             dx += w + 6.0;
                         }
                     }
@@ -538,20 +538,20 @@ impl PlanApp {
                         right_text(&hours(rem), font(15.0));
                     }
                     GCol::Start => {
-                        p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, us_date(t.start), font(15.0), INK);
+                        p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, us_date(t.start), font(15.0), th().ink);
                     }
                     GCol::Finish => {
                         let label = us_date(t.finish);
                         match due_state(t.finish, t.percent, today) {
                             Some((fill, is_today)) => {
                                 let text = if is_today { "Today".to_string() } else { label };
-                                let g = p.layout_no_wrap(text, font(15.0), INK);
+                                let g = p.layout_no_wrap(text, font(15.0), th().ink);
                                 let pr = Rect::from_min_size(pos2(cell.left() + 2.0, cy - 14.0), vec2(g.size().x + 20.0, 28.0));
                                 p.rect_filled(pr, 14.0, fill);
-                                p.galley(pos2(pr.left() + 10.0, cy - g.size().y / 2.0), g, INK);
+                                p.galley(pos2(pr.left() + 10.0, cy - g.size().y / 2.0), g, th().ink);
                             }
                             None => {
-                                p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, label, font(15.0), INK);
+                                p.text(pos2(cell.left() + 8.0, cy), Align2::LEFT_CENTER, label, font(15.0), th().ink);
                             }
                         }
                     }
@@ -565,7 +565,7 @@ impl PlanApp {
         }
         // a thin divider where the side-scrolling columns start
         if max_sx > 0.0 && self.grid_scroll_x > 0.0 {
-            painter.line_segment([pos2(frozen_right, area.top()), pos2(frozen_right, area.bottom())], Stroke::new(1.0, LINE));
+            painter.line_segment([pos2(frozen_right, area.top()), pos2(frozen_right, area.bottom())], Stroke::new(1.0, th().line));
         }
 
         // ---- interaction ----
@@ -702,22 +702,24 @@ impl PlanApp {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let p = ui.painter_at(full);
-        p.rect_filled(full, 0.0, Color32::from_rgb(250, 249, 248));
+        p.rect_filled(full, 0.0, th().surface);
         let n = self.proj.tasks.len();
+        let filtering = self.filtering();
+        let phases = self.phase_colors();
         // leaf tasks grouped by progress
         let mut groups: [Vec<usize>; 3] = [vec![], vec![], vec![]];
         for (i, t) in self.proj.tasks.iter().enumerate() {
-            if t.summary {
+            if t.summary || (filtering && !self.task_matches(i)) {
                 continue;
             }
             let g = if t.percent >= 100 { 2 } else if t.percent > 0 { 1 } else { 0 };
             groups[g].push(i);
         }
         let titles = ["Not started", "In progress", "Completed"];
-        let col_w = 320.0;
-        let gap = 20.0;
-        let left = full.left() + 30.0;
-        let top = full.top() + 8.0;
+        let gap = 16.0;
+        let col_w = ((full.width() - 32.0 - 2.0 * gap) / 3.0).clamp(250.0, 440.0);
+        let left = full.left() + 16.0;
+        let top = full.top() + 14.0;
         let card_h = 112.0;
         let max_len = groups.iter().map(|g| g.len()).max().unwrap_or(0) as f32;
         let content_h = 52.0 + max_len * (card_h + 10.0) + 20.0;
@@ -736,72 +738,87 @@ impl PlanApp {
         for (g, items) in groups.iter().enumerate() {
             let cx = left + g as f32 * (col_w + gap);
             let colr = Rect::from_min_max(pos2(cx, top), pos2(cx + col_w, full.bottom()));
+            let lane = Rect::from_min_max(colr.min, pos2(colr.right(), full.bottom() + 20.0));
+            let mut lane_fill = th().sunken;
             if let (Some(_), Some(pp)) = (self.board_drag, pointer) {
                 if colr.contains(pp) {
                     drop_target = Some(g);
-                    p.rect_filled(colr, 6.0, Color32::from_rgb(237, 244, 236));
+                    lane_fill = th().accent_soft;
                 }
             }
-            p.text(pos2(cx + 4.0, top + 20.0), Align2::LEFT_CENTER, titles[g], sb(16.0), INK);
-            p.text(pos2(cx + col_w - 4.0, top + 20.0), Align2::RIGHT_CENTER, items.len().to_string(), rg(14.0), INK2);
-            let cp = p.with_clip_rect(Rect::from_min_max(pos2(cx - 4.0, top + 40.0), pos2(cx + col_w + 4.0, full.bottom())));
+            p.rect(lane, 12.0, lane_fill, Stroke::new(1.0, if lane_fill == th().accent_soft { th().accent } else { th().line }), StrokeKind::Inside);
+            let dot = [th().ink3, th().phases[4], th().success][g];
+            p.circle_filled(pos2(cx + 20.0, top + 22.0), 4.5, dot);
+            p.text(pos2(cx + 32.0, top + 22.0), Align2::LEFT_CENTER, titles[g], sb(14.0), th().ink);
+            let tw = p.layout_no_wrap(titles[g].to_string(), sb(14.0), th().ink).size().x;
+            crate::modern::pill(&p, pos2(cx + 40.0 + tw, top + 22.0), &items.len().to_string(), md(11.5), th().chip, th().ink2);
+            let cp = p.with_clip_rect(Rect::from_min_max(pos2(cx, top + 44.0), pos2(cx + col_w, full.bottom())));
             for (m, &i) in items.iter().enumerate() {
-                let y = top + 48.0 + m as f32 * (card_h + 10.0) - self.board_scroll;
+                let y = top + 50.0 + m as f32 * (card_h + 10.0) - self.board_scroll;
                 if y > full.bottom() || y + card_h < top + 40.0 {
                     continue;
                 }
-                let card = Rect::from_min_size(pos2(cx, y), vec2(col_w, card_h));
+                let card = Rect::from_min_size(pos2(cx + 10.0, y), vec2(col_w - 20.0, card_h));
                 let t = &self.proj.tasks[i];
                 let selected = self.sel.contains(&i);
                 let dragging = self.board_drag == Some(i);
-                cp.rect_filled(card.translate(vec2(0.0, 1.5)), 4.0, Color32::from_black_alpha(14));
-                cp.rect_filled(card, 4.0, if dragging { Color32::from_rgb(244, 250, 243) } else { Color32::WHITE });
-                cp.rect_stroke(card, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { HDR_GREEN } else { Color32::from_rgb(225, 223, 221) }), StrokeKind::Inside);
+                let pc = phases[i];
+                crate::modern::shadow(&cp, card, 10.0, if dragging { 18 } else { 6 }, if dragging { 6 } else { 1 });
+                cp.rect_filled(card, 10.0, if dragging { th().raised } else { th().surface });
+                cp.rect_stroke(card, 10.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { th().accent } else { th().line }), StrokeKind::Inside);
                 // progress circle + name
                 let cc = pos2(card.left() + 22.0, card.top() + 24.0);
                 if t.percent >= 100 {
-                    cp.circle_filled(cc, 9.0, ACCENT);
-                    check_mark(&cp, cc, 4.3, Stroke::new(1.7, Color32::WHITE));
+                    cp.circle_filled(cc, 9.0, th().success);
+                    check_mark(&cp, cc, 4.3, Stroke::new(1.7, th().on_accent));
                 } else {
-                    cp.circle_stroke(cc, 8.5, Stroke::new(1.2, INK));
+                    cp.circle_stroke(cc, 8.5, Stroke::new(1.5, th().line_strong));
                 }
-                let col = if t.percent >= 100 { INK2 } else { INK };
-                let g = trunc(&cp, &t.name, rg(15.0), col, col_w - 54.0);
+                let col = if t.percent >= 100 { th().ink2 } else { th().ink };
+                let g = trunc(&cp, &t.name, md(14.5), col, card.width() - 54.0);
                 let gw = put(&cp, pos2(card.left() + 40.0, cc.y), g, col);
                 if t.percent >= 100 {
-                    cp.line_segment([pos2(card.left() + 40.0, cc.y + 1.0), pos2(card.left() + 40.0 + gw, cc.y + 1.0)], Stroke::new(1.0, INK2));
+                    cp.line_segment([pos2(card.left() + 40.0, cc.y + 1.0), pos2(card.left() + 40.0 + gw, cc.y + 1.0)], Stroke::new(1.0, th().ink2));
                 }
                 if let Some(pn) = parents.get(i).and_then(|x| x.as_ref()) {
-                    let g = trunc(&cp, pn, rg(13.0), INK2, col_w - 54.0);
-                    put(&cp, pos2(card.left() + 40.0, card.top() + 46.0), g, INK2);
+                    let g = cp.layout_no_wrap(pn.clone(), md(11.5), deepen(pc));
+                    let tr = Rect::from_min_size(pos2(card.left() + 40.0, card.top() + 37.0), vec2((g.size().x + 22.0).min(card.width() - 60.0), 20.0));
+                    cp.rect_filled(tr, 6.0, mix(th().surface, pc, if th().dark { 0.22 } else { 0.12 }));
+                    cp.circle_filled(pos2(tr.left() + 9.0, tr.center().y), 3.0, pc);
+                    cp.with_clip_rect(tr.intersect(cp.clip_rect())).galley(pos2(tr.left() + 16.0, tr.center().y - g.size().y / 2.0), g, deepen(pc));
                 }
                 // progress bar
-                let bar = Rect::from_min_size(pos2(card.left() + 40.0, card.top() + 62.0), vec2(col_w - 60.0, 4.0));
-                cp.rect_filled(bar, 2.0, LINE);
-                cp.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * t.percent as f32 / 100.0, 4.0)), 2.0, ACCENT);
+                let bar = Rect::from_min_size(pos2(card.left() + 40.0, card.top() + 66.0), vec2(card.width() - 92.0, 5.0));
+                cp.rect_filled(bar, 2.5, th().chip);
+                if t.percent > 0 {
+                    cp.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * t.percent as f32 / 100.0).max(5.0), 5.0)), 2.5, if t.percent >= 100 { th().success } else { pc });
+                }
+                cp.text(pos2(card.right() - 14.0, bar.center().y), Align2::RIGHT_CENTER, format!("{}%", t.percent), md(11.5), th().ink2);
                 // due date and people
                 let by = card.bottom() - 22.0;
                 let label = us_date(t.finish);
                 match due_state(t.finish, t.percent, self.today) {
                     Some((fill, is_today)) => {
                         let text = if is_today { "Today".to_string() } else { label };
-                        let g = cp.layout_no_wrap(text, rg(13.0), INK);
-                        let pr = Rect::from_min_size(pos2(card.left() + 34.0, by - 11.0), vec2(g.size().x + 16.0, 22.0));
+                        let g = cp.layout_no_wrap(text, md(12.0), th().ink);
+                        let pr = Rect::from_min_size(pos2(card.left() + 34.0, by - 11.0), vec2(g.size().x + 30.0, 22.0));
                         cp.rect_filled(pr, 11.0, fill);
-                        cp.galley(pos2(pr.left() + 8.0, by - g.size().y / 2.0), g, INK);
+                        crate::icons::draw(&cp, crate::icons::Icon::Clock, pos2(pr.left() + 13.0, by), 11.0, th().ink2);
+                        cp.galley(pos2(pr.left() + 22.0, by - g.size().y / 2.0), g, th().ink);
                     }
                     None => {
-                        cp.text(pos2(card.left() + 40.0, by), Align2::LEFT_CENTER, label, rg(13.0), INK2);
+                        crate::icons::draw(&cp, crate::icons::Icon::Clock, pos2(card.left() + 46.0, by), 11.0, th().ink3);
+                        cp.text(pos2(card.left() + 56.0, by), Align2::LEFT_CENTER, label, rg(12.5), th().ink2);
                     }
                 }
                 let mut ax = card.right() - 22.0;
                 for u in t.resources.iter().rev().take(4) {
                     if let Some(r) = self.proj.resources.iter().find(|r| r.uid == *u) {
-                        avatar(&cp, pos2(ax, by), 12.0, &r.name);
-                        ax -= 28.0;
+                        avatar(&cp, pos2(ax, by), 11.0, &r.name);
+                        ax -= 18.0;
                     }
                 }
-                let resp = ui.interact(card.intersect(Rect::from_min_max(pos2(cx - 4.0, top + 40.0), full.max)), Id::new(("card", i)), Sense::click_and_drag());
+                let resp = ui.interact(card.intersect(Rect::from_min_max(pos2(cx, top + 44.0), full.max)), Id::new(("card", i)), Sense::click_and_drag());
                 if resp.clicked() {
                     if (pointer.map(|pp| pp.distance(cc) < 12.0)).unwrap_or(false) {
                         self.sel = vec![i];
@@ -832,10 +849,10 @@ impl PlanApp {
                 if i < n {
                     let ghost = Rect::from_min_size(pp - vec2(40.0, 20.0), vec2(240.0, 40.0));
                     let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("card_ghost")));
-                    lp.rect_filled(ghost, 4.0, Color32::WHITE);
-                    lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, HDR_GREEN), StrokeKind::Inside);
-                    let g = trunc(&lp, &self.proj.tasks[i].name, rg(14.0), INK, 220.0);
-                    put(&lp, pos2(ghost.left() + 10.0, ghost.center().y), g, INK);
+                    lp.rect_filled(ghost, 6.0, th().raised);
+                    lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
+                    let g = trunc(&lp, &self.proj.tasks[i].name, rg(14.0), th().ink, 220.0);
+                    put(&lp, pos2(ghost.left() + 10.0, ghost.center().y), g, th().ink);
                 }
             }
             if released {
@@ -861,7 +878,7 @@ impl PlanApp {
             }
         }
         if groups.iter().all(|g| g.is_empty()) {
-            p.text(full.center(), Align2::CENTER_CENTER, "No tasks yet. Add tasks in the Grid view.", rg(15.0), INK2);
+            p.text(full.center(), Align2::CENTER_CENTER, "No tasks yet. Add tasks in the Grid view.", rg(15.0), th().ink2);
         }
     }
 

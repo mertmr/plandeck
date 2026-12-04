@@ -4,28 +4,15 @@ use crate::app::*;
 use crate::model::*;
 use egui::*;
 
-pub const BAR: Color32 = Color32::from_rgb(132, 172, 226);
-pub const BAR_BORDER: Color32 = Color32::from_rgb(76, 118, 190);
-pub const PROGRESS: Color32 = Color32::from_rgb(30, 64, 130);
-pub const CRIT: Color32 = Color32::from_rgb(232, 104, 100);
-pub const CRIT_BORDER: Color32 = Color32::from_rgb(178, 40, 40);
-pub const SUMMARY: Color32 = Color32::from_rgb(58, 58, 58);
-pub const MANUAL: Color32 = Color32::from_rgb(120, 198, 196);
-pub const MANUAL_BORDER: Color32 = Color32::from_rgb(40, 128, 126);
-pub const BASELINE: Color32 = Color32::from_rgb(178, 178, 178);
-pub const LINK: Color32 = Color32::from_rgb(66, 96, 156);
-pub const WEEKEND: Color32 = Color32::from_rgb(242, 242, 242);
-pub const TODAY: Color32 = Color32::from_rgb(52, 160, 90);
 
-/// Draw text as "bold" by drawing it twice with a small offset.
+/// Draw text in the semibold face.
 pub fn bold_text(p: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
-    p.text(pos, align, text, FontId::proportional(size), color);
-    p.text(pos + vec2(0.6, 0.0), align, text, FontId::proportional(size), color);
+    p.text(pos, align, text, crate::modern::sb(size), color);
 }
 
 /// Left margin of a view (kept blank in the current look).
 pub fn draw_view_strip(ui: &Ui, rect: Rect, _label: &str) {
-    ui.painter_at(rect).rect_filled(rect, 0.0, Color32::WHITE);
+    let _ = (ui, rect);
 }
 
 pub fn diamond(p: &Painter, c: Pos2, r: f32, fill: Color32) {
@@ -35,7 +22,6 @@ pub fn diamond(p: &Painter, c: Pos2, r: f32, fill: Color32) {
 /// Simple scrollbar; returns the new offset.
 pub fn scrollbar(ui: &mut Ui, rect: Rect, vertical: bool, offset: f32, content: f32, view: f32, id: &str) -> f32 {
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, Color32::WHITE);
     if content <= view + 0.5 {
         return 0.0;
     }
@@ -44,13 +30,14 @@ pub fn scrollbar(ui: &mut Ui, rect: Rect, vertical: bool, offset: f32, content: 
     let max_off = content - view;
     let pos = offset / max_off * (track - thumb);
     let thumb_rect = if vertical {
-        Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + pos), vec2(rect.width() - 4.0, thumb))
+        Rect::from_min_size(pos2(rect.right() - 8.0, rect.top() + pos + 2.0), vec2(5.0, thumb - 4.0))
     } else {
-        Rect::from_min_size(pos2(rect.left() + pos, rect.top() + 2.0), vec2(thumb, rect.height() - 4.0))
+        Rect::from_min_size(pos2(rect.left() + pos + 2.0, rect.bottom() - 8.0), vec2(thumb - 4.0, 5.0))
     };
     let resp = ui.interact(rect, ui.id().with(id), Sense::click_and_drag());
-    let col = if resp.dragged() || resp.hovered() { Color32::from_rgb(138, 136, 134) } else { Color32::from_rgb(200, 198, 196) };
-    p.rect_filled(thumb_rect, 4.0, col);
+    let col = if resp.dragged() || resp.hovered() { th().ink3 } else { th().line_strong };
+    let thumb_rect = if resp.dragged() || resp.hovered() { thumb_rect.expand2(if vertical { vec2(1.0, 0.0) } else { vec2(0.0, 1.0) }) } else { thumb_rect };
+    p.rect_filled(thumb_rect, 3.0, col);
     let mut off = offset;
     if resp.dragged() {
         let d = if vertical { resp.drag_delta().y } else { resp.drag_delta().x };
@@ -123,7 +110,7 @@ impl PlanApp {
     pub fn task_view(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let strip = Rect::from_min_max(full.min, pos2(full.left() + 14.0, full.bottom()));
+        let strip = Rect::from_min_max(full.min, pos2(full.left() + 6.0, full.bottom()));
         draw_view_strip(ui, strip, self.view.label());
         let area = Rect::from_min_max(pos2(strip.right(), full.top()), full.max);
         let sheet_only = self.view == View::TaskSheet;
@@ -187,8 +174,14 @@ impl PlanApp {
 
         if !sheet_only {
             let resp = ui.interact(split_rect, ui.id().with("splitter"), Sense::drag());
-            let col = if resp.hovered() || resp.dragged() { Color32::from_rgb(170, 200, 180) } else { Color32::from_rgb(225, 225, 225) };
-            ui.painter().rect_filled(split_rect, 0.0, col);
+            let active = resp.hovered() || resp.dragged();
+            let cx = split_rect.center().x;
+            ui.painter().rect_filled(split_rect, 0.0, th().surface);
+            ui.painter().line_segment([pos2(cx, split_rect.top()), pos2(cx, split_rect.bottom())], Stroke::new(if active { 2.0 } else { 1.0 }, if active { th().accent } else { th().line_strong }));
+            if active {
+                let grip = Rect::from_center_size(pos2(cx, split_rect.top() + HEADER_H / 2.0), vec2(5.0, 22.0));
+                ui.painter().rect_filled(grip, 2.5, th().accent);
+            }
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
@@ -201,22 +194,22 @@ impl PlanApp {
             let content = span.max(self.scroll_x + gantt_rect.width());
             self.scroll_x = scrollbar(ui, hr, false, self.scroll_x, content, gantt_rect.width(), "hscroll");
             let tr = Rect::from_min_max(pos2(table_rect.left(), table_rect.bottom()), pos2(table_rect.right(), area.bottom()));
-            ui.painter().rect_filled(tr, 0.0, Color32::from_rgb(246, 246, 246));
+            ui.painter().rect_filled(tr, 0.0, th().sunken);
         } else {
             let hr = Rect::from_min_max(pos2(table_rect.left(), table_rect.bottom()), pos2(table_rect.right(), area.bottom()));
-            ui.painter().rect_filled(hr, 0.0, Color32::from_rgb(246, 246, 246));
+            ui.painter().rect_filled(hr, 0.0, th().sunken);
         }
         let vr = Rect::from_min_max(pos2(area.right() - sb, area.top() + HEADER_H), pos2(area.right(), area.bottom() - sb));
         self.scroll_y = scrollbar(ui, vr, true, self.scroll_y, content_h, body_h, "vscroll");
         let corner = Rect::from_min_max(pos2(area.right() - sb, area.top()), pos2(area.right(), area.top() + HEADER_H));
-        ui.painter().rect_filled(corner, 0.0, HEADER_BG);
+        ui.painter().rect_filled(corner, 0.0, th().surface);
     }
 
     fn draw_table(&mut self, ui: &mut Ui, rect: Rect, cols: &[Col], vis: &[usize]) {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        painter.rect_filled(rect, 0.0, th().surface);
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
-        painter.rect_filled(header, 0.0, HEADER_BG);
+        painter.rect_filled(header, 0.0, th().sunken);
         let n = self.proj.tasks.len();
         let mut col_x: Vec<(Col, f32, f32)> = vec![];
         let mut x = rect.left();
@@ -228,7 +221,7 @@ impl PlanApp {
         let body = Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max);
         let bp = ui.painter_at(body);
         if let Some(&(_, ix, iw)) = col_x.iter().find(|c| c.0 == Col::Id) {
-            bp.rect_filled(Rect::from_min_max(pos2(ix, body.top()), pos2(ix + iw, body.bottom())), 0.0, HEADER_BG);
+            bp.rect_filled(Rect::from_min_max(pos2(ix, body.top()), pos2(ix + iw, body.bottom())), 0.0, th().surface);
         }
 
         let first = (self.scroll_y / ROW_H).floor().max(0.0) as usize;
@@ -242,28 +235,29 @@ impl PlanApp {
                 let i = vis[k];
                 let selected = self.sel.contains(&i);
                 if selected {
-                    bp.rect_filled(row_rect, 0.0, SEL_BG);
+                    bp.rect_filled(row_rect, 0.0, th().accent_soft);
+                    bp.rect_filled(Rect::from_min_size(row_rect.min, vec2(3.0, ROW_H)), 0.0, th().accent);
                 }
                 for &(c, cx, cw) in &col_x {
                     let cell = Rect::from_min_size(pos2(cx, y), vec2(cw, ROW_H));
                     if c == Col::Id && selected {
-                        bp.rect_filled(cell, 0.0, Color32::from_rgb(222, 238, 220));
+                        bp.rect_filled(cell, 0.0, th().accent_soft);
                     }
                     self.draw_cell(ui, &bp, cell, i, c, &wbs, &roll);
                 }
             }
-            bp.line_segment([pos2(rect.left(), y + ROW_H), pos2(rect.right(), y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(234, 234, 234)));
+            bp.line_segment([pos2(rect.left(), y + ROW_H), pos2(rect.right(), y + ROW_H)], Stroke::new(1.0, th().line));
         }
         for &(c, cx, cw) in &col_x {
-            painter.line_segment([pos2(cx + cw, rect.top() + 10.0), pos2(cx + cw, rect.top() + HEADER_H - 10.0)], Stroke::new(1.0, GRID));
+            painter.line_segment([pos2(cx + cw, rect.top() + 10.0), pos2(cx + cw, rect.top() + HEADER_H - 10.0)], Stroke::new(1.0, th().line));
             let hr = Rect::from_min_size(pos2(cx, rect.top()), vec2(cw, HEADER_H));
             let hp = painter.with_clip_rect(hr.intersect(rect));
             if c == Col::Info {
-                hp.text(hr.center(), Align2::CENTER_CENTER, "ℹ", FontId::proportional(13.0), MUTED);
+                crate::icons::draw(&hp, crate::icons::Icon::Info, hr.center(), 13.0, th().ink3);
             } else {
-                let g = hp.layout(self.col_title(c), FontId::proportional(14.0), MUTED, cw - 6.0);
-                let gp = pos2(hr.left() + 5.0, hr.center().y - g.size().y / 2.0);
-                hp.galley(gp, g, TEXT);
+                let g = crate::modern::trunc(&hp, &self.col_title(c), crate::modern::md(12.5), th().ink2, cw - 10.0);
+                let gp = pos2(hr.left() + 6.0, hr.center().y - g.size().y / 2.0);
+                hp.galley(gp, g, th().ink2);
             }
             let handle = Rect::from_min_max(pos2(cx + cw - 3.0, rect.top()), pos2(cx + cw + 3.0, rect.top() + HEADER_H));
             if handle.intersects(rect) {
@@ -276,7 +270,7 @@ impl PlanApp {
                 }
             }
         }
-        painter.line_segment([pos2(rect.left(), header.bottom()), pos2(rect.right(), header.bottom())], Stroke::new(1.0, GRID));
+        painter.line_segment([pos2(rect.left(), header.bottom()), pos2(rect.right(), header.bottom())], Stroke::new(1.0, th().line));
 
         // ---- moving columns by dragging their headers ----
         for &(c, cx, cw) in &col_x {
@@ -305,12 +299,12 @@ impl PlanApp {
                 let target = others.iter().filter(|x| x.1 + x.2 / 2.0 < pp.x).count();
                 let gap_x = if target == 0 { others.first().map(|x| x.1).unwrap_or(rect.left()) } else { others[target - 1].1 + others[target - 1].2 };
                 let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("table_col_drag")));
-                lp.line_segment([pos2(gap_x.clamp(rect.left(), rect.right()), rect.top() + 4.0), pos2(gap_x.clamp(rect.left(), rect.right()), rect.bottom())], Stroke::new(2.0, GREEN));
-                let g = lp.layout_no_wrap(self.col_title(dc), FontId::proportional(14.0), TEXT);
+                lp.line_segment([pos2(gap_x.clamp(rect.left(), rect.right()), rect.top() + 4.0), pos2(gap_x.clamp(rect.left(), rect.right()), rect.bottom())], Stroke::new(2.0, th().accent));
+                let g = lp.layout_no_wrap(self.col_title(dc), FontId::proportional(14.0), th().ink);
                 let ghost = Rect::from_min_size(pos2(pp.x - 20.0, rect.top() + 6.0), vec2(g.size().x + 24.0, HEADER_H - 12.0));
-                lp.rect_filled(ghost, 4.0, Color32::WHITE);
-                lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, GREEN), StrokeKind::Inside);
-                lp.galley(pos2(ghost.left() + 12.0, ghost.center().y - g.size().y / 2.0), g, TEXT);
+                lp.rect_filled(ghost, 6.0, th().raised);
+                lp.rect_stroke(ghost, 4.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
+                lp.galley(pos2(ghost.left() + 12.0, ghost.center().y - g.size().y / 2.0), g, th().ink);
                 ctx.request_repaint();
                 if released || !down {
                     let mut order: Vec<Col> = others.iter().map(|x| x.0).collect();
@@ -407,43 +401,18 @@ impl PlanApp {
                 }
             }
         }
-        let mut chosen = None;
-        resp.context_menu(|ui| {
-            ui.set_min_width(190.0);
-            for (label, act) in [
-                ("ℹ  Task Information…", Action::TaskInfo),
-                ("📝  Notes…", Action::Notes),
-                ("➕  Insert Task", Action::InsertTask),
-                ("◆  Insert Milestone", Action::InsertMilestone),
-                ("🗑  Delete Task", Action::Delete),
-                ("➡  Indent", Action::Indent),
-                ("⬅  Outdent", Action::Outdent),
-                ("🔗  Link Selected Tasks", Action::Link),
-                ("✂  Unlink Tasks", Action::Unlink),
-                ("📌  Manually Schedule", Action::SetMode(TaskMode::Manual)),
-                ("⚙  Auto Schedule", Action::SetMode(TaskMode::Auto)),
-            ] {
-                if matches!(act, Action::InsertTask | Action::Indent | Action::SetMode(TaskMode::Manual)) {
-                    ui.separator();
-                }
-                if ui.button(label).clicked() {
-                    chosen = Some(act);
-                }
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                for p in [0u8, 25, 50, 75, 100] {
-                    if ui.small_button(format!("{p}%")).clicked() {
-                        chosen = Some(Action::Percent(p));
+        if resp.secondary_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (k, _, _) = locate(pos);
+                if k < vis.len() {
+                    let i = vis[k];
+                    if !self.sel.contains(&i) {
+                        self.sel = vec![i];
+                        self.anchor = Some(i);
                     }
+                    self.menu = Some((Menu::Row(i), pos));
                 }
-            });
-            if chosen.is_some() {
-                ui.close();
             }
-        });
-        if let Some(a) = chosen {
-            self.actions.push(a);
         }
 
         self.cell_editor(ui, body, &col_x, vis);
@@ -472,8 +441,8 @@ impl PlanApp {
     /// Text box over a cell; commits the value when done and moves to the next cell.
     pub fn run_cell_editor(&mut self, ui: &mut Ui, cell: Rect, mut e: CellEdit, font_size: f32) {
         let n = self.proj.tasks.len();
-        ui.painter().rect_filled(cell, 0.0, Color32::WHITE);
-        ui.painter().rect_stroke(cell, 0.0, Stroke::new(1.5, GREEN), StrokeKind::Inside);
+        ui.painter().rect_filled(cell, 0.0, th().surface);
+        ui.painter().rect_stroke(cell, 0.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
         let id = Id::new("plandeck_cell_edit");
         let te = TextEdit::singleline(&mut e.text)
             .id(id)
@@ -555,23 +524,24 @@ impl PlanApp {
         let is_parent = i + 1 < n && self.proj.tasks[i + 1].level > t.level;
         match c {
             Col::Id => {
-                p.text(cell.center(), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(12.0), MUTED);
+                p.text(cell.center(), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(12.0), th().ink2);
             }
             Col::Info => {
-                let mut icons: Vec<(&str, Color32, String)> = vec![];
+                use crate::icons::Icon;
+                let mut icons: Vec<(Icon, Color32, String)> = vec![];
                 if t.percent >= 100 && !t.summary {
-                    icons.push(("✔", Color32::from_rgb(40, 140, 70), "This task is complete.".into()));
+                    icons.push((Icon::Check, th().success, "This task is complete.".into()));
                 }
                 if !t.notes.is_empty() {
-                    icons.push(("📝", Color32::from_rgb(160, 120, 40), format!("Notes: {}", t.notes)));
+                    icons.push((Icon::Note, th().ink3, format!("Notes: {}", t.notes)));
                 }
                 if t.overallocated {
-                    icons.push(("⚠", Color32::from_rgb(210, 50, 50), "A resource on this task has overlapping work (overallocated).".into()));
+                    icons.push((Icon::Alert, th().danger, "A resource on this task has overlapping work (overallocated).".into()));
                 }
-                let mut x = cell.left() + 2.0;
+                let mut x = cell.left() + 9.0;
                 for (ic, col, _) in icons.iter().take(2) {
-                    p.text(pos2(x, cell.center().y), Align2::LEFT_CENTER, *ic, FontId::proportional(11.0), *col);
-                    x += 11.0;
+                    crate::icons::draw(&p, *ic, pos2(x, cell.center().y), 12.0, *col);
+                    x += 14.0;
                 }
                 if !icons.is_empty() && ui.rect_contains_pointer(cell) && ui.ctx().dragged_id().is_none() {
                     let tip: Vec<String> = icons.iter().map(|x| x.2.clone()).collect();
@@ -585,21 +555,21 @@ impl PlanApp {
             Col::Mode => {
                 let c0 = cell.center();
                 if t.summary {
-                    p.rect_filled(Rect::from_center_size(c0, vec2(16.0, 5.0)), 0.0, SUMMARY);
+                    p.rect_filled(Rect::from_center_size(c0, vec2(16.0, 5.0)), 0.0, th().summary);
                 } else if t.mode == TaskMode::Manual {
-                    p.text(c0, Align2::CENTER_CENTER, "📌", FontId::proportional(12.0), Color32::from_rgb(60, 120, 140));
+                    crate::icons::draw(&p, crate::icons::Icon::Flag, c0, 12.0, th().manual);
                 } else {
                     let r = Rect::from_center_size(c0 - vec2(3.0, 0.0), vec2(12.0, 7.0));
-                    p.rect_filled(r, 1.0, BAR_BORDER);
+                    p.rect_filled(r, 1.0, deepen(th().accent));
                     p.add(Shape::convex_polygon(
                         vec![pos2(r.right() + 1.0, c0.y - 5.0), pos2(r.right() + 7.0, c0.y), pos2(r.right() + 1.0, c0.y + 5.0)],
-                        BAR_BORDER,
+                        deepen(th().accent),
                         Stroke::NONE,
                     ));
                 }
             }
             Col::Wbs => {
-                p.text(lc, Align2::LEFT_CENTER, wbs.get(i).cloned().unwrap_or_default(), font, TEXT);
+                p.text(lc, Align2::LEFT_CENTER, wbs.get(i).cloned().unwrap_or_default(), font, th().ink);
             }
             Col::Name => {
                 let indent = (t.level as f32 - 1.0) * 16.0;
@@ -607,7 +577,7 @@ impl PlanApp {
                 if is_parent {
                     let cx = cell.left() + indent + 9.0;
                     let cy = cell.center().y;
-                    let col = Color32::from_rgb(90, 90, 90);
+                    let col = th().ink3;
                     if t.collapsed {
                         p.add(Shape::convex_polygon(vec![pos2(cx - 3.0, cy - 5.0), pos2(cx + 3.0, cy), pos2(cx - 3.0, cy + 5.0)], col, Stroke::NONE));
                     } else {
@@ -615,22 +585,22 @@ impl PlanApp {
                     }
                 }
                 if t.summary {
-                    bold_text(&p, pos2(tx, cell.center().y), Align2::LEFT_CENTER, &t.name, 13.0, TEXT);
+                    bold_text(&p, pos2(tx, cell.center().y), Align2::LEFT_CENTER, &t.name, 13.0, th().ink);
                 } else {
-                    p.text(pos2(tx, cell.center().y), Align2::LEFT_CENTER, &t.name, font, TEXT);
+                    p.text(pos2(tx, cell.center().y), Align2::LEFT_CENTER, &t.name, font, th().ink);
                 }
             }
             Col::Work => {
                 let s = format!("{} hrs", fmt_num(roll.get(i).map(|r| r.1).unwrap_or(0.0)));
-                p.text(lc, Align2::LEFT_CENTER, s, font, TEXT);
+                p.text(lc, Align2::LEFT_CENTER, s, font, th().ink);
             }
             Col::Cost => {
                 let s = money(roll.get(i).map(|r| r.0).unwrap_or(0.0), &self.proj.currency);
-                p.text(pos2(cell.right() - 5.0, cell.center().y), Align2::RIGHT_CENTER, s, font, TEXT);
+                p.text(pos2(cell.right() - 5.0, cell.center().y), Align2::RIGHT_CENTER, s, font, th().ink);
             }
             _ => {
                 let s = self.cell_text(i, c);
-                let col = if c == Col::Slack && t.slack <= 0 && !t.summary { CRIT_BORDER } else { TEXT };
+                let col = if c == Col::Slack && t.slack <= 0 && !t.summary { th().danger } else { th().ink };
                 if t.summary {
                     bold_text(&p, lc, Align2::LEFT_CENTER, &s, 13.0, col);
                 } else {

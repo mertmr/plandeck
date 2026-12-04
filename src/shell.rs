@@ -2,26 +2,33 @@
 
 use crate::app::*;
 use crate::dialogs::Dialog;
+use crate::modern::{CARD_R, PAD, SUMMARY_H, TOOLBAR_H, TOPBAR_H};
 use egui::*;
 
 impl PlanApp {
+    fn resolve_theme(&mut self, ctx: &Context) {
+        let dark = match self.prefs.theme {
+            crate::theme::ThemeMode::Light => false,
+            crate::theme::ThemeMode::Dark => true,
+            crate::theme::ThemeMode::System => std::env::var("PLANDECK_THEME").map(|v| v == "dark").unwrap_or_else(|_| ctx.system_theme() == Some(Theme::Dark)),
+        };
+        if self.dark_applied != Some(dark) {
+            crate::theme::apply(ctx, dark);
+            self.dark_applied = Some(dark);
+        }
+    }
+
     fn keyboard(&mut self, ctx: &Context) {
-        if self.dialog.is_some() || self.palette.is_some() {
+        if self.dialog.is_some() {
             return;
         }
-        let editing = self.edit.is_some() || ctx.memory(|m| m.focused().is_some());
+        let editing = self.edit.is_some() || self.palette.is_some() || ctx.memory(|m| m.focused().is_some());
         let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet);
-        let mut acts = vec![];
         let menu_closed = self.menu.is_none();
         let mut clear_sel = false;
+        let mut acts = vec![];
         ctx.input_mut(|i| {
             let cmd = Modifiers::COMMAND;
-            if i.consume_key(cmd, Key::K) || i.consume_key(cmd | Modifiers::SHIFT, Key::P) {
-                acts.push(Action::CommandPalette);
-            }
-            if i.consume_key(cmd, Key::F) {
-                acts.push(Action::FindTask);
-            }
             if i.consume_key(cmd | Modifiers::SHIFT, Key::S) {
                 acts.push(Action::SaveAs);
             }
@@ -40,25 +47,27 @@ impl PlanApp {
             if i.consume_key(cmd, Key::N) {
                 acts.push(Action::New);
             }
+            if i.consume_key(cmd, Key::K) {
+                acts.push(Action::CommandPalette);
+            }
+            if i.consume_key(cmd, Key::F) {
+                acts.push(Action::FocusSearch);
+            }
+            if i.consume_key(cmd, Key::Backslash) {
+                acts.push(Action::ToggleSidebar);
+            }
+            let views = [View::Grid, View::Board, View::Gantt, View::Tracking, View::TaskSheet, View::Calendar, View::Network, View::Resources];
+            let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
+            for (k, v) in keys.iter().zip(views) {
+                if i.consume_key(cmd, *k) {
+                    acts.push(Action::SetView(v));
+                }
+            }
             if editing {
                 return;
             }
             if i.consume_key(Modifiers::NONE, Key::F1) {
                 acts.push(Action::About);
-            }
-            for (k, v) in [
-                (Key::Num1, View::Grid),
-                (Key::Num2, View::Board),
-                (Key::Num3, View::Gantt),
-                (Key::Num4, View::Tracking),
-                (Key::Num5, View::TaskSheet),
-                (Key::Num6, View::Calendar),
-                (Key::Num7, View::Network),
-                (Key::Num8, View::Resources),
-            ] {
-                if i.consume_key(cmd, k) {
-                    acts.push(Action::SetView(v));
-                }
             }
             if i.consume_key(cmd, Key::A) {
                 acts.push(Action::SelectAll);
@@ -108,7 +117,7 @@ impl PlanApp {
             self.res_sel = None;
         }
         // Start typing on a selected row to rename it (or to add a task when nothing is selected).
-        if !editing && self.menu.is_none() && task_view {
+        if !editing && menu_closed && task_view {
             let typed = ctx.input_mut(|i| {
                 if i.modifiers.command || i.modifiers.ctrl {
                     return None;
@@ -130,7 +139,7 @@ impl PlanApp {
                 return;
             }
         }
-        if !editing && self.menu.is_none() && task_view {
+        if !editing && menu_closed && task_view {
             let (up, down, f2, enter) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowUp) && i.modifiers.is_none(),
@@ -234,59 +243,70 @@ impl PlanApp {
 impl eframe::App for PlanApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.resolve_theme(&ctx);
         self.handle_screenshot(&ctx);
         self.handle_drops(&ctx);
-        self.keyboard(&ctx);
+        if self.palette.is_none() {
+            self.keyboard(&ctx);
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
         }
 
-        Panel::top("app_header")
-            .frame(Frame::NONE.fill(crate::modern::HDR_GREEN))
-            .exact_size(crate::modern::HEADER_BAR_H)
+        let t = th();
+        Panel::left("sidebar")
+            .frame(Frame::NONE.fill(t.sidebar))
+            .exact_size(self.sidebar_width())
             .resizable(false)
             .show_separator_line(false)
-            .show(ui, |ui| self.app_header(ui));
-        Panel::left("rail")
-            .frame(Frame::NONE.fill(Color32::WHITE))
-            .exact_size(crate::modern::RAIL_W)
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.rail(ui));
-        Panel::top("page_header")
-            .frame(Frame::NONE.fill(Color32::WHITE))
-            .exact_size(crate::modern::PAGE_H)
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.page_header(ui));
-        Panel::top("toolbar")
-            .frame(Frame::NONE.fill(Color32::WHITE))
-            .exact_size(crate::modern::TOOLBAR_H)
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.toolbar(ui));
-        if self.show_timeline && matches!(self.view, View::Gantt | View::Tracking | View::TaskSheet) {
-            Panel::top("timeline")
-                .frame(Frame::NONE.fill(Color32::WHITE))
-                .exact_size(66.0)
-                .resizable(false)
-                .show(ui, |ui| self.timeline(ui));
-        }
-        CentralPanel::default().frame(Frame::NONE.fill(Color32::WHITE)).show(ui, |ui| match self.view {
-            View::Grid => self.grid_view(ui),
-            View::Board => self.board_view(ui),
-            View::Gantt | View::Tracking | View::TaskSheet => self.task_view(ui),
-            View::Resources => self.resource_sheet(ui),
-            View::Network => self.network(ui),
-            View::Calendar => self.calendar_view(ui),
+            .show(ui, |ui| self.sidebar(ui));
+        CentralPanel::default().frame(Frame::NONE.fill(t.bg)).show(ui, |ui| {
+            let full = ui.max_rect();
+            let top = Rect::from_min_size(full.min, vec2(full.width(), TOPBAR_H));
+            self.topbar(ui, top);
+            let tb = Rect::from_min_size(pos2(full.left(), top.bottom()), vec2(full.width(), TOOLBAR_H));
+            self.toolbar(ui, tb);
+            let mut y = tb.bottom() + 2.0;
+            if matches!(self.view, View::Grid | View::Board) && !self.prefs.hide_summary && full.height() > 560.0 {
+                let sr = Rect::from_min_max(pos2(full.left() + PAD, y), pos2(full.right() - PAD, y + SUMMARY_H));
+                self.summary_cards(ui, sr);
+                y = sr.bottom() + 14.0;
+            }
+            let card = Rect::from_min_max(pos2(full.left() + PAD, y), pos2(full.right() - PAD, full.bottom() - PAD));
+            let p = ui.painter().clone();
+            crate::modern::shadow(&p, card, CARD_R, 10, 1);
+            p.rect_filled(card, CARD_R, t.surface);
+            let mut inner = card.shrink(1.0);
+            if self.show_timeline && matches!(self.view, View::Gantt | View::Tracking | View::TaskSheet) {
+                let tr = Rect::from_min_size(inner.min, vec2(inner.width(), 66.0));
+                let mut cui = ui.new_child(UiBuilder::new().max_rect(tr));
+                cui.set_clip_rect(tr);
+                self.timeline(&mut cui);
+                p.line_segment([pos2(tr.left(), tr.bottom()), pos2(tr.right(), tr.bottom())], Stroke::new(1.0, t.line));
+                inner.min.y = tr.bottom() + 1.0;
+            }
+            let mut cui = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("view"));
+            cui.set_clip_rect(inner);
+            match self.view {
+                View::Grid => self.grid_view(&mut cui),
+                View::Board => self.board_view(&mut cui),
+                View::Gantt | View::Tracking | View::TaskSheet => self.task_view(&mut cui),
+                View::Resources => self.resource_sheet(&mut cui),
+                View::Network => self.network(&mut cui),
+                View::Calendar => self.calendar_view(&mut cui),
+            }
+            // round the card's corners over whatever the view painted, then outline it
+            let fg = ui.painter().clone().with_layer_id(LayerId::new(Order::Middle, Id::new("card_mask"))).with_clip_rect(full);
+            crate::modern::mask_corners(&fg, card, CARD_R, t.bg);
+            fg.rect_stroke(card, CARD_R, Stroke::new(1.0, t.line), StrokeKind::Inside);
         });
         self.show_menu(&ctx);
+        self.show_palette(&ctx);
         self.toast(&ctx);
 
         self.show_dialogs(&ctx);
-        self.show_palette(&ctx);
 
         let acts = std::mem::take(&mut self.actions);
         for a in acts {

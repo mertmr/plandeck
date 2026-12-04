@@ -1,48 +1,63 @@
-//! The window chrome: green header bar, left rail, project title with view tabs,
-//! pop-up menus and short notifications. Also the fonts and shared drawing helpers.
+//! The window chrome: sidebar navigation, top bar with search, the contextual toolbar,
+//! project summary cards, the command palette, pop-up menus and notifications.
+//! Also the fonts and shared drawing helpers (buttons, avatars, text).
 
 use crate::app::*;
-use crate::commands::{key_label, search_glyph, shortcut_for};
+use crate::icons::{draw as icon, Icon};
 use crate::model::*;
+use crate::theme::ThemeMode;
+use chrono::{Datelike, NaiveDateTime};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::*;
 use std::sync::Arc;
 
-pub const HDR_GREEN: Color32 = Color32::from_rgb(50, 117, 47);
-pub const HDR_GREEN_HOVER: Color32 = Color32::from_rgb(38, 96, 36);
-pub const ACCENT: Color32 = Color32::from_rgb(16, 124, 16);
-pub const INK: Color32 = Color32::from_rgb(50, 49, 48);
-pub const INK2: Color32 = Color32::from_rgb(96, 94, 92);
-pub const INK3: Color32 = Color32::from_rgb(138, 136, 134);
-pub const LINE: Color32 = Color32::from_rgb(237, 235, 233);
-pub const HOVER: Color32 = Color32::from_rgb(245, 245, 244);
-pub const CHIP: Color32 = Color32::from_rgb(237, 236, 234);
-pub const PILL_SOON: Color32 = Color32::from_rgb(252, 242, 204);
-pub const PILL_LATE: Color32 = Color32::from_rgb(253, 215, 202);
-pub const RAIL_SEL: Color32 = Color32::from_rgb(236, 235, 233);
+pub const SIDEBAR_W: f32 = 236.0;
+pub const SIDEBAR_MIN: f32 = 64.0;
+pub const TOPBAR_H: f32 = 72.0;
+pub const TOOLBAR_H: f32 = 52.0;
+pub const SUMMARY_H: f32 = 100.0;
+/// Space between the window edge and the content card.
+pub const PAD: f32 = 16.0;
+pub const CARD_R: f32 = 12.0;
 
-pub const HEADER_BAR_H: f32 = 48.0;
-pub const RAIL_W: f32 = 48.0;
-pub const PAGE_H: f32 = 84.0;
-pub const TOOLBAR_H: f32 = 46.0;
+// ---------------------------------------------------------------------------
+// Fonts and text
+// ---------------------------------------------------------------------------
 
 pub fn install_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
-    f.font_data.insert("inter".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).tweak(FontTweak { scale: 0.94, ..Default::default() })));
-    f.font_data.insert("inter-sb".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")).tweak(FontTweak { scale: 0.94, ..Default::default() })));
+    let add = |f: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
+        f.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+    };
+    add(&mut f, "inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+    add(&mut f, "inter-md", include_bytes!("../assets/fonts/Inter-Medium.ttf"));
+    add(&mut f, "inter-sb", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"));
+    add(&mut f, "inter-display", include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"));
+    // egui's own fonts stay as fallbacks for symbols and emoji
     let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut prop = vec!["inter".to_string()];
-    prop.extend(rest.iter().cloned());
-    f.families.insert(FontFamily::Proportional, prop);
-    let mut semi = vec!["inter-sb".to_string()];
-    semi.extend(rest);
-    f.families.insert(FontFamily::Name("semibold".into()), semi);
+    let fam = |first: &str| {
+        let mut v = vec![first.to_string()];
+        v.extend(rest.iter().cloned());
+        v
+    };
+    f.families.insert(FontFamily::Proportional, fam("inter"));
+    f.families.insert(FontFamily::Name("medium".into()), fam("inter-md"));
+    f.families.insert(FontFamily::Name("semibold".into()), fam("inter-sb"));
+    f.families.insert(FontFamily::Name("display".into()), fam("inter-display"));
     ctx.set_fonts(f);
 }
 
 /// Semibold font.
 pub fn sb(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+pub fn md(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+pub fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
 }
 
 pub fn rg(size: f32) -> FontId {
@@ -63,6 +78,20 @@ pub fn put(p: &Painter, left_center: Pos2, g: Arc<Galley>, color: Color32) -> f3
     w
 }
 
+/// Text with wide letter spacing, for small section labels.
+pub fn caps(p: &Painter, pos: Pos2, text: &str, color: Color32) {
+    let mut job = LayoutJob::default();
+    for ch in text.chars() {
+        job.append(&ch.to_string(), 0.0, TextFormat { font_id: sb(10.5), color, extra_letter_spacing: 0.9, ..Default::default() });
+    }
+    let g = p.layout_job(job);
+    p.galley(pos2(pos.x, pos.y - g.size().y / 2.0), g, color);
+}
+
+// ---------------------------------------------------------------------------
+// People
+// ---------------------------------------------------------------------------
+
 pub fn initials_of(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let mut s = String::new();
@@ -76,440 +105,1003 @@ pub fn initials_of(name: &str) -> String {
 }
 
 pub fn avatar_color(name: &str) -> Color32 {
-    const PAL: [Color32; 10] = [
-        Color32::from_rgb(227, 0, 140),
-        Color32::from_rgb(218, 59, 1),
-        Color32::from_rgb(64, 127, 186),
-        Color32::from_rgb(214, 115, 170),
-        Color32::from_rgb(21, 98, 56),
-        Color32::from_rgb(135, 100, 184),
-        Color32::from_rgb(3, 131, 135),
-        Color32::from_rgb(202, 80, 16),
-        Color32::from_rgb(0, 78, 140),
-        Color32::from_rgb(152, 111, 11),
-    ];
     let mut h: u32 = 2166136261;
     for b in name.bytes() {
         h = (h ^ b as u32).wrapping_mul(16777619);
     }
-    PAL[(h % PAL.len() as u32) as usize]
+    let base = phase((h % 8) as usize);
+    if th().dark {
+        mix(base, Color32::BLACK, 0.15)
+    } else {
+        base
+    }
 }
 
+/// Round avatar with initials and a ring in the surface colour, so stacked avatars separate.
 pub fn avatar(p: &Painter, c: Pos2, r: f32, name: &str) {
+    p.circle_filled(c, r + 1.5, th().surface);
     p.circle_filled(c, r, avatar_color(name));
-    p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, initials_of(name), sb(r * 0.78), Color32::WHITE);
+    p.text(c + vec2(0.0, 0.3), Align2::CENTER_CENTER, initials_of(name), sb(r * 0.74), Color32::WHITE);
 }
 
 /// Small "v" chevron.
 pub fn chevron_down(p: &Painter, c: Pos2, s: f32, color: Color32) {
-    p.add(Shape::line(vec![pos2(c.x - s, c.y - s * 0.5), pos2(c.x, c.y + s * 0.5), pos2(c.x + s, c.y - s * 0.5)], Stroke::new(1.3, color)));
+    p.add(Shape::line(vec![pos2(c.x - s, c.y - s * 0.5), pos2(c.x, c.y + s * 0.5), pos2(c.x + s, c.y - s * 0.5)], Stroke::new(1.5, color)));
 }
 
 pub fn chevron_right(p: &Painter, c: Pos2, s: f32, color: Color32) {
-    p.add(Shape::line(vec![pos2(c.x - s * 0.5, c.y - s), pos2(c.x + s * 0.5, c.y), pos2(c.x - s * 0.5, c.y + s)], Stroke::new(1.3, color)));
+    p.add(Shape::line(vec![pos2(c.x - s * 0.5, c.y - s), pos2(c.x + s * 0.5, c.y), pos2(c.x - s * 0.5, c.y + s)], Stroke::new(1.5, color)));
 }
 
 pub fn check_mark(p: &Painter, c: Pos2, s: f32, stroke: Stroke) {
     p.add(Shape::line(vec![pos2(c.x - s, c.y), pos2(c.x - s * 0.3, c.y + s * 0.7), pos2(c.x + s, c.y - s * 0.65)], stroke));
 }
 
-fn icon_button(ui: &mut Ui, rect: Rect, id: &str, hover: Color32) -> Response {
-    let r = ui.interact(rect, Id::new(id), Sense::click());
-    if r.hovered() {
-        ui.painter().rect_filled(rect, 0.0, hover);
+/// Progress ring; `frac` from 0 to 1.
+pub fn ring(p: &Painter, c: Pos2, r: f32, w: f32, frac: f32, color: Color32) {
+    p.circle_stroke(c, r, Stroke::new(w, th().line));
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let n = (64.0 * frac).ceil().max(2.0) as usize;
+        let a0 = -std::f32::consts::FRAC_PI_2;
+        let pts: Vec<Pos2> = (0..=n).map(|k| {
+            let a = a0 + std::f32::consts::TAU * frac * k as f32 / n as f32;
+            pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        }).collect();
+        let (first, last) = (pts[0], pts[pts.len() - 1]);
+        p.add(Shape::line(pts, Stroke::new(w, color)));
+        p.circle_filled(first, w / 2.0, color);
+        p.circle_filled(last, w / 2.0, color);
     }
+}
+
+/// Soft drop shadow under a rounded rectangle.
+pub fn shadow(p: &Painter, r: Rect, radius: f32, blur: u8, y: i8) {
+    let s = epaint::Shadow { offset: [0, y], blur, spread: 0, color: th().shadow };
+    p.add(s.as_shape(r, CornerRadius::same(radius as u8)));
+}
+
+/// Little rounded label ("pill").
+pub fn pill(p: &Painter, left_center: Pos2, text: &str, font: FontId, fill: Color32, ink: Color32) -> Rect {
+    let g = p.layout_no_wrap(text.to_string(), font, ink);
+    let r = Rect::from_min_size(pos2(left_center.x, left_center.y - 11.0), vec2(g.size().x + 16.0, 22.0));
+    p.rect_filled(r, 11.0, fill);
+    p.galley(pos2(r.left() + 8.0, left_center.y - g.size().y / 2.0), g, ink);
     r
 }
 
-fn bell(p: &Painter, c: Pos2, col: Color32) {
-    let st = Stroke::new(1.3, col);
-    let pts = vec![
-        pos2(c.x - 6.5, c.y + 4.0),
-        pos2(c.x - 5.0, c.y + 2.0),
-        pos2(c.x - 5.0, c.y - 2.5),
-        pos2(c.x - 3.5, c.y - 6.0),
-        pos2(c.x, c.y - 7.0),
-        pos2(c.x + 3.5, c.y - 6.0),
-        pos2(c.x + 5.0, c.y - 2.5),
-        pos2(c.x + 5.0, c.y + 2.0),
-        pos2(c.x + 6.5, c.y + 4.0),
-        pos2(c.x - 6.5, c.y + 4.0),
+/// Fill the corners outside a rounded rectangle with `bg`, so square content drawn inside
+/// looks clipped to the rounded shape.
+pub fn mask_corners(p: &Painter, r: Rect, rad: f32, bg: Color32) {
+    let mut mesh = epaint::Mesh::default();
+    let corners = [
+        (r.left_top(), pos2(r.left() + rad, r.top() + rad), std::f32::consts::PI),
+        (r.right_top(), pos2(r.right() - rad, r.top() + rad), std::f32::consts::PI * 1.5),
+        (r.right_bottom(), pos2(r.right() - rad, r.bottom() - rad), 0.0),
+        (r.left_bottom(), pos2(r.left() + rad, r.bottom() - rad), std::f32::consts::FRAC_PI_2),
     ];
-    p.add(Shape::line(pts, st));
-    p.add(Shape::line(vec![pos2(c.x - 2.0, c.y + 6.0), pos2(c.x, c.y + 7.5), pos2(c.x + 2.0, c.y + 6.0)], st));
-}
-
-fn gear(p: &Painter, c: Pos2, col: Color32) {
-    let st = Stroke::new(1.3, col);
-    p.circle_stroke(c, 3.0, st);
-    let mut pts = vec![];
-    for k in 0..=48 {
-        let a = k as f32 / 48.0 * std::f32::consts::TAU;
-        let tooth = ((a * 8.0 / std::f32::consts::TAU * 2.0).floor() as i32) % 2 == 0;
-        let r = if tooth { 8.0 } else { 6.3 };
-        pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+    for (corner, c, a0) in corners {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, bg);
+        let n = 8;
+        for k in 0..=n {
+            let a = a0 + std::f32::consts::FRAC_PI_2 * k as f32 / n as f32;
+            mesh.colored_vertex(pos2(c.x + rad * a.cos(), c.y + rad * a.sin()), bg);
+        }
+        for k in 0..n {
+            mesh.add_triangle(base, base + 1 + k, base + 2 + k);
+        }
     }
-    p.add(Shape::line(pts, st));
+    p.add(Shape::mesh(mesh));
 }
 
-fn people(p: &Painter, c: Pos2, col: Color32) {
-    let st = Stroke::new(1.2, col);
-    p.circle_stroke(c + vec2(-2.5, -3.5), 3.0, st);
-    p.add(Shape::line(
-        (0..=16).map(|k| {
-            let a = std::f32::consts::PI + k as f32 / 16.0 * std::f32::consts::PI;
-            pos2(c.x - 2.5 + 6.0 * a.cos(), c.y + 7.0 + 6.0 * a.sin())
-        }).collect(),
-        st,
-    ));
-    p.circle_stroke(c + vec2(4.5, -1.5), 2.3, Stroke::new(1.2, col));
-    p.line_segment([c + vec2(5.0, 2.5), c + vec2(9.0, 6.5)], st);
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Btn {
+    Primary,
+    Soft,
+    Ghost,
+    Outline,
+}
+
+pub fn button_width(p: &Painter, icon: Option<Icon>, label: &str, h: f32) -> f32 {
+    if label.is_empty() {
+        return h;
+    }
+    let tw = p.layout_no_wrap(label.to_string(), md(13.5), Color32::WHITE).size().x;
+    tw + if icon.is_some() { 38.0 } else { 24.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button(ui: &mut Ui, rect: Rect, id: Id, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool) -> Response {
+    let t = th();
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let hov = enabled && resp.hovered();
+    let down = hov && resp.is_pointer_button_down_on();
+    let (fill, ink, stroke) = match kind {
+        Btn::Primary => {
+            let f = if !enabled { mix(t.accent, t.surface, 0.55) } else if down { deepen(t.accent) } else if hov { t.accent_hover } else { t.accent };
+            (f, t.on_accent, Stroke::NONE)
+        }
+        Btn::Soft => {
+            let f = if hov { mix(t.accent_soft, t.accent, 0.12) } else { t.accent_soft };
+            (f, t.accent_ink, Stroke::NONE)
+        }
+        Btn::Ghost => {
+            let f = if active { t.accent_soft } else if hov { t.hover } else { Color32::TRANSPARENT };
+            (f, if active { t.accent_ink } else { t.ink2 }, Stroke::NONE)
+        }
+        Btn::Outline => {
+            let f = if hov { t.hover } else { t.surface };
+            (f, t.ink, Stroke::new(1.0, if hov { t.line_strong } else { t.line }))
+        }
+    };
+    let ink = if enabled { ink } else { mix(ink, t.surface, 0.55) };
+    if kind == Btn::Primary && enabled {
+        shadow(p, rect, 8.0, 6, 1);
+    }
+    p.rect(rect, 8.0, fill, stroke, StrokeKind::Inside);
+    let hover_ink = if hov && kind == Btn::Ghost && !active { t.ink } else { ink };
+    if label.is_empty() {
+        if let Some(i) = ic {
+            icon(p, i, rect.center(), 16.0, hover_ink);
+        }
+    } else {
+        let mut x = rect.left() + 12.0;
+        if let Some(i) = ic {
+            icon(p, i, pos2(x + 7.0, rect.center().y), 15.0, hover_ink);
+            x += 22.0;
+        }
+        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, md(13.5), hover_ink);
+    }
+    if hov {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Lays buttons out from both ends of a bar.
+pub struct Row {
+    pub l: f32,
+    pub r: f32,
+    pub top: f32,
+    pub h: f32,
+}
+
+impl Row {
+    #[allow(clippy::too_many_arguments)]
+    pub fn left(&mut self, ui: &mut Ui, id: &str, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool) -> Response {
+        let w = button_width(ui.painter(), ic, label, self.h);
+        let r = Rect::from_min_size(pos2(self.l, self.top), vec2(w, self.h));
+        self.l += w + 4.0;
+        draw_button(ui, r, Id::new(("btn", id)), kind, ic, label, enabled, active)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn right(&mut self, ui: &mut Ui, id: &str, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool, active: bool) -> Response {
+        let w = button_width(ui.painter(), ic, label, self.h);
+        let r = Rect::from_min_size(pos2(self.r - w, self.top), vec2(w, self.h));
+        self.r -= w + 4.0;
+        draw_button(ui, r, Id::new(("btn", id)), kind, ic, label, enabled, active)
+    }
+    pub fn divider_left(&mut self, ui: &Ui) {
+        self.l += 6.0;
+        let x = self.l;
+        ui.painter().line_segment([pos2(x, self.top + 7.0), pos2(x, self.top + self.h - 7.0)], Stroke::new(1.0, th().line_strong));
+        self.l += 10.0;
+    }
+    pub fn divider_right(&mut self, ui: &Ui) {
+        self.r -= 6.0;
+        let x = self.r;
+        ui.painter().line_segment([pos2(x, self.top + 7.0), pos2(x, self.top + self.h - 7.0)], Stroke::new(1.0, th().line_strong));
+        self.r -= 10.0;
+    }
+    pub fn text_right(&mut self, ui: &Ui, text: &str, font: FontId, color: Color32, min_w: f32) {
+        let g = ui.painter().layout_no_wrap(text.to_string(), font, color);
+        let w = g.size().x.max(min_w);
+        let x = self.r - w + (w - g.size().x) / 2.0;
+        ui.painter().galley(pos2(x, self.top + self.h / 2.0 - g.size().y / 2.0), g, color);
+        self.r -= w + 4.0;
+    }
+}
+
+fn logo(p: &Painter, c: Pos2, s: f32) {
+    let t = th();
+    let r = Rect::from_center_size(c, vec2(s, s));
+    p.rect_filled(r, s * 0.28, t.accent);
+    // three staggered bars – a tiny timeline / a deck of cards
+    let k = s / 30.0;
+    let bar = |x0: f32, y: f32, w: f32, a: u8| {
+        let rr = Rect::from_min_size(pos2(r.left() + x0 * k, r.top() + y * k), vec2(w * k, 4.6 * k));
+        p.rect_filled(rr, 2.3 * k, Color32::from_white_alpha(a));
+    };
+    bar(6.0, 7.5, 12.0, 255);
+    bar(10.0, 12.8, 13.0, 215);
+    bar(14.0, 18.1, 10.0, 170);
+}
+
+// ---------------------------------------------------------------------------
+// Project numbers for the summary cards
+// ---------------------------------------------------------------------------
+
+pub struct Stats {
+    pub total: usize,
+    pub done: usize,
+    pub active: usize,
+    pub overdue: usize,
+    pub due_soon: usize,
+    pub critical: usize,
+    pub pct: f32,
+    pub cost: f64,
+    pub work: f64,
+    pub start: NaiveDateTime,
+    pub finish: NaiveDateTime,
+    pub over_people: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Command palette
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct Palette {
+    pub query: String,
+    pub sel: usize,
+    pub focused: bool,
+}
+
+#[derive(Clone)]
+enum PalKind {
+    Act(Action),
+    Task(usize),
+}
+
+#[derive(Clone)]
+struct PalItem {
+    group: &'static str,
+    label: String,
+    detail: String,
+    icon: Icon,
+    kind: PalKind,
+}
+
+fn fuzzy(hay: &str, q: &str) -> Option<i32> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    let h = hay.to_lowercase();
+    if let Some(p) = h.find(q) {
+        let word_start = p == 0 || h[..p].ends_with(' ');
+        return Some(1000 - p as i32 + if word_start { 200 } else { 0 });
+    }
+    let mut it = h.chars();
+    let mut gaps = 0;
+    for qc in q.chars() {
+        let mut found = false;
+        for hc in it.by_ref() {
+            if hc == qc {
+                found = true;
+                break;
+            }
+            gaps += 1;
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(300 - gaps.min(250))
+}
+
+// ---------------------------------------------------------------------------
+// The chrome
+// ---------------------------------------------------------------------------
+
+/// Views in the sidebar: (view, label, icon).
+pub const NAV: [(View, &str, Icon); 7] = [
+    (View::Grid, "Grid", Icon::Grid),
+    (View::Board, "Board", Icon::Board),
+    (View::Gantt, "Timeline", Icon::Timeline),
+    (View::Tracking, "Tracking", Icon::Tracking),
+    (View::TaskSheet, "Sheet", Icon::Sheet),
+    (View::Calendar, "Calendar", Icon::Calendar),
+    (View::Network, "Network", Icon::Network),
+];
+
+pub fn view_title(v: View) -> (&'static str, Icon) {
+    match v {
+        View::Resources => ("People", Icon::People),
+        _ => NAV.iter().find(|n| n.0 == v).map(|n| (n.1, n.2)).unwrap_or(("Grid", Icon::Grid)),
+    }
 }
 
 impl PlanApp {
-    pub fn app_header(&mut self, ui: &mut Ui) {
-        let rect = ui.max_rect();
-        let p = ui.painter().clone();
-        p.rect_filled(rect, 0.0, HDR_GREEN);
-        // app launcher (3x3 dots) opens the main menu
-        let lr = Rect::from_min_size(rect.min, vec2(RAIL_W, rect.height()));
-        let r = icon_button(ui, lr, "launcher", HDR_GREEN_HOVER);
-        for i in 0..3 {
-            for j in 0..3 {
-                p.circle_filled(pos2(lr.center().x - 6.0 + i as f32 * 6.0, lr.center().y - 6.0 + j as f32 * 6.0), 1.5, Color32::WHITE);
-            }
-        }
-        if r.clicked() {
-            self.toggle_menu(Menu::Launcher, pos2(rect.left() + 4.0, rect.bottom() + 2.0));
-        }
-        p.text(pos2(lr.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, "PlanDeck", sb(17.0), Color32::WHITE);
-
-        // search box: opens the command palette
-        let free_l = lr.right() + 120.0;
-        let free_r = rect.right() - 4.0 * 52.0 - 16.0;
-        let sw = (free_r - free_l).min(480.0);
-        if sw > 160.0 {
-            let sx = (rect.center().x - sw / 2.0).clamp(free_l, free_r - sw);
-            let sr = Rect::from_min_size(pos2(sx, rect.center().y - 16.0), vec2(sw, 32.0));
-            let r = ui.interact(sr, Id::new("header_search"), Sense::click());
-            p.rect_filled(sr, 6.0, Color32::from_white_alpha(if r.hovered() { 56 } else { 36 }));
-            search_glyph(&p, pos2(sr.left() + 18.0, sr.center().y), Color32::WHITE);
-            let keys = key_label("Cmd+K");
-            let kg = p.layout_no_wrap(keys, rg(13.0), Color32::from_white_alpha(200));
-            let g = trunc(&p, "Search tasks and commands", rg(14.5), Color32::from_white_alpha(225), sw - 60.0 - kg.size().x);
-            put(&p, pos2(sr.left() + 34.0, sr.center().y), g, Color32::from_white_alpha(225));
-            p.galley(pos2(sr.right() - 12.0 - kg.size().x, sr.center().y - kg.size().y / 2.0), kg, Color32::from_white_alpha(200));
-            if r.on_hover_text("Find any task or command").clicked() {
-                self.actions.push(Action::CommandPalette);
-            }
-        }
-
-        // right side: notifications, settings, help, user
-        let mut x = rect.right();
-        let av = Rect::from_min_max(pos2(x - 52.0, rect.top()), pos2(x, rect.bottom()));
-        x -= 52.0;
-        let ar = icon_button(ui, av, "me", HDR_GREEN_HOVER);
-        let who = if self.proj.manager.trim().is_empty() { "Plan Deck".to_string() } else { self.proj.manager.clone() };
-        p.circle_filled(av.center(), 15.0, Color32::from_rgb(234, 243, 232));
-        p.text(av.center() + vec2(0.0, 0.5), Align2::CENTER_CENTER, initials_of(&who), sb(12.0), HDR_GREEN);
-        if ar.on_hover_text("Project information").clicked() {
-            self.actions.push(Action::ProjectInfo);
-        }
-        let help = Rect::from_min_max(pos2(x - 52.0, rect.top()), pos2(x, rect.bottom()));
-        x -= 52.0;
-        let hr = icon_button(ui, help, "help", HDR_GREEN_HOVER);
-        p.text(help.center(), Align2::CENTER_CENTER, "?", rg(19.0), Color32::WHITE);
-        if hr.on_hover_text("Help and keyboard shortcuts").clicked() {
-            self.actions.push(Action::About);
-        }
-        let set = Rect::from_min_max(pos2(x - 52.0, rect.top()), pos2(x, rect.bottom()));
-        x -= 52.0;
-        let sr = icon_button(ui, set, "settings", HDR_GREEN_HOVER);
-        gear(&p, set.center(), Color32::WHITE);
-        if sr.on_hover_text("Settings").clicked() {
-            self.toggle_menu(Menu::Settings, pos2(set.right() - 250.0, rect.bottom() + 2.0));
-        }
-        let nb = Rect::from_min_max(pos2(x - 52.0, rect.top()), pos2(x, rect.bottom()));
-        let nr = icon_button(ui, nb, "notes", HDR_GREEN_HOVER);
-        bell(&p, nb.center(), Color32::WHITE);
-        let over = self.proj.resources.iter().filter(|r| r.overallocated).count();
-        if over > 0 {
-            p.circle_filled(nb.center() + vec2(7.0, -7.0), 3.5, Color32::from_rgb(255, 200, 60));
-        }
-        let msg = if over > 0 {
-            let names: Vec<String> = self.proj.resources.iter().filter(|r| r.overallocated).map(|r| r.name.clone()).collect();
-            format!("{} people have overlapping work: {}", over, names.join(", "))
+    pub fn sidebar_width(&self) -> f32 {
+        if self.prefs.sidebar_collapsed {
+            SIDEBAR_MIN
         } else {
-            "No notifications".to_string()
-        };
-        nr.on_hover_text(msg);
+            SIDEBAR_W
+        }
     }
 
-    pub fn rail(&mut self, ui: &mut Ui) {
-        let rect = ui.max_rect();
-        let p = ui.painter().clone();
-        p.rect_filled(rect, 0.0, Color32::WHITE);
-        p.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, LINE));
-        let item = |k: usize| Rect::from_min_size(pos2(rect.left(), rect.top() + k as f32 * 48.0), vec2(RAIL_W - 1.0, 48.0));
-        // menu
-        let r0 = item(0);
-        let resp = icon_button(ui, r0, "rail_menu", HOVER);
-        for d in [-5.0, 0.0, 5.0] {
-            p.line_segment([pos2(r0.center().x - 8.0, r0.center().y + d), pos2(r0.center().x + 8.0, r0.center().y + d)], Stroke::new(1.2, INK));
+    pub fn stats(&self) -> Stats {
+        let p = &self.proj;
+        let mut s = Stats {
+            total: 0,
+            done: 0,
+            active: 0,
+            overdue: 0,
+            due_soon: 0,
+            critical: 0,
+            pct: 0.0,
+            cost: 0.0,
+            work: 0.0,
+            start: p.start_moment(),
+            finish: p.finish_date(),
+            over_people: p.resources.iter().filter(|r| r.overallocated).map(|r| r.name.clone()).collect(),
+        };
+        let (mut wsum, mut wdone) = (0.0f64, 0.0f64);
+        for t in p.tasks.iter().filter(|t| !t.summary) {
+            s.total += 1;
+            if t.percent >= 100 {
+                s.done += 1;
+            } else {
+                if t.percent > 0 {
+                    s.active += 1;
+                }
+                if t.finish.date() < self.today {
+                    s.overdue += 1;
+                } else if (t.finish.date() - self.today).num_days() <= 7 {
+                    s.due_soon += 1;
+                }
+                if t.critical {
+                    s.critical += 1;
+                }
+            }
+            let w = (t.duration as f64).max(60.0);
+            wsum += w;
+            wdone += w * t.percent as f64 / 100.0;
         }
-        if resp.on_hover_text("Menu").clicked() {
-            self.toggle_menu(Menu::Launcher, pos2(rect.right() + 2.0, r0.top()));
+        s.pct = if wsum > 0.0 { (wdone / wsum) as f32 } else { 0.0 };
+        let roll = p.rollup_cost_work();
+        for (i, t) in p.tasks.iter().enumerate() {
+            if t.level == 1 || (i == 0) {
+                if let Some(r) = roll.get(i) {
+                    if t.level == 1 {
+                        s.cost += r.0;
+                        s.work += r.1;
+                    }
+                }
+            }
         }
-        p.line_segment([pos2(rect.left(), r0.bottom()), pos2(rect.right(), r0.bottom())], Stroke::new(1.0, LINE));
-        // home: open / new
-        let r1 = item(1).translate(vec2(0.0, 1.0));
-        let resp = icon_button(ui, r1, "rail_home", HOVER);
-        let c = r1.center();
-        let st = Stroke::new(1.2, INK);
-        p.add(Shape::line(
-            vec![pos2(c.x - 8.0, c.y - 1.0), pos2(c.x, c.y - 8.0), pos2(c.x + 8.0, c.y - 1.0)],
-            st,
-        ));
-        p.add(Shape::line(
-            vec![pos2(c.x - 6.0, c.y - 2.5), pos2(c.x - 6.0, c.y + 7.0), pos2(c.x + 6.0, c.y + 7.0), pos2(c.x + 6.0, c.y - 2.5)],
-            st,
-        ));
-        p.rect_stroke(Rect::from_min_max(pos2(c.x - 2.0, c.y + 2.0), pos2(c.x + 2.0, c.y + 7.0)), 0.0, st, StrokeKind::Middle);
-        if resp.on_hover_text("Open a project").clicked() {
-            self.actions.push(Action::Open);
-        }
-        // tasks of this project
-        let r2 = item(2).translate(vec2(0.0, 1.0));
-        let on_tasks = !matches!(self.view, View::Resources);
-        if on_tasks {
-            p.rect_filled(r2, 0.0, RAIL_SEL);
-        }
-        let resp = icon_button(ui, r2, "rail_tasks", HOVER);
-        check_mark(&p, r2.center(), 7.0, Stroke::new(1.4, INK));
-        if resp.on_hover_text("Tasks").clicked() {
-            self.actions.push(Action::SetView(View::Grid));
-        }
-        let r3 = item(3).translate(vec2(0.0, 1.0));
-        if self.view == View::Resources {
-            p.rect_filled(r3, 0.0, RAIL_SEL);
-        }
-        let resp = icon_button(ui, r3, "rail_people", HOVER);
-        people(&p, r3.center() + vec2(-2.0, 0.0), INK);
-        if resp.on_hover_text("People").clicked() {
-            self.actions.push(Action::SetView(View::Resources));
-        }
+        s
     }
 
     pub fn date_range_text(&self) -> String {
         let s = self.proj.start_moment().date();
         let f = self.proj.finish_date().date();
-        use chrono::Datelike;
         if s.year() == f.year() {
-            format!("{} - {}", s.format("%b %-d"), f.format("%b %-d"))
+            format!("{} – {}, {}", s.format("%b %-d"), f.format("%b %-d"), f.year())
         } else {
-            format!("{} - {}", s.format("%b %-d, %Y"), f.format("%b %-d, %Y"))
+            format!("{} – {}", s.format("%b %-d, %Y"), f.format("%b %-d, %Y"))
         }
     }
 
-    pub fn page_header(&mut self, ui: &mut Ui) {
+    // ---- sidebar ----
+
+    pub fn sidebar(&mut self, ui: &mut Ui) {
+        let t = th();
         let rect = ui.max_rect();
         let p = ui.painter().clone();
-        p.rect_filled(rect, 0.0, Color32::WHITE);
-        let left = rect.left() + 30.0;
-        let tabs_x = (rect.left() + rect.width() * 0.43).max(left + 300.0);
-        let title = if self.dirty { format!("{} •", self.proj.name) } else { self.proj.name.clone() };
-        let g = trunc(&p, &title, sb(22.0), INK, tabs_x - left - 40.0);
-        let tr = Rect::from_min_size(pos2(left, rect.top() + 26.0), g.size());
-        p.galley(tr.min, g, INK);
-        let title_resp = ui.interact(tr, Id::new("title_click"), Sense::click());
-        if title_resp.on_hover_text("Project information").clicked() {
-            self.actions.push(Action::ProjectInfo);
-        }
-        p.text(pos2(left, tr.bottom() + 6.0), Align2::LEFT_TOP, self.date_range_text(), rg(14.0), INK);
+        p.rect_filled(rect, 0.0, t.sidebar);
+        p.line_segment([rect.right_top() + vec2(-0.5, 0.0), rect.right_bottom() + vec2(-0.5, 0.0)], Stroke::new(1.0, t.line));
+        let collapsed = self.prefs.sidebar_collapsed;
+        let pad = if collapsed { 12.0 } else { 14.0 };
+        let (x0, x1) = (rect.left() + pad, rect.right() - pad);
 
-        // view tabs
-        let mut tabs: Vec<(Option<View>, String)> = vec![
-            (Some(View::Grid), "Grid".into()),
-            (Some(View::Board), "Board".into()),
-            (Some(View::Gantt), "Timeline".into()),
-        ];
-        let extra = match self.view {
-            View::Tracking => Some("Tracking"),
-            View::TaskSheet => Some("Sheet"),
-            View::Network => Some("Network"),
-            View::Calendar => Some("Calendar"),
-            View::Resources => Some("People"),
-            _ => None,
-        };
-        if let Some(e) = extra {
-            tabs.push((Some(self.view), e.into()));
+        // brand
+        let by = rect.top() + 36.0;
+        if collapsed {
+            let lr = Rect::from_center_size(pos2(rect.center().x, by), vec2(36.0, 36.0));
+            logo(&p, lr.center(), 30.0);
+            if ui.interact(lr, Id::new("logo"), Sense::click()).on_hover_text("Expand the sidebar  (⌘\\)").clicked() {
+                self.actions.push(Action::ToggleSidebar);
+            }
+        } else {
+            logo(&p, pos2(x0 + 15.0, by), 30.0);
+            p.text(pos2(x0 + 40.0, by), Align2::LEFT_CENTER, "PlanDeck", display(17.0), t.ink);
+            let cr = Rect::from_center_size(pos2(x1 - 14.0, by), vec2(28.0, 28.0));
+            if draw_button(ui, cr, Id::new("collapse"), Btn::Ghost, Some(Icon::Sidebar), "", true, false).on_hover_text("Collapse the sidebar  (⌘\\)").clicked() {
+                self.actions.push(Action::ToggleSidebar);
+            }
         }
-        tabs.push((None, "More".into()));
-        let mut x = tabs_x;
-        let cy = rect.top() + 38.0;
-        for (v, label) in tabs {
-            let g = p.layout_no_wrap(label.clone(), rg(16.0), INK);
-            let w = g.size().x + if v.is_none() { 16.0 } else { 0.0 };
-            let hit = Rect::from_min_max(pos2(x - 6.0, cy - 18.0), pos2(x + w + 6.0, cy + 22.0));
-            let r = ui.interact(hit, Id::new(("tab", label.as_str())), Sense::click());
-            let col = if r.hovered() { ACCENT } else { INK };
-            p.galley(pos2(x, cy - g.size().y / 2.0), g, col);
-            if v.is_none() {
-                chevron_down(&p, pos2(x + w - 6.0, cy + 1.0), 4.0, col);
+
+        // primary action
+        let mut y = rect.top() + 70.0;
+        let nr = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 36.0));
+        let label = if collapsed { "" } else { "New task" };
+        if draw_button(ui, nr, Id::new("new_task"), Btn::Primary, Some(Icon::Plus), label, true, false).on_hover_text("Add a task above the selected one  (⌘I)").clicked() {
+            self.actions.push(Action::InsertTask);
+        }
+        y += 52.0;
+
+        let n_tasks = self.proj.tasks.iter().filter(|t| !t.summary).count();
+        let over = self.proj.resources.iter().any(|r| r.overallocated);
+        let nav_item = |ui: &mut Ui, y: &mut f32, id: &str, ic: Icon, label: &str, selected: bool, badge: Option<String>, dot: Option<Color32>, tip: &str| -> bool {
+            let r = Rect::from_min_max(pos2(x0, *y), pos2(x1, *y + 34.0));
+            *y += 36.0;
+            let resp = ui.interact(r, Id::new(("nav", id)), Sense::click());
+            let pp = ui.painter();
+            if selected {
+                pp.rect_filled(r, 8.0, t.accent_soft);
+            } else if resp.hovered() {
+                pp.rect_filled(r, 8.0, t.hover);
             }
-            if v == Some(self.view) {
-                p.rect_filled(Rect::from_min_max(pos2(x, cy + 15.0), pos2(x + w, cy + 18.0)), 1.0, HDR_GREEN);
-            }
-            if r.clicked() {
-                match v {
-                    Some(v) => self.actions.push(Action::SetView(v)),
-                    None => self.toggle_menu(Menu::More, pos2(x - 6.0, cy + 22.0)),
+            let ink = if selected { t.accent_ink } else if resp.hovered() { t.ink } else { t.ink2 };
+            let ic_c = if collapsed { r.center() } else { pos2(r.left() + 18.0, r.center().y) };
+            icon(pp, ic, ic_c, 16.0, if selected { t.accent } else { ink });
+            if !collapsed {
+                pp.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, label, if selected { sb(13.5) } else { md(13.5) }, ink);
+                if let Some(b) = badge {
+                    let g = pp.layout_no_wrap(b, md(11.5), if selected { t.accent_ink } else { t.ink3 });
+                    let br = Rect::from_min_size(pos2(r.right() - 10.0 - g.size().x - 12.0, r.center().y - 9.0), vec2(g.size().x + 12.0, 18.0));
+                    pp.rect_filled(br, 9.0, if selected { t.surface } else { t.chip });
+                    pp.galley(pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, t.ink3);
                 }
             }
-            x += w + 28.0;
-        }
+            if let Some(dc) = dot {
+                let c = if collapsed { r.center() + vec2(9.0, -8.0) } else { pos2(r.left() + 27.0, r.top() + 9.0) };
+                pp.circle_filled(c, 4.0, t.sidebar);
+                pp.circle_filled(c, 3.0, dc);
+            }
+            let resp = if collapsed { resp.on_hover_text(tip) } else { resp };
+            resp.clicked()
+        };
 
-        // right: team members, and zoom on the timeline
-        let n = self.proj.resources.len();
-        let label = format!("{} Team member{}", n, if n == 1 { "" } else { "s" });
-        let g = p.layout_no_wrap(label, rg(16.0), INK);
-        let gx = rect.right() - 24.0 - g.size().x;
-        let mr = Rect::from_min_max(pos2(gx - 30.0, cy - 16.0), pos2(rect.right() - 16.0, cy + 16.0));
-        let r = ui.interact(mr, Id::new("members"), Sense::click());
-        let col = if r.hovered() { ACCENT } else { INK };
-        people(&p, pos2(gx - 16.0, cy), ACCENT);
-        p.galley(pos2(gx, cy - g.size().y / 2.0), g, col);
-        if r.on_hover_text("Show the people on this project").clicked() {
+        if !collapsed {
+            caps(&p, pos2(x0 + 6.0, y + 8.0), "VIEWS", t.ink3);
+            y += 22.0;
+        }
+        for (k, (v, label, ic)) in NAV.iter().enumerate() {
+            let badge = if *v == View::Grid { Some(n_tasks.to_string()) } else { None };
+            let tip = format!("{label}  (⌘{})", k + 1);
+            if nav_item(ui, &mut y, label, *ic, label, self.view == *v, badge, None, &tip) {
+                self.actions.push(Action::SetView(*v));
+            }
+        }
+        y += 10.0;
+        if !collapsed {
+            caps(&p, pos2(x0 + 6.0, y + 8.0), "TEAM", t.ink3);
+            y += 22.0;
+        }
+        let people = self.proj.resources.len();
+        if nav_item(ui, &mut y, "people", Icon::People, "People", self.view == View::Resources, Some(people.to_string()), if over { Some(t.danger) } else { None }, "People  (⌘8)") {
             self.actions.push(Action::SetView(View::Resources));
         }
-        if matches!(self.view, View::Gantt | View::Tracking) {
-            let mut zx = mr.left() - 24.0;
-            for (label, act, tip) in [("+", Action::ZoomIn, "Zoom in"), ("−", Action::ZoomOut, "Zoom out"), ("Fit", Action::ZoomEntire, "Show the whole project")] {
-                let g = p.layout_no_wrap(label.into(), rg(16.0), INK);
-                let w = g.size().x.max(14.0) + 16.0;
-                let br = Rect::from_min_max(pos2(zx - w, cy - 15.0), pos2(zx, cy + 15.0));
-                let r = ui.interact(br, Id::new(("zoom", label)), Sense::click());
-                if r.hovered() {
-                    p.rect_filled(br, 4.0, HOVER);
+        y += 10.0;
+        if !collapsed {
+            caps(&p, pos2(x0 + 6.0, y + 8.0), "PROJECT", t.ink3);
+            y += 22.0;
+        }
+        if nav_item(ui, &mut y, "pinfo", Icon::Info, "Project details", false, None, None, "Project details") {
+            self.actions.push(Action::ProjectInfo);
+        }
+        if nav_item(ui, &mut y, "wtime", Icon::Clock, "Working time", false, None, None, "Working time and holidays") {
+            self.actions.push(Action::WorkingTime);
+        }
+        if nav_item(ui, &mut y, "base", Icon::Flag, "Save baseline", false, None, None, "Save the current plan as the baseline") {
+            self.actions.push(Action::SetBaseline);
+        }
+
+        // footer: progress card and settings
+        let foot = rect.bottom() - 56.0;
+        let st = self.stats();
+        if !collapsed {
+            let card = Rect::from_min_max(pos2(x0, foot - 104.0), pos2(x1, foot - 8.0));
+            if card.top() > y + 8.0 {
+                p.rect(card, 10.0, t.surface, Stroke::new(1.0, t.line), StrokeKind::Inside);
+                ring(&p, pos2(card.left() + 30.0, card.top() + 32.0), 15.0, 4.5, st.pct, t.accent);
+                p.text(pos2(card.left() + 30.0, card.top() + 32.0), Align2::CENTER_CENTER, format!("{}", (st.pct * 100.0).round()), sb(11.0), t.ink);
+                let name = trunc(&p, &self.proj.name, sb(13.0), t.ink, card.width() - 70.0);
+                put(&p, pos2(card.left() + 56.0, card.top() + 24.0), name, t.ink);
+                p.text(pos2(card.left() + 56.0, card.top() + 42.0), Align2::LEFT_CENTER, format!("{}% complete", (st.pct * 100.0).round()), rg(12.0), t.ink2);
+                let days = (st.finish.date() - self.today).num_days();
+                let (txt, col) = if st.done == st.total && st.total > 0 {
+                    ("All tasks done".to_string(), t.success)
+                } else if days < 0 {
+                    (format!("Finish was {} day{} ago", -days, if days == -1 { "" } else { "s" }), t.danger)
+                } else {
+                    (format!("{} day{} to finish", days, if days == 1 { "" } else { "s" }), t.ink2)
+                };
+                p.line_segment([pos2(card.left() + 12.0, card.top() + 62.0), pos2(card.right() - 12.0, card.top() + 62.0)], Stroke::new(1.0, t.line));
+                icon(&p, Icon::Flag, pos2(card.left() + 20.0, card.top() + 80.0), 13.0, col);
+                p.text(pos2(card.left() + 34.0, card.top() + 80.0), Align2::LEFT_CENTER, txt, rg(12.0), col);
+            }
+        }
+        p.line_segment([pos2(rect.left(), foot), pos2(rect.right() - 1.0, foot)], Stroke::new(1.0, t.line));
+        let dark = th().dark;
+        let mut items: Vec<(&str, Icon, &str)> = vec![
+            ("theme", if dark { Icon::Sun } else { Icon::Moon }, if dark { "Switch to light theme" } else { "Switch to dark theme" }),
+            ("settings", Icon::Gear, "Settings and display options"),
+            ("help", Icon::Help, "Help and keyboard shortcuts"),
+        ];
+        if collapsed {
+            items.truncate(2);
+        }
+        let n = items.len() as f32;
+        let bw = 34.0;
+        let total = n * bw + (n - 1.0) * 6.0;
+        let mut bx = if collapsed { rect.center().x - bw / 2.0 } else { x0 };
+        let mut byy = foot + 11.0;
+        if collapsed {
+            byy = foot - (n - 1.0) * 40.0 + 11.0;
+        }
+        let _ = total;
+        for (id, ic, tip) in items {
+            let r = Rect::from_min_size(pos2(bx, byy), vec2(bw, bw));
+            let resp = draw_button(ui, r, Id::new(("foot", id)), Btn::Ghost, Some(ic), "", true, false).on_hover_text(tip);
+            if resp.clicked() {
+                match id {
+                    "theme" => self.actions.push(Action::SetTheme(if dark { ThemeMode::Light } else { ThemeMode::Dark })),
+                    "settings" => {
+                        let at = if collapsed { pos2(rect.right() + 6.0, r.bottom()) } else { pos2(r.left(), r.top() - 8.0) };
+                        self.toggle_menu(Menu::Settings, at);
+                    }
+                    _ => self.actions.push(Action::About),
                 }
-                p.galley(pos2(br.center().x - g.size().x / 2.0, cy - g.size().y / 2.0), g, INK);
-                if r.on_hover_text(tip).clicked() {
-                    self.actions.push(act);
-                }
-                zx -= w + 4.0;
+            }
+            if collapsed {
+                byy += 40.0;
+            } else {
+                bx += bw + 6.0;
+            }
+        }
+        if !collapsed {
+            // command palette hint
+            let kr = Rect::from_min_max(pos2(x1 - 74.0, foot + 13.0), pos2(x1, foot + 43.0));
+            let resp = ui.interact(kr, Id::new("palette_hint"), Sense::click());
+            if resp.hovered() {
+                p.rect_filled(kr, 8.0, t.hover);
+            }
+            p.text(pos2(kr.left() + 8.0, kr.center().y), Align2::LEFT_CENTER, "⌘K", md(12.5), t.ink2);
+            p.text(pos2(kr.left() + 36.0, kr.center().y), Align2::LEFT_CENTER, "Go", rg(12.5), t.ink3);
+            if resp.on_hover_text("Command palette – find any action or task").clicked() {
+                self.actions.push(Action::CommandPalette);
             }
         }
     }
 
-    /// Buttons for the most used commands, so nobody has to hunt through menus.
-    pub fn toolbar(&mut self, ui: &mut Ui) {
-        let rect = ui.max_rect();
+    // ---- top bar ----
+
+    pub fn topbar(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = th();
         let p = ui.painter().clone();
-        p.rect_filled(rect, 0.0, Color32::WHITE);
-        p.line_segment([pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)], Stroke::new(1.0, LINE));
-        let cy = rect.center().y - 1.0;
-        type Btn = (&'static str, Action, &'static str);
-        let groups: Vec<Vec<Btn>> = if self.view == View::Resources {
-            vec![vec![
-                ("Add person", Action::AddResource, "Add a person (resource) to the project"),
-                ("Remove person", Action::DeleteResource, "Remove the selected person from the project"),
-            ]]
-        } else {
-            let all_done = !self.sel.is_empty() && self.sel.iter().all(|&i| self.proj.tasks.get(i).map(|t| t.percent >= 100).unwrap_or(false));
-            vec![
-                vec![
-                    ("New task", Action::InsertTask, "Insert a task above the selected one"),
-                    ("Milestone", Action::InsertMilestone, "Insert a milestone (a zero-length task that marks an event)"),
-                    ("Summary", Action::InsertSummary, "Group the selected tasks under a new summary task"),
-                ],
-                vec![
-                    ("Indent", Action::Indent, "Make the selected tasks subtasks of the task above"),
-                    ("Outdent", Action::Outdent, "Move the selected tasks one level up in the outline"),
-                ],
-                vec![
-                    ("Link", Action::Link, "Link the selected tasks in order (finish-to-start). Select two or more tasks first."),
-                    ("Unlink", Action::Unlink, "Remove the links of the selected tasks"),
-                ],
-                vec![
-                    ("Details", Action::TaskInfo, "Open the task's details: dates, links, people, notes"),
-                    if all_done {
-                        ("Not done", Action::Percent(0), "Set the selected tasks back to 0% complete")
-                    } else {
-                        ("Mark complete", Action::Percent(100), "Set the selected tasks to 100% complete")
-                    },
-                    ("Delete", Action::Delete, "Delete the selected tasks"),
-                ],
-            ]
-        };
-        // undo / redo on the right
-        let mut rx = rect.right() - 16.0;
-        let mut right_min = rx;
-        for (label, act, tip) in [("Redo", Action::Redo, "Redo the last undone change"), ("Undo", Action::Undo, "Undo the last change")] {
-            let w = p.layout_no_wrap(label.into(), rg(14.0), INK).size().x + 22.0;
-            let br = Rect::from_min_max(pos2(rx - w, cy - 15.0), pos2(rx, cy + 15.0));
-            self.tool_button(ui, &p, br, label, act, tip, false);
-            rx -= w + 4.0;
-            right_min = br.left();
+        let left = rect.left() + PAD + 6.0;
+        let ty = rect.top() + 26.0;
+        // title
+        let max_title = (rect.width() * 0.42).max(160.0);
+        let g = trunc(&p, &self.proj.name, display(21.0), t.ink, max_title);
+        let tr = Rect::from_min_size(pos2(left, ty - g.size().y / 2.0), g.size());
+        let tresp = ui.interact(tr.expand(4.0), Id::new("title_click"), Sense::click());
+        p.galley(tr.min, g, if tresp.hovered() { t.accent_ink } else { t.ink });
+        if tresp.on_hover_text("Edit project details").clicked() {
+            self.actions.push(Action::ProjectInfo);
         }
-        let mut x = rect.left() + 24.0;
-        'outer: for (gi, g) in groups.into_iter().enumerate() {
-            if gi > 0 {
-                x += 8.0;
-                p.line_segment([pos2(x, cy - 11.0), pos2(x, cy + 11.0)], Stroke::new(1.0, LINE));
-                x += 9.0;
+        // save state
+        let (txt, dot, fill, ink) = if self.dirty {
+            ("Unsaved", t.warn, t.warn_soft, if t.dark { t.warn } else { mix(t.warn, Color32::BLACK, 0.35) })
+        } else if self.path.is_some() {
+            ("Saved", t.success, t.success_soft, if t.dark { t.success } else { mix(t.success, Color32::BLACK, 0.25) })
+        } else {
+            ("Not saved yet", t.ink3, t.chip, t.ink2)
+        };
+        let g = p.layout_no_wrap(txt.to_string(), md(11.5), ink);
+        let pr = Rect::from_min_size(pos2(tr.right() + 12.0, ty - 11.0), vec2(g.size().x + 26.0, 22.0));
+        p.rect_filled(pr, 11.0, fill);
+        p.circle_filled(pos2(pr.left() + 10.0, ty), 3.0, dot);
+        p.galley(pos2(pr.left() + 18.0, ty - g.size().y / 2.0), g, ink);
+        if let Some(ext) = self.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_uppercase()) {
+            pill(&p, pos2(pr.right() + 6.0, ty), &ext, md(10.5), t.chip, t.ink2);
+        }
+        // meta line
+        let my = rect.top() + 52.0;
+        let mut x = left;
+        icon(&p, Icon::Calendar, pos2(x + 6.0, my), 13.0, t.ink3);
+        x += 18.0;
+        let meta = |p: &Painter, x: &mut f32, s: String| {
+            let g = p.layout_no_wrap(s, rg(12.5), t.ink2);
+            let w = g.size().x;
+            p.galley(pos2(*x, my - g.size().y / 2.0), g, t.ink2);
+            *x += w;
+        };
+        meta(&p, &mut x, self.date_range_text());
+        let leaves = self.proj.tasks.iter().filter(|t| !t.summary).count();
+        for s in [format!("{} task{}", leaves, if leaves == 1 { "" } else { "s" }), {
+            let n = self.proj.resources.len();
+            format!("{} {}", n, if n == 1 { "person" } else { "people" })
+        }] {
+            p.circle_filled(pos2(x + 8.0, my), 1.5, t.ink3);
+            x += 16.0;
+            meta(&p, &mut x, s);
+        }
+        if !self.proj.manager.trim().is_empty() {
+            p.circle_filled(pos2(x + 8.0, my), 1.5, t.ink3);
+            x += 16.0;
+            meta(&p, &mut x, format!("Managed by {}", self.proj.manager.trim()));
+        }
+
+        // right side
+        let mut row = Row { l: rect.left(), r: rect.right() - PAD - 4.0, top: rect.top() + 20.0, h: 34.0 };
+        if row.right(ui, "more", Btn::Ghost, Some(Icon::Layers), "", true, matches!(self.menu, Some((Menu::Launcher, _)))).on_hover_text("File, export and project menu").clicked() {
+            let at = pos2(row.r - 230.0, rect.top() + 58.0);
+            self.toggle_menu(Menu::Launcher, at);
+        }
+        let save_kind = if self.dirty { Btn::Primary } else { Btn::Outline };
+        if row.right(ui, "save", save_kind, Some(Icon::Save), "Save", true, false).on_hover_text("Save  (⌘S)").clicked() {
+            self.actions.push(Action::Save);
+        }
+        if row.right(ui, "open", Btn::Ghost, Some(Icon::Folder), "", true, false).on_hover_text("Open a project  (⌘O)").clicked() {
+            self.actions.push(Action::Open);
+        }
+        row.divider_right(ui);
+        if row.right(ui, "redo", Btn::Ghost, Some(Icon::Redo), "", !self.redo.is_empty(), false).on_hover_text("Redo  (⇧⌘Z)").clicked() {
+            self.actions.push(Action::Redo);
+        }
+        if row.right(ui, "undo", Btn::Ghost, Some(Icon::Undo), "", !self.undo.is_empty(), false).on_hover_text("Undo  (⌘Z)").clicked() {
+            self.actions.push(Action::Undo);
+        }
+        row.divider_right(ui);
+
+        // search box
+        let sw = (row.r - x - 40.0).clamp(0.0, 320.0);
+        if sw > 140.0 {
+            let sr = Rect::from_min_max(pos2(row.r - sw, rect.top() + 20.0), pos2(row.r, rect.top() + 54.0));
+            self.search_box(ui, sr);
+        }
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, sr: Rect) {
+        let t = th();
+        let id = Id::new("search_box");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let hovered = ui.rect_contains_pointer(sr);
+        let p = ui.painter().clone();
+        p.rect(
+            sr,
+            9.0,
+            if focused { t.surface } else if hovered { t.hover } else { t.sunken },
+            Stroke::new(if focused { 1.5 } else { 1.0 }, if focused { t.accent } else { t.line }),
+            StrokeKind::Inside,
+        );
+        if focused {
+            p.rect_stroke(sr.expand(3.0), 11.0, Stroke::new(3.0, mix(t.accent, t.bg, 0.8)), StrokeKind::Inside);
+        }
+        icon(&p, Icon::Search, pos2(sr.left() + 18.0, sr.center().y), 14.0, if focused { t.accent } else { t.ink3 });
+        let right_w = if self.filtering() { 96.0 } else { 40.0 };
+        let er = Rect::from_min_max(pos2(sr.left() + 32.0, sr.top() + 2.0), pos2(sr.right() - right_w, sr.bottom() - 2.0));
+        let te = TextEdit::singleline(&mut self.filter)
+            .id(id)
+            .frame(Frame::NONE)
+            .font(rg(13.5))
+            .hint_text(RichText::new("Search tasks, people, notes").color(t.ink3))
+            .margin(vec2(2.0, 7.0))
+            .desired_width(er.width());
+        let r = ui.put(er, te);
+        if self.focus_search {
+            r.request_focus();
+            self.focus_search = false;
+        }
+        if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.filter.clear();
+            r.surrender_focus();
+        }
+        if r.changed() {
+            self.grid_scroll_y = 0.0;
+            self.scroll_y = 0.0;
+            self.board_scroll = 0.0;
+        }
+        if self.filtering() {
+            let n = (0..self.proj.tasks.len()).filter(|&i| self.task_matches(i)).count();
+            let cr = Rect::from_center_size(pos2(sr.right() - 16.0, sr.center().y), vec2(22.0, 22.0));
+            let resp = ui.interact(cr, Id::new("search_clear"), Sense::click());
+            p.circle_filled(cr.center(), 9.0, if resp.hovered() { t.line_strong } else { t.chip });
+            icon(&p, Icon::Close, cr.center(), 9.0, t.ink2);
+            if resp.on_hover_text("Clear the search").clicked() {
+                self.filter.clear();
             }
-            for (label, act, tip) in g {
-                let primary = gi == 0 && matches!(act, Action::InsertTask | Action::AddResource);
-                let extra = if primary { 20.0 } else { 0.0 };
-                let w = p.layout_no_wrap(label.into(), if primary { sb(14.0) } else { rg(14.0) }, INK).size().x + 22.0 + extra;
-                if x + w > right_min - 16.0 {
-                    break 'outer;
+            p.text(pos2(cr.left() - 6.0, sr.center().y), Align2::RIGHT_CENTER, format!("{n} found"), md(11.5), if n == 0 { t.danger } else { t.accent_ink });
+        } else if !focused {
+            let kr = Rect::from_center_size(pos2(sr.right() - 22.0, sr.center().y), vec2(28.0, 20.0));
+            p.rect(kr, 5.0, t.surface, Stroke::new(1.0, t.line), StrokeKind::Inside);
+            p.text(kr.center(), Align2::CENTER_CENTER, "⌘F", md(10.5), t.ink3);
+        }
+    }
+
+    // ---- toolbar ----
+
+    pub fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = th();
+        let p = ui.painter().clone();
+        let compact = rect.width() < 1380.0;
+        let very_compact = rect.width() < 900.0;
+        let (title, ic) = view_title(self.view);
+        let mut row = Row { l: rect.left() + PAD + 6.0, r: rect.right() - PAD - 4.0, top: rect.top() + 9.0, h: 34.0 };
+        // view name
+        icon(&p, ic, pos2(row.l + 9.0, rect.center().y), 17.0, t.accent);
+        let g = p.layout_no_wrap(title.to_string(), sb(15.0), t.ink);
+        let gw = g.size().x;
+        p.galley(pos2(row.l + 26.0, rect.center().y - g.size().y / 2.0), g, t.ink);
+        row.l += 26.0 + gw + 8.0;
+        row.divider_left(ui);
+        let lbl = |s: &'static str| if compact { "" } else { s };
+        let has_sel = !self.sel.is_empty();
+
+        // view-specific tools on the right
+        match self.view {
+            View::Gantt | View::Tracking => {
+                if row.right(ui, "fit", Btn::Ghost, Some(Icon::Fit), "", true, false).on_hover_text("Show the whole project").clicked() {
+                    self.actions.push(Action::ZoomEntire);
                 }
-                let br = Rect::from_min_max(pos2(x, cy - 15.0), pos2(x + w, cy + 15.0));
-                self.tool_button(ui, &p, br, label, act, tip, primary);
-                x += w + 4.0;
+                if row.right(ui, "zin", Btn::Ghost, Some(Icon::ZoomIn), "", self.zoom + 1 < ZOOMS.len(), false).on_hover_text("Zoom in  (⌘+)").clicked() {
+                    self.actions.push(Action::ZoomIn);
+                }
+                let zl = match self.zoom {
+                    0 | 1 => "Months",
+                    2..=4 => "Weeks",
+                    _ => "Days",
+                };
+                row.text_right(ui, zl, md(12.5), t.ink2, 52.0);
+                if row.right(ui, "zout", Btn::Ghost, Some(Icon::ZoomOut), "", self.zoom > 0, false).on_hover_text("Zoom out  (⌘−)").clicked() {
+                    self.actions.push(Action::ZoomOut);
+                }
+                if row.right(ui, "today", Btn::Outline, None, "Today", true, false).on_hover_text("Scroll to today").clicked() {
+                    self.actions.push(Action::GoToToday);
+                }
+                row.divider_right(ui);
+                let tl = self.show_timeline;
+                if !very_compact && row.right(ui, "strip", Btn::Ghost, Some(Icon::Sparkle), lbl("Overview"), true, tl).on_hover_text("Show the project overview strip above the chart").clicked() {
+                    self.actions.push(Action::ToggleTimelineStrip);
+                }
+                let base_on = self.show_baseline || self.view == View::Tracking;
+                if row.right(ui, "baseline", Btn::Ghost, Some(Icon::Flag), lbl("Baseline"), self.view != View::Tracking, base_on).on_hover_text("Show baseline bars under the tasks").clicked() {
+                    self.actions.push(Action::ToggleBaseline);
+                }
+                let crit_on = self.show_critical || self.view == View::Tracking;
+                if row.right(ui, "crit", Btn::Ghost, Some(Icon::Target), lbl("Critical path"), self.view != View::Tracking, crit_on).on_hover_text("Highlight the tasks that decide the finish date").clicked() {
+                    self.actions.push(Action::ToggleCritical);
+                }
+            }
+            View::Calendar => {
+                let month = chrono::NaiveDate::from_ymd_opt(self.cal_month.year(), self.cal_month.month(), 1).unwrap();
+                if row.right(ui, "cal_next", Btn::Ghost, Some(Icon::ChevronRight), "", true, false).on_hover_text("Next month").clicked() {
+                    self.cal_month = month + chrono::Duration::days(32);
+                }
+                row.text_right(ui, &month.format("%B %Y").to_string(), sb(14.0), t.ink, 130.0);
+                if row.right(ui, "cal_prev", Btn::Ghost, Some(Icon::ChevronLeft), "", true, false).on_hover_text("Previous month").clicked() {
+                    self.cal_month = month - chrono::Duration::days(1);
+                }
+                if row.right(ui, "cal_today", Btn::Outline, None, "Today", true, false).clicked() {
+                    self.cal_month = self.today;
+                }
+                if row.right(ui, "cal_start", Btn::Ghost, Some(Icon::Flag), lbl("Project start"), true, false).on_hover_text("Go to the month the project starts").clicked() {
+                    self.cal_month = self.proj.start_moment().date();
+                }
+                row.divider_right(ui);
+                let crit = self.show_critical;
+                if row.right(ui, "cal_crit", Btn::Ghost, Some(Icon::Target), lbl("Critical path"), true, crit).clicked() {
+                    self.actions.push(Action::ToggleCritical);
+                }
+            }
+            View::Network => {
+                if row.right(ui, "net_reset", Btn::Outline, Some(Icon::Fit), "Reset view", true, false).clicked() {
+                    self.net_offset = vec2(24.0, 24.0);
+                }
+                if !compact {
+                    row.divider_right(ui);
+                    let legend = [(t.danger, "Critical"), (t.accent, "Scheduled"), (t.success, "Done")];
+                    for (c, l) in legend.iter().rev() {
+                        let g = p.layout_no_wrap(l.to_string(), rg(12.5), t.ink2);
+                        let w = g.size().x + 18.0;
+                        let x = row.r - w;
+                        p.circle_filled(pos2(x + 5.0, rect.center().y), 4.0, *c);
+                        p.galley(pos2(x + 14.0, rect.center().y - g.size().y / 2.0), g, t.ink2);
+                        row.r -= w + 12.0;
+                    }
+                }
+            }
+            View::Resources => {
+                if row.right(ui, "res_del", Btn::Ghost, Some(Icon::Trash), lbl("Remove"), self.res_sel.is_some(), false).on_hover_text("Remove the selected person").clicked() {
+                    self.actions.push(Action::DeleteResource);
+                }
+                if row.right(ui, "res_add", Btn::Soft, Some(Icon::Plus), "Person", true, false).on_hover_text("Add a person or resource").clicked() {
+                    self.actions.push(Action::AddResource);
+                }
+            }
+            View::Grid | View::TaskSheet => {
+                if !very_compact {
+                    if row.right(ui, "collapse_all", Btn::Ghost, Some(Icon::ChevronRight), lbl("Collapse"), true, false).on_hover_text("Collapse all summary tasks").clicked() {
+                        self.actions.push(Action::CollapseAll);
+                    }
+                    if row.right(ui, "expand_all", Btn::Ghost, Some(Icon::ChevronDown), lbl("Expand"), true, false).on_hover_text("Expand all summary tasks").clicked() {
+                        self.actions.push(Action::ExpandAll);
+                    }
+                }
+            }
+            View::Board => {}
+        }
+        if self.view == View::Grid || self.view == View::Board {
+            let on = !self.prefs.hide_summary;
+            if !very_compact && row.right(ui, "cards", Btn::Ghost, Some(Icon::Sparkle), lbl("Insights"), true, on).on_hover_text("Show or hide the project summary cards").clicked() {
+                self.actions.push(Action::ToggleSummaryCards);
+            }
+        }
+        // task tools on the left, as wide as the remaining space allows
+        let avail = row.r - row.l - 8.0;
+        let compact = avail < 760.0;
+        let very_compact = avail < 480.0;
+        let lbl = |s: &'static str| if compact { "" } else { s };
+        let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet | View::Board);
+        if task_view {
+            if row.left(ui, "add", Btn::Soft, Some(Icon::Plus), if very_compact { "" } else { "Task" }, true, false).on_hover_text("Insert a task  (⌘I)").clicked() {
+                self.actions.push(Action::InsertTask);
+            }
+            if row.left(ui, "ms", Btn::Ghost, Some(Icon::Milestone), lbl("Milestone"), true, false).on_hover_text("Insert a milestone").clicked() {
+                self.actions.push(Action::InsertMilestone);
+            }
+            if self.view != View::Board {
+                if row.left(ui, "sum", Btn::Ghost, Some(Icon::Layers), lbl("Group"), true, false).on_hover_text("Group the selected tasks under a new summary task").clicked() {
+                    self.actions.push(Action::InsertSummary);
+                }
+                row.divider_left(ui);
+                if row.left(ui, "outdent", Btn::Ghost, Some(Icon::Outdent), "", has_sel, false).on_hover_text("Outdent  (⇧Tab)").clicked() {
+                    self.actions.push(Action::Outdent);
+                }
+                if row.left(ui, "indent", Btn::Ghost, Some(Icon::Indent), "", has_sel, false).on_hover_text("Indent – make a subtask  (Tab)").clicked() {
+                    self.actions.push(Action::Indent);
+                }
+                if row.left(ui, "link", Btn::Ghost, Some(Icon::Link), "", self.sel.len() > 1, false).on_hover_text("Link the selected tasks, finish to start  (⌘L)").clicked() {
+                    self.actions.push(Action::Link);
+                }
+                if row.left(ui, "unlink", Btn::Ghost, Some(Icon::Unlink), "", has_sel, false).on_hover_text("Remove links of the selected tasks").clicked() {
+                    self.actions.push(Action::Unlink);
+                }
+            }
+            row.divider_left(ui);
+            let all_done = has_sel && self.sel.iter().all(|&i| self.proj.tasks.get(i).map(|t| t.percent >= 100).unwrap_or(false));
+            if row.left(ui, "done", Btn::Ghost, Some(Icon::Check), lbl(if all_done { "Reopen" } else { "Complete" }), has_sel, all_done).on_hover_text("Mark the selected tasks complete").clicked() {
+                self.actions.push(Action::Percent(if all_done { 0 } else { 100 }));
+            }
+            if row.left(ui, "details", Btn::Ghost, Some(Icon::Info), lbl("Details"), self.primary().is_some(), false).on_hover_text("Task details  (⇧F2 or double-click)").clicked() {
+                self.actions.push(Action::TaskInfo);
+            }
+            if row.left(ui, "del", Btn::Ghost, Some(Icon::Trash), "", has_sel, false).on_hover_text("Delete the selected tasks  (Delete)").clicked() {
+                self.actions.push(Action::Delete);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn tool_button(&mut self, ui: &mut Ui, p: &Painter, br: Rect, label: &str, act: Action, tip: &str, primary: bool) {
-        let enabled = self.command_enabled(&act);
-        let r = ui.interact(br, Id::new(("tool", label)), if enabled { Sense::click() } else { Sense::hover() });
-        let hovered = r.hovered() && enabled;
-        let col = if !enabled {
-            Color32::from_rgb(178, 176, 174)
-        } else if primary {
-            Color32::WHITE
-        } else {
-            INK
+    // ---- summary cards ----
+
+    pub fn summary_cards(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = th();
+        let p = ui.painter().clone();
+        let s = self.stats();
+        let n = 5;
+        let gap = 12.0;
+        let w = (rect.width() - gap * (n as f32 - 1.0)) / n as f32;
+        let card = |k: usize| Rect::from_min_size(pos2(rect.left() + k as f32 * (w + gap), rect.top()), vec2(w, rect.height()));
+        let frame = |r: Rect| {
+            p.rect(r, CARD_R, t.surface, Stroke::new(1.0, t.line), StrokeKind::Inside);
         };
-        if primary && enabled {
-            p.rect_filled(br, 4.0, if hovered { HDR_GREEN_HOVER } else { HDR_GREEN });
-        } else if hovered {
-            p.rect_filled(br, 4.0, HOVER);
+        let label = |r: Rect, ic: Icon, text: &str, col: Color32| {
+            icon(&p, ic, pos2(r.left() + 24.0, r.top() + 24.0), 14.0, col);
+            p.text(pos2(r.left() + 38.0, r.top() + 24.0), Align2::LEFT_CENTER, text, md(12.5), t.ink2);
+        };
+        let big = |r: Rect, text: &str, col: Color32| -> f32 {
+            let g = p.layout_no_wrap(text.to_string(), display(25.0), col);
+            let gw = g.size().x;
+            p.galley(pos2(r.left() + 16.0, r.top() + 42.0), g, col);
+            gw
+        };
+        let sub = |r: Rect, x: f32, text: &str, col: Color32| {
+            let g = trunc(&p, text, rg(12.0), col, r.right() - x - 12.0);
+            p.galley(pos2(x, r.top() + 55.0 - g.size().y / 2.0 + 0.0), g, col);
+        };
+
+        // 1. progress
+        let r = card(0);
+        frame(r);
+        label(r, Icon::Target, "Progress", t.accent);
+        let pct = (s.pct * 100.0).round();
+        let bw = big(r, &format!("{pct}%"), t.ink);
+        sub(r, r.left() + 22.0 + bw, &format!("{} of {} done", s.done, s.total), t.ink2);
+        let bar = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - 18.0), vec2(w - 32.0, 6.0));
+        p.rect_filled(bar, 3.0, t.chip);
+        if s.pct > 0.0 {
+            p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * s.pct).max(6.0), 6.0)), 3.0, t.accent);
         }
-        let mut tx = br.left() + 11.0;
-        if primary {
-            let c = pos2(tx + 6.0, br.center().y);
-            p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.6, col));
-            p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], Stroke::new(1.6, col));
-            tx += 20.0;
+
+        // 2. schedule
+        let r = card(1);
+        frame(r);
+        label(r, Icon::Calendar, "Finish date", t.phases[4]);
+        let bw = big(r, &s.finish.format("%b %-d").to_string(), t.ink);
+        let days = (s.finish.date() - self.today).num_days();
+        let (txt, col) = if s.total > 0 && s.done == s.total {
+            ("finished".to_string(), t.success)
+        } else if days < 0 {
+            (format!("{} days late", -days), t.danger)
+        } else {
+            (format!("in {} day{}", days, if days == 1 { "" } else { "s" }), t.ink2)
+        };
+        sub(r, r.left() + 22.0 + bw, &txt, col);
+        // span bar: elapsed share of the schedule
+        let span = (s.finish - s.start).num_minutes().max(1) as f32;
+        let el = ((self.today.and_hms_opt(12, 0, 0).unwrap() - s.start).num_minutes() as f32 / span).clamp(0.0, 1.0);
+        let bar = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - 18.0), vec2(w - 32.0, 6.0));
+        p.rect_filled(bar, 3.0, t.chip);
+        p.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * el).max(6.0), 6.0)), 3.0, t.phases[4]);
+        p.circle_filled(pos2(bar.left() + bar.width() * el, bar.center().y), 5.0, t.surface);
+        p.circle_stroke(pos2(bar.left() + bar.width() * el, bar.center().y), 4.0, Stroke::new(2.0, t.phases[4]));
+
+        // 3. attention
+        let r = card(2);
+        frame(r);
+        let attention = s.overdue > 0;
+        label(r, Icon::Alert, "Needs attention", if attention { t.danger } else { t.warn });
+        let bw = big(r, &s.overdue.to_string(), if attention { t.danger } else { t.ink });
+        sub(r, r.left() + 22.0 + bw, "overdue", t.ink2);
+        let chip_y = r.bottom() - 18.0;
+        let soon_txt = format!("{} due this week", s.due_soon);
+        let pr = pill(&p, pos2(r.left() + 14.0, chip_y), &soon_txt, md(11.0), t.warn_soft, if t.dark { t.warn } else { mix(t.warn, Color32::BLACK, 0.4) });
+        let _ = pr;
+
+        // 4. critical path
+        let r = card(3);
+        frame(r);
+        label(r, Icon::Network, "Critical path", t.phases[3]);
+        let bw = big(r, &s.critical.to_string(), t.ink);
+        sub(r, r.left() + 22.0 + bw, if s.critical == 1 { "open task" } else { "open tasks" }, t.ink2);
+        let txt = if s.over_people.is_empty() {
+            "Nobody is overbooked".to_string()
+        } else {
+            format!("{} overbooked", s.over_people.join(", "))
+        };
+        let (fill, ink) = if s.over_people.is_empty() { (t.success_soft, if t.dark { t.success } else { mix(t.success, Color32::BLACK, 0.3) }) } else { (t.danger_soft, t.danger) };
+        let g = trunc(&p, &txt, md(11.0), ink, w - 50.0);
+        let pr = Rect::from_min_size(pos2(r.left() + 14.0, r.bottom() - 29.0), vec2(g.size().x + 16.0, 22.0));
+        p.rect_filled(pr, 11.0, fill);
+        p.galley(pos2(pr.left() + 8.0, pr.center().y - g.size().y / 2.0), g, ink);
+
+        // 5. budget
+        let r = card(4);
+        frame(r);
+        label(r, Icon::Coins, "Budget", t.phases[6]);
+        let cost = money(s.cost, &self.proj.currency);
+        let cost = cost.trim_end_matches(".00").to_string();
+        let bw = big(r, &cost, t.ink);
+        let _ = bw;
+        let hrs = format!("{} hours of work", fmt_num(s.work.round()));
+        // people avatars
+        let mut ax = r.left() + 26.0;
+        let ay = r.bottom() - 18.0;
+        for res in self.proj.resources.iter().take(5) {
+            avatar(&p, pos2(ax, ay), 10.0, &res.name);
+            ax += 17.0;
         }
-        let g = p.layout_no_wrap(label.into(), if primary { sb(14.0) } else { rg(14.0) }, col);
-        p.galley(pos2(tx, br.center().y - g.size().y / 2.0), g, col);
-        let keys = shortcut_for(&act);
-        let mut text = tip.to_string();
-        if let Some(k) = keys {
-            text = format!("{text}\n{k}");
+        if self.proj.resources.len() > 5 {
+            p.circle_filled(pos2(ax, ay), 11.5, t.surface);
+            p.circle_filled(pos2(ax, ay), 10.0, t.chip);
+            p.text(pos2(ax, ay), Align2::CENTER_CENTER, format!("+{}", self.proj.resources.len() - 5), sb(9.0), t.ink2);
+            ax += 17.0;
         }
-        if !enabled && !matches!(act, Action::Undo | Action::Redo) {
-            text = format!("{text}\n(Select a task first.)");
-        }
-        if r.on_hover_text(text).clicked() && enabled {
-            self.actions.push(act);
-        }
+        let g = trunc(&p, &hrs, rg(12.0), t.ink2, r.right() - ax - 16.0);
+        p.galley(pos2(ax + 2.0, ay - g.size().y / 2.0), g, t.ink2);
     }
+
+    // ---- menus ----
 
     pub fn toggle_menu(&mut self, m: Menu, at: Pos2) {
         if matches!(self.menu, Some((cur, _)) if cur == m) {
@@ -521,78 +1113,99 @@ impl PlanApp {
 
     pub fn show_menu(&mut self, ctx: &Context) {
         let Some((m, at)) = self.menu else { return };
+        let t = th();
         let mut acts: Vec<Action> = vec![];
         let mut close = false;
-        let (mut crit, mut base, mut wbs, mut tl) = (self.show_critical, self.show_baseline, self.show_wbs, self.show_timeline);
+        let (mut crit, mut base, mut wbs, mut tl, mut cards) = (self.show_critical, self.show_baseline, self.show_wbs, self.show_timeline, !self.prefs.hide_summary);
+        let theme_mode = self.prefs.theme;
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
+        let has_sel = !self.sel.is_empty();
         // columns of the Grid: (column, title, shown)
         let col_list: Vec<(crate::grid::GCol, String, bool)> =
             self.grid_movable_order().into_iter().map(|c| (c, self.gcol_title(c), !self.grid_col_hidden(c))).collect();
         let visible_cols: Vec<crate::grid::GCol> = col_list.iter().filter(|x| x.2).map(|x| x.0).collect();
-        let recent: Vec<std::path::PathBuf> = self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()).take(5).collect();
         let mut col_toggles: Vec<(crate::grid::GCol, bool)> = vec![];
-        let area = Area::new(Id::new("chrome_menu")).order(Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+        let recent: Vec<std::path::PathBuf> = self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()).take(5).collect();
+        let mut theme_pick: Option<ThemeMode> = None;
+        let mut delete = false;
+        let screen = ctx.content_rect();
+        let from_below = at.y > screen.center().y;
+        let max_h = if from_below { at.y - screen.top() - 16.0 } else { screen.bottom() - at.y - 16.0 };
+        let area = Area::new(Id::new("chrome_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(at)
+            .pivot(if from_below { Align2::LEFT_BOTTOM } else { Align2::LEFT_TOP })
+            .constrain(true)
+            .show(ctx, |ui| {
             Frame::NONE
-                .fill(Color32::WHITE)
-                .stroke(Stroke::new(1.0, Color32::from_rgb(225, 223, 221)))
-                .corner_radius(4.0)
-                .shadow(epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(36) })
-                .inner_margin(Margin::symmetric(0, 6))
+                .fill(t.raised)
+                .stroke(Stroke::new(1.0, t.line))
+                .corner_radius(12.0)
+                .shadow(epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(if t.dark { 150 } else { 34 }) })
+                .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.set_width(250.0);
+                    ui.set_width(258.0);
+                    ScrollArea::vertical().max_height(max_h.max(200.0) - 12.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.set_width(258.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let mut item = |ui: &mut Ui, label: &str, enabled: bool, act: Action| {
-                        if menu_item(ui, label, enabled, shortcut_for(&act)) {
+                    let mut item = |ui: &mut Ui, ic: Option<Icon>, label: &str, key: &str, enabled: bool, act: Action| {
+                        if menu_item(ui, ic, label, key, enabled, false) {
                             acts.push(act);
                             close = true;
                         }
                     };
                     match m {
                         Menu::Launcher => {
-                            item(ui, "Search tasks and commands…", true, Action::CommandPalette);
-                            separator(ui);
                             heading(ui, "File");
-                            item(ui, "New project", true, Action::New);
-                            item(ui, "Open…", true, Action::Open);
+                            item(ui, Some(Icon::File), "New project", "⌘N", true, Action::New);
+                            item(ui, Some(Icon::Folder), "Open…", "⌘O", true, Action::Open);
                             for path in &recent {
                                 let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                                item(ui, &format!("    {name}"), true, Action::OpenPath(path.clone()));
+                                item(ui, None, &name, "", true, Action::OpenPath(path.clone()));
                             }
-                            item(ui, "Save", true, Action::Save);
-                            item(ui, "Save as…", true, Action::SaveAs);
-                            item(ui, "Export to project XML…", true, Action::ExportXml);
-                            item(ui, "Export to spreadsheet (CSV)…", true, Action::ExportCsv);
-                            item(ui, "Open the sample project", true, Action::LoadSample);
+                            item(ui, Some(Icon::Save), "Save", "⌘S", true, Action::Save);
+                            item(ui, None, "Save as…", "⇧⌘S", true, Action::SaveAs);
+                            item(ui, Some(Icon::Download), "Export to Project XML…", "", true, Action::ExportXml);
+                            item(ui, None, "Export to spreadsheet (CSV)…", "", true, Action::ExportCsv);
+                            item(ui, Some(Icon::Sparkle), "Open the sample project", "", true, Action::LoadSample);
                             separator(ui);
                             heading(ui, "Edit");
-                            item(ui, "Undo", can_undo, Action::Undo);
-                            item(ui, "Redo", can_redo, Action::Redo);
+                            item(ui, Some(Icon::Undo), "Undo", "⌘Z", can_undo, Action::Undo);
+                            item(ui, Some(Icon::Redo), "Redo", "⇧⌘Z", can_redo, Action::Redo);
                             separator(ui);
                             heading(ui, "Project");
-                            item(ui, "Project information…", true, Action::ProjectInfo);
-                            item(ui, "Working time and holidays…", true, Action::WorkingTime);
-                            item(ui, "Set baseline", true, Action::SetBaseline);
-                            item(ui, "Clear baseline", true, Action::ClearBaseline);
-                            item(ui, "Add a person", true, Action::AddResource);
+                            item(ui, Some(Icon::Info), "Project details…", "", true, Action::ProjectInfo);
+                            item(ui, Some(Icon::Clock), "Working time and holidays…", "", true, Action::WorkingTime);
+                            item(ui, Some(Icon::Flag), "Save baseline", "", true, Action::SetBaseline);
+                            item(ui, None, "Clear baseline", "", true, Action::ClearBaseline);
+                            item(ui, Some(Icon::People), "Add a person", "", true, Action::AddResource);
                             separator(ui);
-                            item(ui, "Find a task…", true, Action::FindTask);
-                            item(ui, "Help and shortcuts", true, Action::About);
+                            item(ui, Some(Icon::Command), "Command palette", "⌘K", true, Action::CommandPalette);
+                            item(ui, Some(Icon::Help), "Help and shortcuts", "F1", true, Action::About);
                         }
                         Menu::Settings => {
+                            heading(ui, "Appearance");
+                            for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System] {
+                                let ic = match mode {
+                                    ThemeMode::Light => Icon::Sun,
+                                    ThemeMode::Dark => Icon::Moon,
+                                    ThemeMode::System => Icon::Gear,
+                                };
+                                if menu_item(ui, Some(ic), mode.label(), "", true, theme_mode == mode) {
+                                    theme_pick = Some(mode);
+                                }
+                            }
+                            separator(ui);
                             heading(ui, "Show");
+                            check_item(ui, "Summary cards", &mut cards);
                             check_item(ui, "Critical path", &mut crit);
                             check_item(ui, "Baseline bars", &mut base);
                             check_item(ui, "Outline numbers", &mut wbs);
-                            check_item(ui, "Summary timeline strip", &mut tl);
+                            check_item(ui, "Overview strip on the timeline", &mut tl);
                             separator(ui);
-                            heading(ui, "Timeline zoom");
-                            item(ui, "Zoom in", true, Action::ZoomIn);
-                            item(ui, "Zoom out", true, Action::ZoomOut);
-                            item(ui, "Show the whole project", true, Action::ZoomEntire);
-                            separator(ui);
-                            item(ui, "Expand all", true, Action::ExpandAll);
-                            item(ui, "Collapse all", true, Action::CollapseAll);
+                            item(ui, Some(Icon::ChevronDown), "Expand all", "", true, Action::ExpandAll);
+                            item(ui, Some(Icon::ChevronRight), "Collapse all", "", true, Action::CollapseAll);
                             separator(ui);
                             heading(ui, "Grid columns");
                             for (c, title, shown) in &col_list {
@@ -602,60 +1215,66 @@ impl PlanApp {
                                     col_toggles.push((*c, on));
                                 }
                             }
-                            item(ui, "Reset column order", true, Action::ResetColumns);
+                            item(ui, None, "Reset column order", "", true, Action::ResetColumns);
                         }
                         Menu::Column(c) => {
                             let pos = visible_cols.iter().position(|x| *x == c).unwrap_or(0);
                             let last = visible_cols.len().saturating_sub(1);
-                            item(ui, "Move left", pos > 0, Action::MoveColumn(c, pos.saturating_sub(1)));
-                            item(ui, "Move right", pos < last, Action::MoveColumn(c, pos + 1));
-                            item(ui, "Move to the start", pos > 0, Action::MoveColumn(c, 0));
-                            item(ui, "Move to the end", pos < last, Action::MoveColumn(c, last));
+                            item(ui, Some(Icon::ChevronLeft), "Move left", "", pos > 0, Action::MoveColumn(c, pos.saturating_sub(1)));
+                            item(ui, Some(Icon::ChevronRight), "Move right", "", pos < last, Action::MoveColumn(c, pos + 1));
+                            item(ui, None, "Move to the start", "", pos > 0, Action::MoveColumn(c, 0));
+                            item(ui, None, "Move to the end", "", pos < last, Action::MoveColumn(c, last));
                             separator(ui);
-                            item(ui, "Hide this column", true, Action::ShowColumn(c, false));
-                            item(ui, "Reset column order", true, Action::ResetColumns);
+                            item(ui, Some(Icon::Close), "Hide this column", "", true, Action::ShowColumn(c, false));
+                            item(ui, None, "Reset column order", "", true, Action::ResetColumns);
                             separator(ui);
-                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                            ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, "Tip: drag a column header to move it", rg(12.5), INK3);
-                        }
-                        Menu::More => {
-                            item(ui, "Tracking timeline", true, Action::SetView(View::Tracking));
-                            item(ui, "Task sheet", true, Action::SetView(View::TaskSheet));
-                            item(ui, "Calendar", true, Action::SetView(View::Calendar));
-                            item(ui, "Network diagram", true, Action::SetView(View::Network));
-                            item(ui, "People", true, Action::SetView(View::Resources));
+                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                            ui.painter().text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, "Tip: drag a column header to move it", rg(12.0), t.ink3);
                         }
                         Menu::Row(_) => {
-                            item(ui, "Open details", true, Action::TaskInfo);
-                            item(ui, "Show on the timeline", true, Action::ScrollToTask);
-                            item(ui, "Notes…", true, Action::Notes);
-                            item(ui, "Assign people…", true, Action::AssignResources);
+                            item(ui, Some(Icon::Info), "Open details", "⇧F2", true, Action::TaskInfo);
+                            item(ui, Some(Icon::Timeline), "Show on the timeline", "", true, Action::ScrollToTask);
+                            item(ui, Some(Icon::Note), "Notes…", "", true, Action::Notes);
+                            item(ui, Some(Icon::People), "Assign people…", "", true, Action::AssignResources);
                             separator(ui);
-                            item(ui, "Mark complete", true, Action::Percent(100));
-                            item(ui, "Mark in progress (50%)", true, Action::Percent(50));
-                            item(ui, "Mark not started", true, Action::Percent(0));
+                            item(ui, Some(Icon::Check), "Mark complete", "", has_sel, Action::Percent(100));
+                            item(ui, None, "Mark in progress (50%)", "", has_sel, Action::Percent(50));
+                            item(ui, None, "Mark not started", "", has_sel, Action::Percent(0));
                             separator(ui);
-                            item(ui, "Insert task above", true, Action::InsertTask);
-                            item(ui, "Insert milestone above", true, Action::InsertMilestone);
-                            item(ui, "Insert summary task above", true, Action::InsertSummary);
-                            item(ui, "Make subtask (indent)", true, Action::Indent);
-                            item(ui, "Promote (outdent)", true, Action::Outdent);
-                            item(ui, "Move up", true, Action::MoveUp);
-                            item(ui, "Move down", true, Action::MoveDown);
-                            item(ui, "Link selected tasks", true, Action::Link);
-                            item(ui, "Remove links", true, Action::Unlink);
-                            item(ui, "Schedule manually", true, Action::SetMode(TaskMode::Manual));
-                            item(ui, "Schedule automatically", true, Action::SetMode(TaskMode::Auto));
+                            item(ui, Some(Icon::Plus), "Insert task above", "⌘I", true, Action::InsertTask);
+                            item(ui, Some(Icon::Milestone), "Insert milestone above", "", true, Action::InsertMilestone);
+                            item(ui, Some(Icon::Layers), "Group under a summary task", "", true, Action::InsertSummary);
+                            item(ui, Some(Icon::Indent), "Make subtask (indent)", "Tab", true, Action::Indent);
+                            item(ui, Some(Icon::Outdent), "Promote (outdent)", "⇧Tab", true, Action::Outdent);
+                            item(ui, None, "Move up", "⌥⇧↑", true, Action::MoveUp);
+                            item(ui, None, "Move down", "⌥⇧↓", true, Action::MoveDown);
+                            item(ui, Some(Icon::Link), "Link selected tasks", "⌘L", true, Action::Link);
+                            item(ui, Some(Icon::Unlink), "Remove links", "", true, Action::Unlink);
+                            item(ui, None, "Schedule manually", "", true, Action::SetMode(TaskMode::Manual));
+                            item(ui, None, "Schedule automatically", "", true, Action::SetMode(TaskMode::Auto));
                             separator(ui);
-                            item(ui, "Delete task", true, Action::Delete);
+                            if danger_item(ui, "Delete task", "⌫") {
+                                delete = true;
+                            }
                         }
                     }
+                    });
                 });
         });
+        if let Some(m) = theme_pick {
+            acts.push(Action::SetTheme(m));
+        }
+        if delete {
+            acts.push(Action::Delete);
+            close = true;
+        }
         self.show_critical = crit;
         self.show_baseline = base;
         self.show_wbs = wbs;
         self.show_timeline = tl;
+        if cards == self.prefs.hide_summary {
+            acts.push(Action::ToggleSummaryCards);
+        }
         for (c, on) in col_toggles {
             acts.push(Action::ShowColumn(c, on));
         }
@@ -670,93 +1289,353 @@ impl PlanApp {
         self.actions.extend(acts);
     }
 
-    /// Short message at the bottom of the window when something happened; offers Undo after
-    /// deleting things.
+    // ---- command palette ----
+
+    fn palette_items(&self, q: &str) -> Vec<PalItem> {
+        let mut out: Vec<(i32, PalItem)> = vec![];
+        let q = q.trim().to_lowercase();
+        let mut add = |group: &'static str, label: &str, detail: &str, icon: Icon, kind: PalKind, boost: i32| {
+            if let Some(s) = fuzzy(label, &q).or_else(|| fuzzy(detail, &q).map(|s| s / 3)) {
+                out.push((s + boost, PalItem { group, label: label.to_string(), detail: detail.to_string(), icon, kind }));
+            }
+        };
+        for (k, (v, label, ic)) in NAV.iter().enumerate() {
+            add("Go to", &format!("{label} view"), &format!("⌘{}", k + 1), *ic, PalKind::Act(Action::SetView(*v)), 20);
+        }
+        add("Go to", "People view", "⌘8", Icon::People, PalKind::Act(Action::SetView(View::Resources)), 20);
+        let acts: Vec<(&str, &str, Icon, Action)> = vec![
+            ("New task", "⌘I", Icon::Plus, Action::InsertTask),
+            ("New milestone", "", Icon::Milestone, Action::InsertMilestone),
+            ("Group under a summary task", "", Icon::Layers, Action::InsertSummary),
+            ("Mark complete", "", Icon::Check, Action::Percent(100)),
+            ("Mark not started", "", Icon::Check, Action::Percent(0)),
+            ("Indent task", "Tab", Icon::Indent, Action::Indent),
+            ("Outdent task", "⇧Tab", Icon::Outdent, Action::Outdent),
+            ("Link selected tasks", "⌘L", Icon::Link, Action::Link),
+            ("Remove links", "", Icon::Unlink, Action::Unlink),
+            ("Delete selected tasks", "⌫", Icon::Trash, Action::Delete),
+            ("Task details", "⇧F2", Icon::Info, Action::TaskInfo),
+            ("Search tasks", "⌘F", Icon::Search, Action::FocusSearch),
+            ("Toggle critical path", "", Icon::Target, Action::ToggleCritical),
+            ("Toggle baseline bars", "", Icon::Flag, Action::ToggleBaseline),
+            ("Toggle summary cards", "", Icon::Sparkle, Action::ToggleSummaryCards),
+            ("Toggle sidebar", "⌘\\", Icon::Sidebar, Action::ToggleSidebar),
+            ("Scroll to today", "", Icon::Today, Action::GoToToday),
+            ("Zoom in", "⌘+", Icon::ZoomIn, Action::ZoomIn),
+            ("Zoom out", "⌘−", Icon::ZoomOut, Action::ZoomOut),
+            ("Show the whole project", "", Icon::Fit, Action::ZoomEntire),
+            ("Expand all", "", Icon::ChevronDown, Action::ExpandAll),
+            ("Collapse all", "", Icon::ChevronRight, Action::CollapseAll),
+            ("Light theme", "", Icon::Sun, Action::SetTheme(ThemeMode::Light)),
+            ("Dark theme", "", Icon::Moon, Action::SetTheme(ThemeMode::Dark)),
+            ("Match system theme", "", Icon::Gear, Action::SetTheme(ThemeMode::System)),
+            ("Save", "⌘S", Icon::Save, Action::Save),
+            ("Save as…", "⇧⌘S", Icon::Save, Action::SaveAs),
+            ("Open project…", "⌘O", Icon::Folder, Action::Open),
+            ("New project", "⌘N", Icon::File, Action::New),
+            ("Export to Project XML…", "", Icon::Download, Action::ExportXml),
+            ("Export to CSV…", "", Icon::Download, Action::ExportCsv),
+            ("Undo", "⌘Z", Icon::Undo, Action::Undo),
+            ("Redo", "⇧⌘Z", Icon::Redo, Action::Redo),
+            ("Project details", "", Icon::Info, Action::ProjectInfo),
+            ("Working time and holidays", "", Icon::Clock, Action::WorkingTime),
+            ("Save baseline", "", Icon::Flag, Action::SetBaseline),
+            ("Clear baseline", "", Icon::Flag, Action::ClearBaseline),
+            ("Add a person", "", Icon::People, Action::AddResource),
+            ("Open the sample project", "", Icon::Sparkle, Action::LoadSample),
+            ("Help and keyboard shortcuts", "F1", Icon::Help, Action::About),
+            ("Select all tasks", "⌘A", Icon::Check, Action::SelectAll),
+            ("Scroll to the selected task", "⌃⇧F5", Icon::Timeline, Action::ScrollToTask),
+        ];
+        for (label, key, ic, a) in acts {
+            add("Actions", label, key, ic, PalKind::Act(a), 0);
+        }
+        if !q.is_empty() {
+            for path in self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()) {
+                let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let dir = path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                add("Recent files", &format!("Open {name}"), &dir, Icon::Folder, PalKind::Act(Action::OpenPath(path)), 0);
+            }
+        }
+        if !q.is_empty() {
+            let wbs = self.proj.wbs_numbers();
+            for (i, t) in self.proj.tasks.iter().enumerate() {
+                let detail = format!("#{}  ·  {}  ·  {}", wbs.get(i).cloned().unwrap_or_default(), t.finish.format("%b %-d"), if t.percent >= 100 { "done".to_string() } else { format!("{}%", t.percent) });
+                let ic = if t.summary { Icon::Layers } else if t.is_milestone() { Icon::Milestone } else if t.percent >= 100 { Icon::Check } else { Icon::Timeline };
+                if let Some(s) = fuzzy(&t.name, &q) {
+                    out.push((s + 40, PalItem { group: "Tasks", label: t.name.clone(), detail, icon: ic, kind: PalKind::Task(i) }));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut items: Vec<PalItem> = out.into_iter().map(|x| x.1).take(40).collect();
+        // keep each group together, groups ordered by their best match
+        let mut order: Vec<&'static str> = vec![];
+        for it in &items {
+            if !order.contains(&it.group) {
+                order.push(it.group);
+            }
+        }
+        if q.is_empty() {
+            order = vec!["Go to", "Actions"];
+        }
+        items.sort_by_key(|i| order.iter().position(|g| *g == i.group).unwrap_or(9));
+        items
+    }
+
+    pub fn show_palette(&mut self, ctx: &Context) {
+        let Some(mut pal) = self.palette.take() else { return };
+        let t = th();
+        let items = self.palette_items(&pal.query);
+        let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+        if !items.is_empty() {
+            if up {
+                pal.sel = pal.sel.checked_sub(1).unwrap_or(items.len() - 1);
+            }
+            if down {
+                pal.sel = (pal.sel + 1) % items.len();
+            }
+        }
+        pal.sel = pal.sel.min(items.len().saturating_sub(1));
+        let mut chosen: Option<PalItem> = None;
+        let screen = ctx.content_rect();
+        let w = 620.0f32.min(screen.width() - 40.0);
+        let area = Modal::default_area(Id::new("palette")).anchor(Align2::CENTER_TOP, vec2(0.0, (screen.height() * 0.12).max(40.0)));
+        let modal = Modal::new(Id::new("palette"))
+            .area(area)
+            .backdrop_color(Color32::from_black_alpha(if t.dark { 140 } else { 70 }))
+            .frame(Frame::NONE.fill(t.raised).stroke(Stroke::new(1.0, t.line)).corner_radius(16.0).shadow(epaint::Shadow { offset: [0, 24], blur: 60, spread: 0, color: Color32::from_black_alpha(if t.dark { 160 } else { 50 }) }))
+            .show(ctx, |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                // input
+                let (ir, _) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
+                icon(ui.painter(), Icon::Search, pos2(ir.left() + 26.0, ir.center().y), 17.0, t.accent);
+                let er = Rect::from_min_max(pos2(ir.left() + 46.0, ir.top() + 10.0), pos2(ir.right() - 70.0, ir.bottom() - 10.0));
+                let r = ui.put(
+                    er,
+                    TextEdit::singleline(&mut pal.query)
+                        .id(Id::new("palette_input"))
+                        .frame(Frame::NONE)
+                        .font(rg(17.0))
+                        .hint_text(RichText::new("Type a command, view or task name…").color(t.ink3))
+                        .margin(vec2(0.0, 8.0))
+                        .desired_width(er.width()),
+                );
+                if !pal.focused {
+                    r.request_focus();
+                    pal.focused = true;
+                }
+                if r.changed() {
+                    pal.sel = 0;
+                }
+                let kr = Rect::from_center_size(pos2(ir.right() - 34.0, ir.center().y), vec2(36.0, 22.0));
+                ui.painter().rect(kr, 6.0, t.sunken, Stroke::new(1.0, t.line), StrokeKind::Inside);
+                ui.painter().text(kr.center(), Align2::CENTER_CENTER, "esc", md(11.0), t.ink3);
+                ui.painter().line_segment([pos2(ir.left(), ir.bottom()), pos2(ir.right(), ir.bottom())], Stroke::new(1.0, t.line));
+                // results
+                let max_h = (screen.height() * 0.55).min(440.0);
+                ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add_space(6.0);
+                    if items.is_empty() {
+                        let (r, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Nothing matches – try another word", rg(14.0), t.ink3);
+                    }
+                    let mut last_group = "";
+                    for (k, it) in items.iter().enumerate() {
+                        if it.group != last_group {
+                            last_group = it.group;
+                            let (hr, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+                            caps(ui.painter(), pos2(hr.left() + 20.0, hr.center().y + 3.0), &it.group.to_uppercase(), t.ink3);
+                        }
+                        let (rr, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+                        let rr = rr.shrink2(vec2(8.0, 1.0));
+                        let sel = k == pal.sel;
+                        if resp.hovered() && ui.input(|i| i.pointer.delta().length_sq() > 0.0) {
+                            pal.sel = k;
+                        }
+                        if sel {
+                            ui.painter().rect_filled(rr, 9.0, t.accent_soft);
+                            if up || down {
+                                ui.scroll_to_rect(rr, None);
+                            }
+                        }
+                        let ic_bg = Rect::from_center_size(pos2(rr.left() + 22.0, rr.center().y), vec2(28.0, 28.0));
+                        ui.painter().rect_filled(ic_bg, 7.0, if sel { t.surface } else { t.chip });
+                        icon(ui.painter(), it.icon, ic_bg.center(), 14.0, if sel { t.accent } else { t.ink2 });
+                        let dg = ui.painter().layout_no_wrap(it.detail.clone(), md(11.5), t.ink3);
+                        let dw = dg.size().x;
+                        let lg = trunc(ui.painter(), &it.label, if sel { md(14.0) } else { rg(14.0) }, if sel { t.accent_ink } else { t.ink }, rr.width() - 70.0 - dw - 20.0);
+                        put(ui.painter(), pos2(rr.left() + 46.0, rr.center().y), lg, t.ink);
+                        if !it.detail.is_empty() {
+                            let kr = Rect::from_min_size(pos2(rr.right() - dw - 22.0, rr.center().y - 11.0), vec2(dw + 14.0, 22.0));
+                            if it.group != "Tasks" {
+                                ui.painter().rect(kr, 6.0, if sel { t.surface } else { t.sunken }, Stroke::new(1.0, t.line), StrokeKind::Inside);
+                            }
+                            ui.painter().galley(pos2(kr.left() + 7.0, kr.center().y - dg.size().y / 2.0), dg, t.ink3);
+                        }
+                        if resp.clicked() {
+                            chosen = Some(it.clone());
+                        }
+                    }
+                    ui.add_space(6.0);
+                });
+                // footer
+                let (fr, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(Rect::from_min_max(fr.min, fr.max), CornerRadius { nw: 0, ne: 0, sw: 16, se: 16 }, t.sunken);
+                p.line_segment([fr.left_top(), fr.right_top()], Stroke::new(1.0, t.line));
+                let mut x = fr.left() + 18.0;
+                for (k, l) in [("↑↓", "to move"), ("↵", "to run"), ("esc", "to close")] {
+                    let g = p.layout_no_wrap(k.to_string(), md(11.0), t.ink2);
+                    let kr = Rect::from_min_size(pos2(x, fr.center().y - 10.0), vec2(g.size().x + 12.0, 20.0));
+                    p.rect(kr, 5.0, t.surface, Stroke::new(1.0, t.line), StrokeKind::Inside);
+                    p.galley(pos2(kr.left() + 6.0, kr.center().y - g.size().y / 2.0), g, t.ink2);
+                    let lg = p.layout_no_wrap(l.to_string(), rg(12.0), t.ink3);
+                    let lw = lg.size().x;
+                    p.galley(pos2(kr.right() + 6.0, fr.center().y - lg.size().y / 2.0), lg, t.ink3);
+                    x = kr.right() + 6.0 + lw + 16.0;
+                }
+            });
+        if enter {
+            chosen = items.get(pal.sel).cloned();
+        }
+        if let Some(it) = chosen {
+            match it.kind {
+                PalKind::Act(a) => self.actions.push(a),
+                PalKind::Task(i) => self.actions.push(Action::RevealTask(i)),
+            }
+            return;
+        }
+        if modal.should_close() {
+            return;
+        }
+        self.palette = Some(pal);
+    }
+
+    /// Short message at the bottom of the window when something happened.
     pub fn toast(&mut self, ctx: &Context) {
+        let t = th();
         let now = ctx.input(|i| i.time);
         if self.status != self.toast_text || self.offer_undo {
             self.toast_text = self.status.clone();
             self.toast_at = now;
             self.toast_undo = std::mem::take(&mut self.offer_undo);
         }
+        // after deleting things the message stays longer and offers Undo
         let life = if self.toast_undo { 8.0 } else { 5.0 };
         let age = now - self.toast_at;
         if self.toast_text.is_empty() || self.toast_text == "Ready" || age > life {
             return;
         }
         ctx.request_repaint();
-        let alpha = if age > life - 0.5 { ((life - age) / 0.5) as f32 } else { 1.0 };
+        let alpha = if age > life - 0.4 { ((life - age) / 0.4) as f32 } else if age < 0.15 { (age / 0.15) as f32 } else { 1.0 };
+        let rise = if age < 0.15 { (1.0 - (age / 0.15) as f32) * 10.0 } else { 0.0 };
         let screen = ctx.content_rect();
-        let measure = ctx.fonts_mut(|f| f.layout(self.toast_text.clone(), rg(14.0), Color32::WHITE, 560.0));
-        let undo_w = if self.toast_undo { 70.0 } else { 0.0 };
-        let size = measure.size() + vec2(32.0 + undo_w, 20.0);
-        let r = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 40.0 - size.y / 2.0), size);
-        let mut undo = false;
-        let area = Area::new(Id::new("toast")).order(Order::Tooltip).fixed_pos(r.min).interactable(self.toast_undo).show(ctx, |ui| {
-            let (rr, _) = ui.allocate_exact_size(size, Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(rr, 6.0, Color32::from_rgb(50, 49, 48).gamma_multiply(alpha));
-            p.galley(rr.min + vec2(16.0, 10.0), measure, Color32::WHITE.gamma_multiply(alpha));
-            if self.toast_undo {
-                let br = Rect::from_min_max(pos2(rr.right() - undo_w - 6.0, rr.top() + 5.0), pos2(rr.right() - 6.0, rr.bottom() - 5.0));
-                let b = ui.interact(br, Id::new("toast_undo"), Sense::click());
-                if b.hovered() {
-                    p.rect_filled(br, 4.0, Color32::from_white_alpha(30));
-                }
-                p.text(br.center(), Align2::CENTER_CENTER, "Undo", sb(14.0), Color32::from_rgb(160, 220, 150).gamma_multiply(alpha));
-                undo = b.clicked();
+        let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("toast")));
+        let low = self.toast_text.to_lowercase();
+        let (ic, ic_col) = if low.contains("warning") || low.contains("isn't") || low.contains("can't") || low.contains("loop") {
+            (Icon::Alert, t.warn)
+        } else if low.starts_with("saved") || low.starts_with("opened") || low.starts_with("linked") || low.starts_with("exported") || low.contains("saved") {
+            (Icon::Check, t.success)
+        } else {
+            (Icon::Info, t.accent_ink)
+        };
+        let bg = if t.dark { t.raised } else { t.ink };
+        let fg = if t.dark { t.ink } else { t.surface };
+        let g = p.layout(self.toast_text.clone(), md(13.5), fg, 560.0);
+        let undo_w = if self.toast_undo { 76.0 } else { 0.0 };
+        let size = g.size() + vec2(62.0 + undo_w, 24.0);
+        let center_x = screen.center().x + self.sidebar_width() / 2.0;
+        let r = Rect::from_center_size(pos2(center_x, screen.bottom() - 36.0 - size.y / 2.0 + rise), size);
+        let sh = epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha((60.0 * alpha) as u8) };
+        p.add(sh.as_shape(r, CornerRadius::same(12)));
+        p.rect(r, 12.0, bg.gamma_multiply(alpha), Stroke::new(1.0, if t.dark { t.line_strong.gamma_multiply(alpha) } else { Color32::TRANSPARENT }), StrokeKind::Inside);
+        let ic_c = pos2(r.left() + 24.0, r.center().y);
+        p.circle_filled(ic_c, 11.0, ic_col.gamma_multiply(alpha * 0.2));
+        icon(&p, ic, ic_c, 13.0, ic_col.gamma_multiply(alpha));
+        p.galley(pos2(r.left() + 44.0, r.center().y - g.size().y / 2.0), g, fg.gamma_multiply(alpha));
+        if self.toast_undo {
+            let br = Rect::from_min_max(pos2(r.right() - undo_w - 6.0, r.top() + 6.0), pos2(r.right() - 6.0, r.bottom() - 6.0));
+            let mut clicked = false;
+            let mut hovered = false;
+            Area::new(Id::new("toast_undo")).order(Order::Tooltip).fixed_pos(br.min).show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(br.size(), Sense::click());
+                hovered = resp.hovered();
+                clicked = resp.clicked();
+            });
+            if hovered {
+                p.rect_filled(br, 8.0, fg.gamma_multiply(alpha * 0.12));
+                self.toast_at = now - 1.0; // keep it up while the pointer is on it
             }
-        });
-        if area.response.contains_pointer() {
-            self.toast_at = now - 1.0; // keep it up while the pointer is on it
-        }
-        if undo {
-            self.actions.push(Action::Undo);
-            self.toast_undo = false;
-            self.toast_at = now - life;
+            p.text(br.center(), Align2::CENTER_CENTER, "Undo", sb(13.5), t.accent_ink.gamma_multiply(alpha));
+            if clicked {
+                self.actions.push(Action::Undo);
+                self.toast_undo = false;
+                self.toast_at = now - life;
+            }
         }
     }
 }
 
 fn heading(ui: &mut Ui, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 16.0, r.center().y + 2.0), Align2::LEFT_CENTER, text, sb(13.0), INK2);
+    caps(ui.painter(), pos2(r.left() + 10.0, r.center().y + 3.0), &text.to_uppercase(), th().ink3);
 }
 
 fn separator(ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-    ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, LINE));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
+    ui.painter().line_segment([pos2(r.left() + 4.0, r.center().y), pos2(r.right() - 4.0, r.center().y)], Stroke::new(1.0, th().line));
 }
 
-fn menu_item(ui: &mut Ui, label: &str, enabled: bool, keys: Option<String>) -> bool {
+fn menu_item(ui: &mut Ui, ic: Option<Icon>, label: &str, key: &str, enabled: bool, checked: bool) -> bool {
+    let t = th();
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    if resp.hovered() && enabled {
-        ui.painter().rect_filled(r, 0.0, HOVER);
+    let p = ui.painter();
+    if checked {
+        p.rect_filled(r, 7.0, t.accent_soft);
+    } else if resp.hovered() && enabled {
+        p.rect_filled(r, 7.0, t.hover);
     }
-    let col = if enabled { INK } else { Color32::from_rgb(190, 188, 186) };
-    let kw = keys.as_ref().map(|k| ui.painter().layout_no_wrap(k.clone(), rg(12.5), INK3).size().x + 12.0).unwrap_or(0.0);
-    let g = trunc(ui.painter(), label, rg(14.0), col, r.width() - 32.0 - kw);
-    put(ui.painter(), pos2(r.left() + 16.0, r.center().y), g, col);
-    if let Some(k) = keys {
-        ui.painter().text(pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, k, rg(12.5), INK3);
+    let col = if !enabled { t.ink3 } else if checked { t.accent_ink } else { t.ink };
+    if let Some(i) = ic {
+        icon(p, i, pos2(r.left() + 18.0, r.center().y), 14.0, if !enabled { t.ink3 } else if checked { t.accent } else { t.ink2 });
+    }
+    p.text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, label, rg(13.5), col);
+    if checked {
+        check_mark(p, pos2(r.right() - 16.0, r.center().y), 4.5, Stroke::new(1.8, t.accent));
+    } else if !key.is_empty() {
+        p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, md(11.5), t.ink3);
     }
     enabled && resp.clicked()
 }
 
-fn check_item(ui: &mut Ui, label: &str, value: &mut bool) {
+fn danger_item(ui: &mut Ui, label: &str, key: &str) -> bool {
+    let t = th();
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, 0.0, HOVER);
+        p.rect_filled(r, 7.0, t.danger_soft);
     }
-    let b = Rect::from_center_size(pos2(r.left() + 25.0, r.center().y), vec2(16.0, 16.0));
-    if *value {
-        p.rect_filled(b, 2.0, ACCENT);
-        check_mark(p, b.center(), 4.5, Stroke::new(1.6, Color32::WHITE));
-    } else {
-        p.rect_stroke(b, 2.0, Stroke::new(1.0, INK2), StrokeKind::Inside);
+    icon(p, Icon::Trash, pos2(r.left() + 18.0, r.center().y), 14.0, t.danger);
+    p.text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, label, rg(13.5), t.danger);
+    p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, md(11.5), t.ink3);
+    resp.clicked()
+}
+
+fn check_item(ui: &mut Ui, label: &str, value: &mut bool) {
+    let t = th();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, 7.0, t.hover);
     }
-    p.text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, label, rg(14.0), INK);
+    // a small switch
+    let sw = Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), vec2(28.0, 16.0));
+    p.rect_filled(sw, 8.0, if *value { t.accent } else { t.line_strong });
+    let kx = if *value { sw.right() - 8.0 } else { sw.left() + 8.0 };
+    p.circle_filled(pos2(kx, sw.center().y), 6.0, Color32::WHITE);
+    p.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, label, rg(13.5), t.ink);
     if resp.clicked() {
         *value = !*value;
     }

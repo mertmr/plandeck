@@ -139,12 +139,12 @@ impl PlanApp {
     pub fn resource_sheet(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let strip = Rect::from_min_max(full.min, pos2(full.left() + 14.0, full.bottom()));
+        let strip = Rect::from_min_max(full.min, pos2(full.left() + 6.0, full.bottom()));
         draw_view_strip(ui, strip, View::Resources.label());
         let area = Rect::from_min_max(pos2(strip.right(), full.top()), pos2(full.right() - 12.0, full.bottom()));
         let p = ui.painter_at(area);
-        let header = Rect::from_min_size(area.min, vec2(area.width(), 30.0));
-        p.rect_filled(header, 0.0, HEADER_BG);
+        let header = Rect::from_min_size(area.min, vec2(area.width(), HEADER_H));
+        p.rect_filled(header.expand2(vec2(20.0, 0.0)), 0.0, th().sunken);
         let body = Rect::from_min_max(pos2(area.left(), header.bottom()), area.max);
         let bp = ui.painter_at(body);
         let usage = self.res_usage();
@@ -153,12 +153,20 @@ impl PlanApp {
         let mut x = area.left();
         for (t, w) in RES_COLS {
             xs.push((x, w));
-            p.text(pos2(x + 5.0, header.center().y), Align2::LEFT_CENTER, t, FontId::proportional(12.5), TEXT);
-            p.line_segment([pos2(x + w, area.top()), pos2(x + w, area.bottom())], Stroke::new(1.0, GRID));
+            let hp = p.with_clip_rect(Rect::from_min_size(pos2(x, header.top()), vec2(w, header.height())));
+            if x > area.left() + 1.0 && w > 40.0 {
+                let g = crate::modern::trunc(&hp, t, crate::modern::md(12.5), th().ink2, w - 12.0);
+                if RES_COLS.iter().position(|c| c.0 == t).unwrap_or(0) >= 5 {
+                    hp.galley(pos2(x + w - 8.0 - g.size().x, header.center().y - g.size().y / 2.0), g, th().ink2);
+                } else {
+                    hp.galley(pos2(x + 8.0, header.center().y - g.size().y / 2.0), g, th().ink2);
+                }
+            }
+            p.line_segment([pos2(x + w, area.top() + 12.0), pos2(x + w, header.bottom() - 12.0)], Stroke::new(1.0, th().line));
             x += w;
         }
-        p.line_segment([pos2(area.left(), header.bottom()), pos2(area.right(), header.bottom())], Stroke::new(1.0, GRID));
-        bp.rect_filled(Rect::from_min_max(pos2(xs[0].0, body.top()), pos2(xs[0].0 + xs[0].1, body.bottom())), 0.0, HEADER_BG);
+        p.line_segment([pos2(area.left(), header.bottom()), pos2(area.right(), header.bottom())], Stroke::new(1.0, th().line));
+        bp.rect_filled(Rect::from_min_max(pos2(xs[0].0, body.top()), pos2(xs[0].0 + xs[0].1, body.bottom())), 0.0, th().surface);
 
         if let Some(hp) = ui.ctx().pointer_hover_pos() {
             if area.contains(hp) && self.palette.is_none() && self.dialog.is_none() {
@@ -176,29 +184,37 @@ impl PlanApp {
             if k < n {
                 let r = &self.proj.resources[k];
                 if self.res_sel == Some(k) {
-                    bp.rect_filled(Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), ROW_H)), 0.0, SEL_BG);
+                    bp.rect_filled(Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), ROW_H)), 0.0, th().accent_soft);
+                    bp.rect_filled(Rect::from_min_size(pos2(area.left(), y), vec2(3.0, ROW_H)), 0.0, th().accent);
                 }
                 for (c, &(cx, cw)) in xs.iter().enumerate() {
                     let cell = Rect::from_min_size(pos2(cx, y), vec2(cw, ROW_H));
                     let cp = bp.with_clip_rect(cell.intersect(body));
                     if c == 0 {
                         if r.overallocated {
-                            cp.text(cell.center(), Align2::CENTER_CENTER, "⚠", FontId::proportional(12.0), Color32::from_rgb(210, 50, 50));
+                            crate::icons::draw(&cp, crate::icons::Icon::Alert, cell.center(), 13.0, th().danger);
                         }
                         continue;
                     }
                     let s = self.res_cell_text(k, c, &usage);
-                    let col = if r.overallocated && c == 1 { Color32::from_rgb(200, 30, 30) } else { TEXT };
+                    let col = if r.overallocated && c == 1 { th().danger } else { th().ink };
                     if c >= 5 {
-                        cp.text(pos2(cell.right() - 6.0, cell.center().y), Align2::RIGHT_CENTER, s, FontId::proportional(13.0), col);
-                    } else if r.overallocated && c == 1 {
-                        bold_text(&cp, pos2(cell.left() + 5.0, cell.center().y), Align2::LEFT_CENTER, &s, 13.0, col);
+                        cp.text(pos2(cell.right() - 8.0, cell.center().y), Align2::RIGHT_CENTER, s, crate::modern::rg(13.5), if c == 1 { col } else { th().ink });
+                    } else if c == 1 {
+                        crate::modern::avatar(&cp, pos2(cell.left() + 19.0, cell.center().y), 10.0, &r.name);
+                        let font = if r.overallocated { crate::modern::sb(13.5) } else { crate::modern::md(13.5) };
+                        cp.text(pos2(cell.left() + 36.0, cell.center().y), Align2::LEFT_CENTER, s, font, col);
+                    } else if c == 2 {
+                        let g = cp.layout_no_wrap(s, crate::modern::md(11.5), th().ink2);
+                        let pr = Rect::from_min_size(pos2(cell.left() + 8.0, cell.center().y - 10.0), vec2(g.size().x + 14.0, 20.0));
+                        cp.rect_filled(pr, 6.0, th().chip);
+                        cp.galley(pos2(pr.left() + 7.0, pr.center().y - g.size().y / 2.0), g, th().ink2);
                     } else {
-                        cp.text(pos2(cell.left() + 5.0, cell.center().y), Align2::LEFT_CENTER, s, FontId::proportional(13.0), col);
+                        cp.text(pos2(cell.left() + 8.0, cell.center().y), Align2::LEFT_CENTER, s, crate::modern::rg(13.5), if c == 3 { th().ink2 } else { th().ink });
                     }
                 }
             }
-            bp.line_segment([pos2(area.left(), y + ROW_H), pos2(area.right(), y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(234, 234, 234)));
+            bp.line_segment([pos2(area.left(), y + ROW_H), pos2(area.right(), y + ROW_H)], Stroke::new(1.0, th().line));
         }
         if n == 0 {
             bp.text(
@@ -206,7 +222,7 @@ impl PlanApp {
                 Align2::LEFT_CENTER,
                 "Click the first row to type a resource name (people, equipment or materials).",
                 FontId::proportional(12.5),
-                MUTED,
+                th().ink2,
             );
         }
 
@@ -243,8 +259,8 @@ impl PlanApp {
             let y = body.top() + e.row as f32 * ROW_H - self.res_scroll_y;
             let (cx, cw) = xs[c.min(xs.len() - 1)];
             let cell = Rect::from_min_size(pos2(cx, y), vec2(cw, ROW_H));
-            ui.painter().rect_filled(cell, 0.0, Color32::WHITE);
-            ui.painter().rect_stroke(cell, 0.0, Stroke::new(1.5, GREEN), StrokeKind::Inside);
+            ui.painter().rect_filled(cell, 0.0, th().surface);
+            ui.painter().rect_stroke(cell, 0.0, Stroke::new(1.5, th().accent), StrokeKind::Inside);
             let id = Id::new("plandeck_res_edit");
             let r = ui.put(
                 cell.shrink(1.5),
@@ -282,11 +298,28 @@ impl PlanApp {
     pub fn network(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let strip = Rect::from_min_max(full.min, pos2(full.left() + 14.0, full.bottom()));
+        let strip = Rect::from_min_max(full.min, pos2(full.left() + 6.0, full.bottom()));
         draw_view_strip(ui, strip, View::Network.label());
         let area = Rect::from_min_max(pos2(strip.right(), full.top()), full.max);
         let p = ui.painter_at(area);
-        p.rect_filled(area, 0.0, Color32::from_rgb(250, 250, 250));
+        p.rect_filled(area, 0.0, th().sunken);
+        {
+            // dot grid that moves with the diagram
+            let step = 24.0;
+            let ox = (self.net_offset.x).rem_euclid(step);
+            let oy = (self.net_offset.y).rem_euclid(step);
+            let mut y = area.top() + oy;
+            let dot = th().line_strong;
+            while y < area.bottom() {
+                let mut x = area.left() + ox;
+                while x < area.right() {
+                    p.circle_filled(pos2(x, y), 1.0, dot);
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        let phases = self.phase_colors();
 
         let tasks = &self.proj.tasks;
         let n = tasks.len();
@@ -327,7 +360,7 @@ impl PlanApp {
                 break;
             }
         }
-        let (bw, bh, gx, gy) = (190.0, 84.0, 60.0, 22.0);
+        let (bw, bh, gx, gy) = (236.0, 96.0, 56.0, 22.0);
         let mut slot: HashMap<usize, usize> = HashMap::new();
         let mut pos: HashMap<usize, Pos2> = HashMap::new();
         for &i in &leaves {
@@ -356,8 +389,8 @@ impl PlanApp {
                     let from = pos2(a.x + bw, a.y + bh / 2.0);
                     let to = pos2(b.x, b.y + bh / 2.0);
                     let midx = from.x + gx / 2.0;
-                    let col = if crit_on && tasks[pi].critical && tasks[i].critical { CRIT_BORDER } else { LINK };
-                    p.add(Shape::line(vec![from, pos2(midx, from.y), pos2(midx, to.y), pos2(to.x - 1.0, to.y)], Stroke::new(1.2, col)));
+                    let col = if crit_on && tasks[pi].critical && tasks[i].critical { th().danger } else { th().link };
+                    p.add(Shape::line(vec![from, pos2(midx, from.y), pos2(midx, to.y), pos2(to.x - 1.0, to.y)], Stroke::new(1.5, col)));
                     p.add(Shape::convex_polygon(vec![to, pos2(to.x - 7.0, to.y - 4.0), pos2(to.x - 7.0, to.y + 4.0)], col, Stroke::NONE));
                 }
             }
@@ -373,25 +406,40 @@ impl PlanApp {
                 continue;
             }
             let selected = self.sel.contains(&i);
-            let border = if t.critical { CRIT_BORDER } else if t.is_milestone() { SUMMARY } else { BAR_BORDER };
-            let fill = if selected { SEL_BG } else if t.critical { Color32::from_rgb(253, 238, 236) } else { Color32::from_rgb(238, 245, 253) };
-            p.rect_filled(r, 4.0, fill);
-            p.rect_stroke(r, 4.0, Stroke::new(if selected { 2.5 } else { 1.5 }, border), StrokeKind::Inside);
-            let cp = p.with_clip_rect(r.shrink(3.0));
-            bold_text(&cp, r.left_top() + vec2(8.0, 12.0), Align2::LEFT_CENTER, &t.name, 12.5, TEXT);
-            cp.line_segment([pos2(r.left() + 4.0, r.top() + 23.0), pos2(r.right() - 4.0, r.top() + 23.0)], Stroke::new(1.0, border));
-            let small = FontId::proportional(11.5);
-            cp.text(r.left_top() + vec2(8.0, 33.0), Align2::LEFT_CENTER, format!("Start: {}", t.start.format("%d %b %y")), small.clone(), TEXT);
-            cp.text(r.left_top() + vec2(110.0, 33.0), Align2::LEFT_CENTER, format!("ID: {}", i + 1), small.clone(), TEXT);
-            cp.text(r.left_top() + vec2(8.0, 49.0), Align2::LEFT_CENTER, format!("Finish: {}", t.finish.format("%d %b %y")), small.clone(), TEXT);
-            cp.text(r.left_top() + vec2(110.0, 49.0), Align2::LEFT_CENTER, format!("Dur: {}", fmt_duration(t.duration)), small.clone(), TEXT);
+            let stripe = if t.critical { th().danger } else if t.percent >= 100 { th().success } else { phases[i] };
+            crate::modern::shadow(&p, r, 10.0, 8, 2);
+            p.rect_filled(r, 10.0, if selected { th().accent_soft } else { th().surface });
+            p.rect_stroke(r, 10.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { th().accent } else if t.critical { mix(th().danger, th().surface, 0.4) } else { th().line }), StrokeKind::Inside);
+            let cp = p.with_clip_rect(r.shrink(1.0));
+            cp.rect_filled(Rect::from_min_size(r.min, vec2(4.0, bh)), CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }, stripe);
+            let g = crate::modern::trunc(&cp, &t.name, crate::modern::sb(13.0), th().ink, bw - 60.0);
+            cp.galley(r.left_top() + vec2(14.0, 10.0), g, th().ink);
+            cp.text(r.right_top() + vec2(-12.0, 18.0), Align2::RIGHT_CENTER, format!("#{}", i + 1), crate::modern::md(11.0), th().ink3);
+            let small = crate::modern::rg(11.5);
+            let lbl = crate::modern::md(10.5);
+            let field = |x: f32, kw: f32, y: f32, k: &str, v: String| {
+                cp.text(r.left_top() + vec2(x, y), Align2::LEFT_CENTER, k, lbl.clone(), th().ink3);
+                let g = crate::modern::trunc(&cp, &v, small.clone(), th().ink, bw - x - kw - 12.0);
+                crate::modern::put(&cp, r.left_top() + vec2(x + kw, y), g, th().ink);
+            };
+            field(14.0, 40.0, 40.0, "Start", t.start.format("%b %-d").to_string());
+            field(116.0, 30.0, 40.0, "Dur", fmt_duration(t.duration));
+            field(14.0, 40.0, 58.0, "Finish", t.finish.format("%b %-d").to_string());
             let res = self.proj.resource_names(t);
-            cp.text(r.left_top() + vec2(8.0, 66.0), Align2::LEFT_CENTER, if res.is_empty() { "Res:".to_string() } else { format!("Res: {res}") }, small, TEXT);
+            field(116.0, 30.0, 58.0, "Res", if res.is_empty() { "–".to_string() } else { res });
+            let bar = Rect::from_min_size(pos2(r.left() + 14.0, r.bottom() - 16.0), vec2(bw - 64.0, 4.0));
+            cp.rect_filled(bar, 2.0, th().chip);
+            if t.percent > 0 {
+                cp.rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * t.percent as f32 / 100.0).max(4.0), 4.0)), 2.0, stripe);
+            }
+            cp.text(pos2(r.right() - 12.0, bar.center().y), Align2::RIGHT_CENTER, format!("{}%", t.percent), crate::modern::md(10.5), th().ink2);
+            // Project's convention: X through finished boxes, / through started ones
+            let mark = Stroke::new(1.0, stripe.gamma_multiply(0.35));
             if t.percent >= 100 {
-                p.line_segment([r.left_top(), r.right_bottom()], Stroke::new(1.0, border));
-                p.line_segment([r.right_top(), r.left_bottom()], Stroke::new(1.0, border));
+                cp.line_segment([r.left_top() + vec2(6.0, 6.0), r.right_bottom() - vec2(6.0, 6.0)], mark);
+                cp.line_segment([pos2(r.right() - 6.0, r.top() + 6.0), pos2(r.left() + 6.0, r.bottom() - 6.0)], mark);
             } else if t.percent > 0 {
-                p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, border));
+                cp.line_segment([pos2(r.left() + 6.0, r.bottom() - 6.0), pos2(r.right() - 6.0, r.top() + 6.0)], mark);
             }
             if let Some(pp) = pointer {
                 if r.contains(pp) {
@@ -405,15 +453,15 @@ impl PlanApp {
             }
         }
         if leaves.is_empty() {
-            p.text(area.center(), Align2::CENTER_CENTER, "No tasks yet – add tasks in the Gantt Chart view.", FontId::proportional(14.0), MUTED);
+            p.text(area.center(), Align2::CENTER_CENTER, "No tasks yet – add tasks in the Gantt Chart view.", FontId::proportional(14.0), th().ink2);
         }
-        p.text(
-            area.right_bottom() - vec2(10.0, 10.0),
-            Align2::RIGHT_BOTTOM,
-            "Drag to pan · red boxes are on the critical path · X = complete, / = in progress",
-            FontId::proportional(11.0),
-            MUTED,
-        );
+        {
+            let txt = "Drag to pan  ·  X = complete, / = in progress";
+            let g = p.layout_no_wrap(txt.to_string(), crate::modern::rg(11.5), th().ink2);
+            let r = Rect::from_min_size(area.right_bottom() - g.size() - vec2(32.0, 26.0), g.size() + vec2(20.0, 12.0));
+            p.rect(r, 8.0, th().surface, Stroke::new(1.0, th().line), StrokeKind::Inside);
+            p.galley(r.min + vec2(10.0, 6.0), g, th().ink2);
+        }
         if let Some(i) = clicked {
             self.sel = vec![i];
         }
@@ -430,43 +478,28 @@ impl PlanApp {
     pub fn calendar_view(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let strip = Rect::from_min_max(full.min, pos2(full.left() + 14.0, full.bottom()));
+        let strip = Rect::from_min_max(full.min, pos2(full.left() + 6.0, full.bottom()));
         draw_view_strip(ui, strip, View::Calendar.label());
         let area = Rect::from_min_max(pos2(strip.right() + 8.0, full.top() + 6.0), full.max - vec2(8.0, 6.0));
         let month = NaiveDate::from_ymd_opt(self.cal_month.year(), self.cal_month.month(), 1).unwrap();
-        // navigation bar
-        let nav = Rect::from_min_size(area.min, vec2(area.width(), 32.0));
-        let mut nav_ui = ui.new_child(UiBuilder::new().max_rect(nav).layout(Layout::left_to_right(Align::Center)));
-        if nav_ui.button("◀").clicked() {
-            self.cal_month = month - Duration::days(1);
-        }
-        if nav_ui.button("Today").clicked() {
-            self.cal_month = self.today;
-        }
-        if nav_ui.button("▶").clicked() {
-            self.cal_month = month + Duration::days(32);
-        }
-        if nav_ui.button("Project start").clicked() {
-            self.cal_month = self.proj.start_moment().date();
-        }
-        nav_ui.add_space(12.0);
-        nav_ui.label(RichText::new(month.format("%B %Y").to_string()).size(18.0).color(GREEN_DARK));
-
-        let grid = Rect::from_min_max(pos2(area.left(), nav.bottom() + 6.0), area.max);
+        let grid = Rect::from_min_max(pos2(area.left() - 8.0, area.top() - 6.0), area.max + vec2(8.0, 6.0));
         let p = ui.painter_at(grid);
-        let day_h = 22.0;
+        let day_h = 34.0;
+        let phases = self.phase_colors();
+        let filtering = self.filtering();
         let cw = grid.width() / 7.0;
         for (k, dn) in ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].iter().enumerate() {
             let r = Rect::from_min_size(pos2(grid.left() + k as f32 * cw, grid.top()), vec2(cw, day_h));
-            p.rect_filled(r, 0.0, HEADER_BG);
-            p.text(r.center(), Align2::CENTER_CENTER, *dn, FontId::proportional(12.5), TEXT);
+            p.rect_filled(r, 0.0, th().sunken);
+            let label = if cw > 110.0 { dn.to_string() } else { dn[..3].to_string() };
+            p.text(r.center(), Align2::CENTER_CENTER, label, crate::modern::md(12.0), th().ink2);
         }
         let first = week_start(month);
         let next_month = NaiveDate::from_ymd_opt(if month.month() == 12 { month.year() + 1 } else { month.year() }, if month.month() == 12 { 1 } else { month.month() + 1 }, 1).unwrap();
         let weeks = (((next_month - first).num_days() + 6) / 7) as usize;
         let wh = (grid.height() - day_h) / weeks as f32;
         let cal = self.proj.calendar();
-        let tasks: Vec<usize> = (0..self.proj.tasks.len()).filter(|&i| !self.proj.tasks[i].summary).collect();
+        let tasks: Vec<usize> = (0..self.proj.tasks.len()).filter(|&i| !self.proj.tasks[i].summary && (!filtering || self.task_matches(i))).collect();
         let resp = ui.interact(grid, ui.id().with("calgrid"), Sense::click());
         let pointer = resp.interact_pointer_pos();
         let mut clicked = None;
@@ -479,24 +512,33 @@ impl PlanApp {
                 let r = Rect::from_min_size(pos2(grid.left() + d as f32 * cw, top), vec2(cw, wh));
                 let in_month = day.month() == month.month();
                 let fill = if !in_month {
-                    Color32::from_rgb(246, 246, 246)
+                    th().sunken
                 } else if !cal.is_work_day(day) {
-                    Color32::from_rgb(242, 242, 242)
+                    th().weekend
                 } else {
-                    Color32::WHITE
+                    th().surface
                 };
                 p.rect_filled(r, 0.0, fill);
-                p.rect_stroke(r, 0.0, Stroke::new(1.0, GRID), StrokeKind::Inside);
-                let col = if day == self.today { GREEN } else if in_month { TEXT } else { MUTED };
-                p.text(r.right_top() + vec2(-6.0, 10.0), Align2::RIGHT_CENTER, day.format("%-d").to_string(), FontId::proportional(12.0), col);
+                p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, th().line));
+                if d > 0 {
+                    p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, th().line));
+                }
+                let nc = pos2(r.left() + 16.0, r.top() + 14.0);
+                let label = if day.day() == 1 { day.format("%b %-d").to_string() } else { day.format("%-d").to_string() };
                 if day == self.today {
-                    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(2.0, GREEN), StrokeKind::Inside);
+                    let g = p.layout_no_wrap(label, crate::modern::sb(11.5), th().on_accent);
+                    let pr = Rect::from_center_size(pos2(nc.x - 6.0 + (g.size().x + 12.0).max(22.0) / 2.0, nc.y), vec2((g.size().x + 12.0).max(22.0), 22.0));
+                    p.rect_filled(pr, 11.0, th().accent);
+                    p.galley(pr.center() - g.size() / 2.0, g, th().on_accent);
+                } else {
+                    let col = if in_month { th().ink } else { th().ink3 };
+                    p.text(pos2(nc.x - 5.0, nc.y), Align2::LEFT_CENTER, label, crate::modern::md(12.0), col);
                 }
             }
             // tasks overlapping this week, assigned to lanes
             let mut lanes: Vec<i64> = vec![];
-            let lane_h = 18.0;
-            let max_lanes = ((wh - 22.0) / lane_h).floor().max(0.0) as usize;
+            let lane_h = 22.0;
+            let max_lanes = ((wh - 34.0) / lane_h).floor().max(0.0) as usize;
             let mut hidden = [0usize; 7];
             for &i in &tasks {
                 let t = &self.proj.tasks[i];
@@ -519,21 +561,31 @@ impl PlanApp {
                     }
                     continue;
                 }
-                let y = top + 20.0 + lane as f32 * lane_h;
+                let y = top + 28.0 + lane as f32 * lane_h;
                 let x0 = grid.left() + a as f32 * cw + 3.0;
                 let x1 = grid.left() + (b + 1) as f32 * cw - 3.0;
                 let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + lane_h - 3.0));
                 let selected = self.sel.contains(&i);
+                let pc = if self.show_critical && t.critical { th().danger } else { phases[i] };
                 if t.is_milestone() {
-                    diamond(&p, pos2(x0 + 6.0, r.center().y), 5.0, SUMMARY);
+                    diamond(&p, pos2(x0 + 7.0, r.center().y), 5.5, pc);
                     let cp = p.with_clip_rect(r);
-                    bold_text(&cp, pos2(x0 + 14.0, r.center().y), Align2::LEFT_CENTER, &t.name, 11.5, TEXT);
+                    cp.text(pos2(x0 + 17.0, r.center().y), Align2::LEFT_CENTER, &t.name, crate::modern::sb(11.5), th().ink);
                 } else {
-                    let (fill, border) = if self.show_critical && t.critical { (CRIT, CRIT_BORDER) } else { (BAR, BAR_BORDER) };
-                    p.rect_filled(r, 3.0, fill);
-                    p.rect_stroke(r, 3.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { Color32::BLACK } else { border }), StrokeKind::Inside);
+                    let starts_here = s >= ws;
+                    let ends_here = f < we;
+                    let rad = CornerRadius { nw: if starts_here { 6 } else { 0 }, sw: if starts_here { 6 } else { 0 }, ne: if ends_here { 6 } else { 0 }, se: if ends_here { 6 } else { 0 } };
+                    p.rect_filled(r, rad, mix(th().surface, pc, if th().dark { 0.3 } else { 0.16 }));
+                    if starts_here {
+                        p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, pc);
+                    }
+                    if selected {
+                        p.rect_stroke(r, rad, Stroke::new(1.5, th().accent), StrokeKind::Inside);
+                    }
                     let cp = p.with_clip_rect(r.shrink(2.0));
-                    cp.text(pos2(r.left() + 5.0, r.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(11.5), TEXT);
+                    let ink = if th().dark { mix(pc, Color32::WHITE, 0.55) } else { mix(pc, Color32::BLACK, 0.45) };
+                    let done = t.percent >= 100;
+                    cp.text(pos2(r.left() + 9.0, r.center().y), Align2::LEFT_CENTER, &t.name, crate::modern::md(11.5), if done { th().ink3 } else { ink });
                 }
                 if let Some(pp) = pointer {
                     if r.contains(pp) {
@@ -547,8 +599,8 @@ impl PlanApp {
                         pos2(grid.left() + d as f32 * cw + 6.0, top + wh - 9.0),
                         Align2::LEFT_CENTER,
                         format!("+{h} more"),
-                        FontId::proportional(11.0),
-                        MUTED,
+                        crate::modern::md(11.0),
+                        th().ink2,
                     );
                 }
             }
