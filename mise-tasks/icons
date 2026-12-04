@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+#MISE description="Draw the app icons (Windows Store, macOS, window icon) from packaging/icons/plandeck.svg"
+#MISE tools={resvg="0.50.0"}
+# The PNGs it writes are committed, so this only needs to run after the logo changes.
+set -euo pipefail
+svg_src="packaging/icons/plandeck.svg"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# render <out.png> <width> <height> <logo height as a fraction of the image height>
+render() {
+  local out="$1" w="$2" h="$3" frac="$4"
+  local vh vw x y
+  vh="$(echo "scale=6; 30 / $frac" | bc)"
+  vw="$(echo "scale=6; $vh * $w / $h" | bc)"
+  x="$(echo "scale=6; (30 - $vw) / 2" | bc)"
+  y="$(echo "scale=6; (30 - $vh) / 2" | bc)"
+  sed -e "s|viewBox=\"0 0 30 30\" width=\"30\" height=\"30\"|viewBox=\"$x $y $vw $vh\" width=\"$w\" height=\"$h\"|" \
+    "$svg_src" > "$work/icon.svg"
+  mkdir -p "$(dirname "$out")"
+  resvg -w "$w" -h "$h" "$work/icon.svg" "$out"
+}
+
+# Window icon, built into the program.
+render assets/icon/plandeck-256.png 256 256 0.875
+
+# Windows (MSIX). Plain names point at the scale-100 file; makepri picks the others by name.
+a=packaging/windows/Assets
+rm -rf "$a"
+for scale in 100 150 200 400; do
+  s() { echo $(( $1 * scale / 100 )); }
+  render "$a/Square44x44Logo.scale-$scale.png" "$(s 44)" "$(s 44)" 0.875
+  render "$a/Square150x150Logo.scale-$scale.png" "$(s 150)" "$(s 150)" 0.5
+  render "$a/Wide310x150Logo.scale-$scale.png" "$(s 310)" "$(s 150)" 0.5
+  render "$a/StoreLogo.scale-$scale.png" "$(s 50)" "$(s 50)" 1
+done
+# Taskbar and Start menu sizes, drawn without the coloured plate behind them.
+for size in 16 20 24 30 32 36 40 48 60 64 72 80 96 256; do
+  render "$a/Square44x44Logo.targetsize-$size.png" "$size" "$size" 0.875
+  cp "$a/Square44x44Logo.targetsize-$size.png" "$a/Square44x44Logo.targetsize-${size}_altform-unplated.png"
+  cp "$a/Square44x44Logo.targetsize-$size.png" "$a/Square44x44Logo.targetsize-${size}_altform-lightunplated.png"
+done
+
+# macOS: the logo fills 824 of 1024 points, as Apple's app icon grid does.
+set_dir="$work/PlanDeck.iconset"
+mkdir -p "$set_dir"
+for size in 16 32 128 256 512; do
+  render "$set_dir/icon_${size}x${size}.png" "$size" "$size" 0.805
+  render "$set_dir/icon_${size}x${size}@2x.png" "$((size * 2))" "$((size * 2))" 0.805
+done
+iconutil -c icns -o packaging/macos/PlanDeck.icns "$set_dir"
+echo "Wrote assets/icon, $a and packaging/macos/PlanDeck.icns"

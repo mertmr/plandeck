@@ -10,6 +10,8 @@
     <string>io.github.mertmr.plandeck</string>
     <key>CFBundleExecutable</key>
     <string>plandeck</string>
+    <key>CFBundleIconFile</key>
+    <string>PlanDeck</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

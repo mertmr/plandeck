@@ -38,7 +38,7 @@ lipo -create -output "$app/Contents/MacOS/plandeck" \
   target/aarch64-apple-darwin/release/plandeck \
   target/x86_64-apple-darwin/release/plandeck
 sed "s/__VERSION__/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-cp CREDITS.md assets/fonts/OFL.txt "$app/Contents/Resources/"
+cp CREDITS.md assets/fonts/OFL.txt packaging/macos/PlanDeck.icns "$app/Contents/Resources/"
 
 sign_args=(--force --timestamp --sign "$SIGN_IDENTITY")
 if [[ -n "${SIGN_KEYCHAIN:-}" ]]; then sign_args+=(--keychain "$SIGN_KEYCHAIN"); fi

@@ -94,6 +94,11 @@ fn main() -> eframe::Result<()> {
         .with_title("PlanDeck")
         .with_inner_size([1440.0, 880.0])
         .with_min_inner_size([800.0, 500.0]);
+    // The macOS app takes its icon from PlanDeck.icns in the bundle instead.
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/plandeck-256.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     // PLANDECK_SHOT_FOREGROUND=1 lets the screenshot window take focus; on macOS a window
     // that never becomes active may not be redrawn, so the capture would never happen.
     let background_shot = shot.is_some() && std::env::var_os("PLANDECK_SHOT_FOREGROUND").is_none();

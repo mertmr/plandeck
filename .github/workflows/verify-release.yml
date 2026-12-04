@@ -40,6 +40,40 @@ jobs:
         run: packaging/smoke-test.sh rel/PlanDeck/PlanDeck.exe
       - name: Run the standalone .exe
         run: packaging/smoke-test.sh rel/PlanDeck-"$TAG"-windows-x64.exe
+      - name: Build the Microsoft Store package
+        shell: pwsh
+        run: pwsh packaging/windows/make-msix.ps1 -Exe rel/PlanDeck/PlanDeck.exe -Version $env:TAG.TrimStart('v') -Out "store/PlanDeck-$env:TAG-windows-x64.msix"
+      - name: Install the Store package
+        shell: pwsh
+        run: |
+          # The Store signs the real package. To install it here, sign a copy with a throwaway certificate.
+          $ErrorActionPreference = 'Stop'
+          $store = Get-Content packaging/windows/store.json -Raw | ConvertFrom-Json
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $store.publisher -KeyUsage DigitalSignature `
+            -FriendlyName 'PlanDeck test package' -CertStoreLocation Cert:\CurrentUser\My `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          Export-Certificate -Cert $cert -FilePath test.cer | Out-Null
+          Import-Certificate -FilePath test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          Copy-Item "store/PlanDeck-$env:TAG-windows-x64.msix" test.msix
+          & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint test.msix
+          if ($LASTEXITCODE) { throw 'signtool failed' }
+          Add-AppxPackage test.msix
+          $pkg = Get-AppxPackage -Name $store.identityName
+          if (-not $pkg) { throw 'package not installed' }
+          $pkg | Format-List Name, Version, PackageFamilyName, InstallLocation
+          $want = (Get-FileHash rel/PlanDeck/PlanDeck.exe).Hash
+          $got = (Get-FileHash "$($pkg.InstallLocation)\PlanDeck.exe").Hash
+          if ($want -ne $got) { throw 'the installed PlanDeck.exe is not the release one' }
+      - name: Run the installed Store app
+        run: packaging/smoke-test.sh "$LOCALAPPDATA/Microsoft/WindowsApps/plandeck.exe"
+      - name: Keep the Store package for upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-package
+          path: store/*.msix
+          if-no-files-found: error
 
   linux:
     runs-on: ubuntu-latest
