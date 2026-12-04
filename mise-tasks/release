@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+#MISE description="Build every platform, check the files on real Windows/Linux/macOS machines, then publish the release"
+# The release is created as a draft first. The "Verify release" workflow downloads the draft's files and runs
+# them on GitHub's Windows, Linux and macOS machines; only if that passes is the release published. The tag is
+# created by GitHub when the release is published, so a failed check leaves nothing public behind.
+# SKIP_VERIFY=1 publishes without that check.
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+tag="v$version"
+die() { echo "release: $*" >&2; exit 1; }
+
+[[ -z "$(git status --porcelain)" ]] || die "commit or stash your changes first"
+git fetch -q origin main
+git merge-base --is-ancestor HEAD origin/main || die "push this commit to main first"
+sha="$(git rev-parse HEAD)"
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  [[ "$(git rev-parse "$tag^{commit}")" == "$sha" ]] || die "tag $tag points at another commit"
+fi
+if state="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+  [[ "$state" == true ]] || die "release $tag is already published; bump the version in Cargo.toml"
+  echo "Replacing the earlier draft of $tag"
+  gh release delete "$tag" --yes
+fi
+
+mise run dist
+
+sed "s/__VERSION__/$tag/g" packaging/release-notes.md > dist/release-notes.md
+gh release create "$tag" dist/PlanDeck-"$tag"-* dist/SHA256SUMS.txt \
+  --draft --target "$sha" --title "PlanDeck $tag" --notes-file dist/release-notes.md
+
+if [[ "${SKIP_VERIFY:-}" != 1 ]]; then
+  echo "Checking the draft's files on Windows, Linux and macOS"
+  out="$(gh workflow run verify-release.yml --ref main -f tag="$tag" -f sha="$sha" 2>&1)"
+  echo "$out"
+  run_id="$(grep -oE 'actions/runs/[0-9]+' <<<"$out" | head -1 | cut -d/ -f3)"
+  [[ -n "$run_id" ]] || die "couldn't find the Verify release run; the draft is waiting on GitHub"
+  if ! gh run watch "$run_id" --exit-status --interval 20; then
+    die "the checks failed, so $tag stays a draft. See: $(gh run view "$run_id" --json url --jq .url)"
+  fi
+  # The Microsoft Store package, built and tested on Windows by that run. It's uploaded to Partner Center
+  # by hand, not attached to the release: only the Store's signed copy installs with a double-click.
+  rm -rf dist/store
+  gh run download "$run_id" -n store-package -D dist/store
+fi
+
+gh release edit "$tag" --draft=false
+git fetch -q --tags origin
+echo "Published $(gh release view "$tag" --json url --jq .url)"
+if [[ -d dist/store ]]; then
+  echo "Microsoft Store package to upload in Partner Center: $(ls dist/store/*.msix)"
+fi

@@ -7,6 +7,11 @@
   contributors, licensed under the SIL Open Font License, Version 1.1 (`assets/fonts/OFL.txt`).
   Source: https://github.com/rsms/inter. The fonts are bundled unchanged and are the interface font.
 
+## Files
+
+- `assets/new-project.mpp`, the empty project that new `.mpp` files start from, is made from Project 2010
+  sample files in the test data of [MPXJ](https://github.com/joniles/mpxj) (GNU LGPL 2.1).
+
 ## Libraries
 
-- egui / eframe (MIT or Apache-2.0), chrono, serde, serde_json, cfb, rfd, image — see Cargo.toml.
+- egui / eframe (MIT or Apache-2.0), chrono, serde, serde_json, cfb, rfd, image and others — see Cargo.toml.

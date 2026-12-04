@@ -1,0 +1,28 @@
+# Tools and tasks for building and releasing PlanDeck. Install mise (https://mise.jdx.dev), then:
+#   mise install         install the pinned tools below
+#   mise run test        run the tests
+#   mise run dist        build every platform into dist/ (macOS signed and notarized)
+#   mise run release     build everything and publish a GitHub release for the version in Cargo.toml
+#   mise tasks           list all tasks
+
+[tools]
+zig = "0.17.1"
+"github:rust-cross/cargo-zigbuild" = "0.24.1"
+"github:rust-cross/cargo-xwin" = "0.24.2"
+gh = "2.106.0"
+
+[tasks.test]
+description = "Run the tests"
+run = "cargo test --locked"
+
+[tasks.dist]
+description = "Build every platform into dist/ and write SHA256SUMS.txt"
+depends = ["dist:macos", "dist:windows", "dist:linux"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+cd dist
+shasum -a 256 PlanDeck-v"$version"-* > SHA256SUMS.txt
+cat SHA256SUMS.txt
+'''

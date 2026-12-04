@@ -362,6 +362,11 @@ impl eframe::App for PlanApp {
         });
         self.show_menu(&ctx);
         self.show_palette(&ctx);
+        self.updater.set_config(!self.prefs.manual_updates, &self.prefs.skip_version);
+        if let Some(n) = self.updater.take_notice() {
+            self.status = n;
+        }
+        self.update_card(&ctx);
         self.toast(&ctx);
 
         self.show_dialogs(&ctx);

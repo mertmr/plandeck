@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Build the universal macOS app; sign, notarize and staple it into a .dmg and .zip in dist/"
+set -euo pipefail
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+[[ "$(uname -s)" == Darwin ]] || { echo "dist:macos needs macOS (codesign, notarytool, hdiutil)" >&2; exit 1; }
+export MACOSX_DEPLOYMENT_TARGET=11.0
+rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
+cargo build --release --locked --target aarch64-apple-darwin
+cargo build --release --locked --target x86_64-apple-darwin
+packaging/macos/package.sh "$version"

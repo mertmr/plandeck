@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#MISE description="Make the Windows Store icons from assets/icon/plandeck-icon.png"
+#MISE tools={resvg="0.50.0"}
+# The PNGs it writes are committed, so this only needs to run after the icon changes. (The macOS app uses
+# assets/icon/PlanDeck.icns, and the window icon is built into the program from assets/icon.)
+set -euo pipefail
+src="$(pwd)/assets/icon/plandeck-icon.png"
+size="$(file "$src" | sed -n 's/.* \([0-9]*\) x [0-9]*.*/\1/p')"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# render <out.png> <width> <height> <icon height as a fraction of the image height>
+render() {
+  local out="$1" w="$2" h="$3" frac="$4"
+  local vh vw x y
+  vh="$(echo "scale=6; $size / $frac" | bc)"
+  vw="$(echo "scale=6; $vh * $w / $h" | bc)"
+  x="$(echo "scale=6; ($size - $vw) / 2" | bc)"
+  y="$(echo "scale=6; ($size - $vh) / 2" | bc)"
+  cat > "$work/icon.svg" <<SVG
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="$x $y $vw $vh" width="$w" height="$h">
+  <image width="$size" height="$size" xlink:href="$src"/>
+</svg>
+SVG
+  mkdir -p "$(dirname "$out")"
+  resvg -w "$w" -h "$h" "$work/icon.svg" "$out"
+}
+
+# Plain names in the manifest point at these; makepri picks the right file for each scale and size.
+a=packaging/windows/Assets
+rm -rf "$a"
+for scale in 100 150 200 400; do
+  s() { echo $(( $1 * scale / 100 )); }
+  render "$a/Square44x44Logo.scale-$scale.png" "$(s 44)" "$(s 44)" 0.875
+  render "$a/Square150x150Logo.scale-$scale.png" "$(s 150)" "$(s 150)" 0.5
+  render "$a/Wide310x150Logo.scale-$scale.png" "$(s 310)" "$(s 150)" 0.5
+  render "$a/StoreLogo.scale-$scale.png" "$(s 50)" "$(s 50)" 1
+done
+# Taskbar and Start menu sizes, drawn without the coloured plate behind them.
+for px in 16 20 24 30 32 36 40 48 60 64 72 80 96 256; do
+  render "$a/Square44x44Logo.targetsize-$px.png" "$px" "$px" 0.875
+  cp "$a/Square44x44Logo.targetsize-$px.png" "$a/Square44x44Logo.targetsize-${px}_altform-unplated.png"
+  cp "$a/Square44x44Logo.targetsize-$px.png" "$a/Square44x44Logo.targetsize-${px}_altform-lightunplated.png"
+done
+echo "Wrote $a"

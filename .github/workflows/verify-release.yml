@@ -1,0 +1,129 @@
+name: Verify release
+
+# Started by `mise run release` while the release is still a draft: downloads the files that were
+# built locally and checks they run on real Windows, Linux and macOS machines before publishing.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.2.0
+        required: true
+      sha:
+        description: Commit the release is built from (its tag only exists once the release is published)
+        required: true
+
+# Write access is needed only to see draft releases; nothing is changed.
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Download
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*windows-x64*' -p SHA256SUMS.txt
+          (cd rel && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          (cd rel && unzip -q ./*.zip)
+      - name: Run the .exe from the zip
+        run: packaging/smoke-test.sh rel/PlanDeck/PlanDeck.exe
+      - name: Run the standalone .exe
+        run: packaging/smoke-test.sh rel/PlanDeck-"$TAG"-windows-x64.exe
+      - name: Build the Microsoft Store package
+        shell: pwsh
+        run: pwsh packaging/windows/make-msix.ps1 -Exe rel/PlanDeck/PlanDeck.exe -Version $env:TAG.TrimStart('v') -Out "store/PlanDeck-$env:TAG-windows-x64.msix"
+      - name: Install the Store package
+        shell: pwsh
+        run: |
+          # The Store signs the real package. To install it here, sign a copy with a throwaway certificate.
+          $ErrorActionPreference = 'Stop'
+          $store = Get-Content packaging/windows/store.json -Raw | ConvertFrom-Json
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $store.publisher -KeyUsage DigitalSignature `
+            -FriendlyName 'PlanDeck test package' -CertStoreLocation Cert:\CurrentUser\My `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          Export-Certificate -Cert $cert -FilePath test.cer | Out-Null
+          Import-Certificate -FilePath test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          Copy-Item "store/PlanDeck-$env:TAG-windows-x64.msix" test.msix
+          & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint test.msix
+          if ($LASTEXITCODE) { throw 'signtool failed' }
+          Add-AppxPackage test.msix
+          $pkg = Get-AppxPackage -Name $store.identityName
+          if (-not $pkg) { throw 'package not installed' }
+          $pkg | Format-List Name, Version, PackageFamilyName, InstallLocation
+          $want = (Get-FileHash rel/PlanDeck/PlanDeck.exe).Hash
+          $got = (Get-FileHash "$($pkg.InstallLocation)\PlanDeck.exe").Hash
+          if ($want -ne $got) { throw 'the installed PlanDeck.exe is not the release one' }
+      - name: Run the installed Store app
+        run: packaging/smoke-test.sh "$LOCALAPPDATA/Microsoft/WindowsApps/plandeck.exe"
+      - name: Keep the Store package for upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-package
+          path: store/*.msix
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Download
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*linux-x64*' -p SHA256SUMS.txt
+          (cd rel && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          tar -C rel -xzf rel/*.tar.gz
+      - name: Run on this Ubuntu
+        run: packaging/smoke-test.sh rel/PlanDeck/plandeck
+      - name: Run on Debian 10 (glibc 2.28, the oldest supported)
+        run: docker run --rm -v "$PWD:/w" -w /w debian:10 packaging/smoke-test.sh rel/PlanDeck/plandeck
+      - name: Open the window (virtual display)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1-mesa-dri libegl1 libxkbcommon-x11-0 >/dev/null
+          xvfb-run -a -s '-screen 0 1600x1000x24' timeout 120 rel/PlanDeck/plandeck --screenshot linux-window.png
+          test -s linux-window.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-window
+          path: linux-window.png
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Download
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*macos-universal*' -p SHA256SUMS.txt
+          (cd rel && shasum -a 256 -c --ignore-missing SHA256SUMS.txt)
+      - name: Gatekeeper accepts the downloads
+        run: |
+          set -euo pipefail
+          dmg="rel/PlanDeck-$TAG-macos-universal.dmg"
+          # Mark it as downloaded from the internet, as a browser does.
+          xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;" "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          xcrun stapler validate "$dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/plandeck "$dmg"
+          spctl --assess --type exec --verbose=2 /tmp/plandeck/PlanDeck.app
+          xcrun stapler validate /tmp/plandeck/PlanDeck.app
+          lipo -archs /tmp/plandeck/PlanDeck.app/Contents/MacOS/plandeck
+      - name: Run the app
+        run: packaging/smoke-test.sh /tmp/plandeck/PlanDeck.app/Contents/MacOS/plandeck

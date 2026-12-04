@@ -635,7 +635,7 @@ fn stat(ui: &mut Ui, w: f32, caption: &str, value: &str) {
     });
 }
 
-/// Keys shown on the help screen ("⌘" is Ctrl on Windows and Linux).
+/// Keys shown on the help screen, written the macOS way; `modern::keys` shows them as Ctrl+… on Windows and Linux.
 const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘K", "Command palette: find any command or task"),
     ("⌘F", "Search the task list"),
@@ -685,12 +685,14 @@ impl PlanApp {
                                     ui.add(Label::new(RichText::new(s).font(rg(14.0)).color(th().ink2)).wrap());
                                 });
                             };
+                            ui.label(RichText::new(format!("Version {}", crate::update::CURRENT)).font(rg(13.0)).color(th().ink3));
+                            ui.add_space(4.0);
                             ui.label(RichText::new("Files").font(sb(14.0)).color(th().ink));
                             bullet(ui, "Opens Microsoft Project .mpp files (Project 2000 to current), .mpt templates, .mpx files and Project XML files.");
                             bullet(ui, "Reads tasks, outline, dates, durations, % complete, links, resources, assignments, notes, custom fields, calendars (work weeks and exceptions), constraints, deadlines, actual dates and assignment units and work.");
                             bullet(ui, "Saves as .mpp (Project 2010 format), .mpt, .mpx, Project XML or .plandeck, and exports CSV.");
                             section(ui, "Getting around", None);
-                            bullet(ui, "Press ⌘K to find any command or task by typing; ⌘F searches the task list.");
+                            bullet(ui, &crate::modern::keys("Press ⌘K to find any command or task by typing; ⌘F searches the task list."));
                             bullet(ui, "Select a row and just start typing to rename it; Enter edits, Tab moves to the next cell.");
                             bullet(ui, "Click the circle in front of a task to mark it complete. Right-click a task for more.");
                             bullet(ui, "Type a whole sentence as a new task: \"Bake cake 2 days after Buy flour @Sam\".");
@@ -700,7 +702,7 @@ impl PlanApp {
                             for (k, v) in SHORTCUTS {
                                 ui.horizontal(|ui| {
                                     let (r, _) = ui.allocate_exact_size(vec2(160.0, 24.0), Sense::hover());
-                                    let g = ui.painter().layout_no_wrap(k.to_string(), md(12.0), t.ink);
+                                    let g = ui.painter().layout_no_wrap(crate::modern::keys(k), md(12.0), t.ink);
                                     let chip = Rect::from_min_size(pos2(r.left(), r.center().y - 11.0), vec2(g.size().x + 14.0, 22.0));
                                     ui.painter().rect(chip, 6.0, t.chip, Stroke::new(1.0, t.line), StrokeKind::Inside);
                                     ui.painter().galley(chip.center() - g.size() / 2.0, g, t.ink);
