@@ -20,6 +20,7 @@ pub enum View {
     Resources,
     Network,
     Calendar,
+    Assistant,
 }
 
 impl View {
@@ -33,6 +34,7 @@ impl View {
             View::Resources => "RESOURCE SHEET",
             View::Network => "NETWORK DIAGRAM",
             View::Calendar => "CALENDAR",
+            View::Assistant => "ASSISTANT",
         }
     }
 }
@@ -313,6 +315,12 @@ pub struct Prefs {
     /// A version the person chose to skip; it isn't offered again.
     #[serde(default)]
     pub skip_version: String,
+    /// The assistant's model (`--model`); empty keeps Claude Code's own setting.
+    #[serde(default)]
+    pub ai_model: String,
+    /// The assistant's effort level (`--effort`); empty keeps Claude Code's own setting.
+    #[serde(default)]
+    pub ai_effort: String,
 }
 
 fn yes() -> bool {
@@ -340,6 +348,8 @@ impl Default for Prefs {
             tips_done: false,
             manual_updates: false,
             skip_version: String::new(),
+            ai_model: String::new(),
+            ai_effort: String::new(),
         }
     }
 }
@@ -450,6 +460,7 @@ pub struct PlanApp {
     /// When the copy of unsaved work was last written (egui time).
     pub recovery_at: f64,
     pub updater: crate::update::Updater,
+    pub assistant: crate::assistant::Assistant,
 }
 
 pub const ZOOMS: [f32; 8] = [1.5, 3.0, 6.0, 10.0, 16.0, 24.0, 36.0, 56.0];
@@ -531,6 +542,7 @@ impl PlanApp {
             recovery_name: None,
             recovery_at: 0.0,
             updater: crate::update::Updater::inert(ctx),
+            assistant: Default::default(),
         };
         if demo {
             app.sel = vec![6];
@@ -564,6 +576,7 @@ impl PlanApp {
                 "project" => (View::Gantt, Tab::Project),
                 "gantt" | "timeline" => (View::Gantt, Tab::Task),
                 "board" => (View::Board, Tab::Task),
+                "assistant" => (View::Assistant, Tab::Task),
                 _ => (View::Grid, Tab::Task),
             };
             app.view = view;
@@ -1472,6 +1485,9 @@ impl PlanApp {
                 }
                 self.view = v;
                 self.edit = None;
+                if v == View::Assistant {
+                    self.assistant.focus_input = true;
+                }
                 if v == View::Tracking {
                     self.show_critical = true;
                 }

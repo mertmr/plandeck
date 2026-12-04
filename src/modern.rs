@@ -542,6 +542,7 @@ pub fn view_in_simple(v: View) -> bool {
 pub fn view_title(v: View) -> (&'static str, Icon) {
     match v {
         View::Resources => ("People", Icon::People),
+        View::Assistant => ("Assistant", Icon::Chat),
         _ => NAV.iter().find(|n| n.0 == v).map(|n| (n.1, n.2)).unwrap_or(("Grid", Icon::Grid)),
     }
 }
@@ -712,6 +713,10 @@ impl PlanApp {
             if nav_item(ui, &mut y, label, *ic, label, self.view == *v, badge, None, &tip) {
                 self.actions.push(Action::SetView(*v));
             }
+        }
+        let ai_dot = if self.assistant.busy() { Some(t.accent) } else { None };
+        if nav_item(ui, &mut y, "assistant", Icon::Chat, "Assistant", self.view == View::Assistant, None, ai_dot, "Assistant  (⌘9)") {
+            self.actions.push(Action::SetView(View::Assistant));
         }
         y += 10.0;
         if !collapsed {
@@ -1252,6 +1257,12 @@ impl PlanApp {
                 }
             }
             View::Board => self.board_people_button(ui, &mut row, rect, very_compact || compact && self.board_people() == BoardPeople::Everyone),
+            View::Assistant => {
+                let has = !self.assistant.msgs.is_empty() || self.assistant.busy();
+                if row.right(ui, "ai_new", Btn::Ghost, Some(Icon::Plus), lbl("New chat"), has, false).on_hover_text("Start a new conversation").clicked() {
+                    self.assistant_new_chat();
+                }
+            }
         }
         if self.view == View::Grid || self.view == View::Board {
             let on = !self.prefs.hide_summary;
@@ -1806,6 +1817,7 @@ impl PlanApp {
             add("Go to", &format!("{label} view"), &format!("⌘{}", k + 1), *ic, PalKind::Act(Action::SetView(*v)), 20);
         }
         add("Go to", "People view", "⌘8", Icon::People, PalKind::Act(Action::SetView(View::Resources)), 20);
+        add("Go to", "Assistant", "⌘9", Icon::Chat, PalKind::Act(Action::SetView(View::Assistant)), 20);
         let acts: Vec<(&str, &str, Icon, Action)> = vec![
             ("New task", "⌘I", Icon::Plus, Action::InsertTask),
             ("New milestone", "", Icon::Milestone, Action::InsertMilestone),

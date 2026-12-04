@@ -25,6 +25,7 @@ impl PlanApp {
         let editing = self.edit.is_some() || self.palette.is_some() || ctx.memory(|m| m.focused().is_some());
         let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet);
         let menu_closed = self.menu.is_none();
+        let assistant_page = self.view == View::Assistant;
         let mut clear_sel = false;
         let mut acts = vec![];
         ctx.input_mut(|i| {
@@ -56,8 +57,8 @@ impl PlanApp {
             if i.consume_key(cmd, Key::Backslash) {
                 acts.push(Action::ToggleSidebar);
             }
-            let views = [View::Grid, View::Board, View::Gantt, View::Tracking, View::TaskSheet, View::Calendar, View::Network, View::Resources];
-            let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
+            let views = [View::Grid, View::Board, View::Gantt, View::Tracking, View::TaskSheet, View::Calendar, View::Network, View::Resources, View::Assistant];
+            let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
             for (k, v) in keys.iter().zip(views) {
                 if i.consume_key(cmd, *k) {
                     acts.push(Action::SetView(v));
@@ -99,7 +100,9 @@ impl PlanApp {
             if i.consume_key(Modifiers::NONE, Key::Insert) || i.consume_key(cmd, Key::I) {
                 acts.push(Action::InsertTask);
             }
-            if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
+            if assistant_page {
+                // the selection isn't visible here, so Delete mustn't remove tasks
+            } else if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
                 acts.push(Action::Delete);
             }
             if i.consume_key(Modifiers::SHIFT, Key::F2) {
@@ -294,6 +297,7 @@ impl eframe::App for PlanApp {
         self.resolve_theme(&ctx);
         self.handle_screenshot(&ctx);
         self.handle_drops(&ctx);
+        self.assistant_poll();
         if self.palette.is_none() {
             self.keyboard(&ctx);
         }
@@ -354,6 +358,7 @@ impl eframe::App for PlanApp {
                 View::Resources => self.resource_sheet(&mut cui),
                 View::Network => self.network(&mut cui),
                 View::Calendar => self.calendar_view(&mut cui),
+                View::Assistant => self.assistant_view(&mut cui),
             }
             // round the card's corners over whatever the view painted, then outline it
             let fg = ui.painter().clone().with_layer_id(LayerId::new(Order::Middle, Id::new("card_mask"))).with_clip_rect(full);

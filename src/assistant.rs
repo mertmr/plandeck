@@ -1,0 +1,651 @@
+//! The Assistant page: a chat about the open plan, answered by the person's own Claude Code
+//! (see `ai.rs`). Claude proposes changes; nothing in the plan changes until the person
+//! applies them, and applying is one Undo step.
+
+use crate::ai::{self, Answer, Change, Event, Setup, Snapshot, Turn};
+use crate::app::*;
+use crate::icons::{draw as icon, Icon};
+use crate::modern::{button_width_sized, draw_button, md, rg, sb, Btn, BTN_FONT};
+use egui::*;
+use std::sync::mpsc::Receiver;
+
+pub enum PState {
+    Open,
+    Applied { count: usize, problems: Vec<String> },
+    Failed(Vec<String>),
+    Dismissed,
+}
+
+pub struct Proposal {
+    pub changes: Vec<Change>,
+    pub lines: Vec<String>,
+    pub keep: Vec<bool>,
+    pub snap: Snapshot,
+    pub state: PState,
+}
+
+pub struct Msg {
+    pub user: bool,
+    pub text: String,
+    /// A message from PlanDeck itself (an error, "Stopped"), not from Claude.
+    pub note: bool,
+    pub proposal: Option<Proposal>,
+}
+
+impl Msg {
+    fn user(text: &str) -> Msg {
+        Msg { user: true, text: text.to_string(), note: false, proposal: None }
+    }
+    fn note(text: &str) -> Msg {
+        Msg { user: false, text: text.to_string(), note: true, proposal: None }
+    }
+}
+
+pub struct Assistant {
+    pub setup: Setup,
+    setup_rx: Option<Receiver<Setup>>,
+    pub msgs: Vec<Msg>,
+    pub input: String,
+    /// Claude Code's id for this conversation, for follow-up questions.
+    session: Option<String>,
+    turn: Option<Turn>,
+    /// The plan as described with the question being answered.
+    asked: Option<Snapshot>,
+    /// The reply so far, while it is being written.
+    partial: String,
+    pub focus_input: bool,
+}
+
+impl Default for Assistant {
+    fn default() -> Assistant {
+        Assistant { setup: Setup::Unchecked, setup_rx: None, msgs: vec![], input: String::new(), session: None, turn: None, asked: None, partial: String::new(), focus_input: false }
+    }
+}
+
+impl Assistant {
+    pub fn busy(&self) -> bool {
+        self.turn.is_some()
+    }
+}
+
+/// Where Claude Code runs for the assistant (it keeps the conversations there).
+fn work_dir() -> std::path::PathBuf {
+    prefs_path().and_then(|p| p.parent().map(|d| d.join("Assistant"))).unwrap_or_else(|| std::env::temp_dir().join("PlanDeck Assistant"))
+}
+
+const INPUT_ID: &str = "assistant_input";
+
+/// A button laid out in the current egui row.
+fn button(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, kind: Btn, ic: Option<Icon>, label: &str, enabled: bool) -> Response {
+    let w = button_width_sized(ui.painter(), ic, label, 32.0, BTN_FONT);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+    draw_button(ui, r, Id::new(id), kind, ic, label, enabled, false)
+}
+
+fn text(ui: &mut Ui, s: &str, font: FontId, color: Color32) {
+    ui.add(Label::new(RichText::new(s).font(font).color(color)).wrap());
+}
+
+impl PlanApp {
+    /// Look for Claude Code again (after installing or signing in).
+    pub fn assistant_check(&mut self, ctx: &Context) {
+        if self.assistant.setup_rx.is_none() {
+            self.assistant.setup = Setup::Checking;
+            self.assistant.setup_rx = Some(ai::check(ctx.clone(), work_dir()));
+        }
+    }
+
+    /// Take in what the background work has sent. Runs every frame, on any view.
+    pub fn assistant_poll(&mut self) {
+        let a = &mut self.assistant;
+        if let Some(s) = a.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            a.setup = s;
+            a.setup_rx = None;
+        }
+        let Some(turn) = &a.turn else { return };
+        let mut answered = false;
+        for ev in turn.poll() {
+            match ev {
+                Event::Session(id) => a.session = Some(id),
+                Event::Partial(t) => a.partial = t,
+                Event::Done(Answer { reply, changes }) => {
+                    let snap = a.asked.take().unwrap_or_default();
+                    let proposal = (!changes.is_empty()).then(|| Proposal {
+                        lines: ai::describe_changes(&changes, &snap),
+                        keep: vec![true; changes.len()],
+                        changes,
+                        snap,
+                        state: PState::Open,
+                    });
+                    let reply = if reply.trim().is_empty() && proposal.is_some() { "Here's what I'd change:".to_string() } else { reply.trim().to_string() };
+                    a.msgs.push(Msg { user: false, text: reply, note: false, proposal });
+                    answered = true;
+                }
+                Event::SignedOut(why) => {
+                    match &a.setup {
+                        // A Claude account sign-in that ran out: signing in again fixes it.
+                        Setup::Ready { claude, own_login: true, .. } => {
+                            a.msgs.push(Msg::note(&format!("Claude Code isn't signed in, or its sign-in has run out. Open a terminal, run `{}`, then ask again.", ai::SIGN_IN_COMMAND)));
+                            a.setup = Setup::SignedOut(claude.clone());
+                        }
+                        // A key, token or company gateway: `claude auth login` wouldn't help.
+                        Setup::Ready { how, .. } => {
+                            let why = why.trim();
+                            let why = if why.is_empty() { String::new() } else { format!(" It said: {why}") };
+                            a.msgs.push(Msg::note(&format!("Claude Code couldn't sign in with {how}.{why}\n\nCheck the key or gateway settings Claude Code uses (whoever set up Claude Code on this computer can help), then ask again.")));
+                        }
+                        _ => a.msgs.push(Msg::note("Claude Code isn't signed in.")),
+                    }
+                    answered = true;
+                }
+                Event::Failed(m) => {
+                    let m = if m.contains("No conversation found") {
+                        a.session = None;
+                        "This conversation couldn't be continued. Ask again to start a new one.".to_string()
+                    } else {
+                        m
+                    };
+                    a.msgs.push(Msg::note(&m));
+                    answered = true;
+                }
+            }
+        }
+        if answered {
+            a.turn = None;
+            a.partial.clear();
+            if self.view != View::Assistant {
+                self.status = "The assistant has answered".into();
+            }
+        }
+    }
+
+    pub fn assistant_send(&mut self, ctx: &Context, question: &str) {
+        let question = question.trim();
+        let Setup::Ready { claude, .. } = &self.assistant.setup else { return };
+        if question.is_empty() || self.assistant.busy() {
+            return;
+        }
+        let (plan, snap) = ai::describe_plan(&self.proj, &self.sel, self.today);
+        let prompt = format!("<plan>\n{plan}</plan>\n\n{question}");
+        let opts = ai::effective_options(&self.assistant_models(), &self.prefs.ai_model, &self.prefs.ai_effort);
+        let turn = ai::ask(ctx.clone(), claude, &work_dir(), self.assistant.session.clone(), opts, prompt);
+        let a = &mut self.assistant;
+        a.msgs.push(Msg::user(question));
+        a.asked = Some(snap);
+        a.partial.clear();
+        a.turn = Some(turn);
+    }
+
+    /// The models the installed Claude Code offers, or a built-in list if it couldn't say.
+    fn assistant_models(&self) -> Vec<ai::Model> {
+        match &self.assistant.setup {
+            // A company setup may not have every model; keep to the current ones there.
+            Setup::Ready { models, custom, .. } if !models.is_empty() => models.iter().filter(|m| !*custom || !m.overflow).cloned().collect(),
+            _ => ai::fallback_models(),
+        }
+    }
+
+    pub fn assistant_stop(&mut self) {
+        let a = &mut self.assistant;
+        if let Some(t) = a.turn.take() {
+            t.stop();
+            let so_far = std::mem::take(&mut a.partial);
+            if !so_far.trim().is_empty() {
+                a.msgs.push(Msg { user: false, text: so_far.trim().to_string(), note: false, proposal: None });
+            }
+            a.msgs.push(Msg::note("Stopped."));
+        }
+    }
+
+    pub fn assistant_new_chat(&mut self) {
+        if let Some(t) = self.assistant.turn.take() {
+            t.stop();
+        }
+        let a = &mut self.assistant;
+        a.msgs.clear();
+        a.session = None;
+        a.partial.clear();
+        a.asked = None;
+        a.focus_input = true;
+    }
+
+    fn assistant_apply(&mut self, k: usize) {
+        let Some(p) = self.assistant.msgs.get(k).and_then(|m| m.proposal.as_ref()) else { return };
+        let mut proj = self.proj.clone();
+        let r = ai::apply(&mut proj, &p.changes, &p.keep, &p.snap);
+        let state = if r.count == 0 {
+            PState::Failed(r.problems)
+        } else {
+            self.checkpoint();
+            self.proj = proj;
+            self.welcome_hidden = true;
+            self.changed();
+            let s = if r.count == 1 { "" } else { "s" };
+            self.notify_undoable(format!("Applied {} change{s} from the assistant", r.count));
+            PState::Applied { count: r.count, problems: r.problems }
+        };
+        if let Some(p) = self.assistant.msgs.get_mut(k).and_then(|m| m.proposal.as_mut()) {
+            p.state = state;
+        }
+    }
+
+    pub fn assistant_view(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if self.assistant.setup == Setup::Unchecked {
+            self.assistant_check(&ctx);
+        }
+        // Screenshot mode can show a made-up conversation (for checking the page's look).
+        if self.shot.is_some() && self.assistant.msgs.is_empty() && std::env::var_os("PLANDECK_ASSISTANT_DEMO").is_some() {
+            self.assistant_demo();
+        }
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, th().surface);
+        match self.assistant.setup.clone() {
+            Setup::Ready { .. } => self.assistant_chat(ui, rect),
+            other => self.assistant_setup(ui, rect, other),
+        }
+    }
+
+    fn assistant_demo(&mut self) {
+        let (_, snap) = ai::describe_plan(&self.proj, &self.sel, self.today);
+        let n = snap.uids.len();
+        let last = n as i64;
+        let unpack = snap.names.iter().position(|x| x.starts_with("Unpack")).map_or(last - 2, |i| i as i64 + 1);
+        let changes: Vec<Change> = serde_json::from_str(&format!(
+            r#"[{{"action":"add","name":"Farewell lunch","duration":"1d","below":{last},"comes_after":"{last}","people":"Alex Morgan"}},
+                {{"action":"update","id":{unpack},"duration":"4d"}}]"#
+        ))
+        .unwrap_or_default();
+        let a = &mut self.assistant;
+        a.setup = Setup::Ready { claude: "claude".into(), how: "your Claude account".into(), models: Vec::new(), own_login: true, custom: false };
+        a.msgs.push(Msg::user("Add a farewell lunch for the team after the move, and give unpacking an extra day."));
+        a.msgs.push(Msg {
+            user: false,
+            text: "Here's what I'd change:\n- Add a one-day \"Farewell lunch\" after the move is complete, with Alex Morgan organising it.\n- Give unpacking and desk setup four days instead of three.\n\nThat moves the finish by one working day.".into(),
+            note: false,
+            proposal: Some(Proposal { lines: ai::describe_changes(&changes, &snap), keep: vec![true; changes.len()], changes, snap, state: PState::Open }),
+        });
+    }
+
+    fn assistant_setup(&mut self, ui: &mut Ui, rect: Rect, setup: Setup) {
+        let t = th();
+        let w = (rect.width() - 48.0).clamp(200.0, 520.0);
+        let col = Rect::from_min_size(pos2(rect.center().x - w / 2.0, rect.top() + (rect.height() * 0.16).min(120.0)), vec2(w, rect.height()));
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(col).layout(Layout::top_down(Align::Min)));
+        let (ir, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+        ui.painter().rect_filled(ir, 12.0, t.accent_soft);
+        icon(ui.painter(), Icon::Chat, ir.center(), 22.0, t.accent);
+        ui.add_space(14.0);
+        let (title, body) = match &setup {
+            Setup::Missing => (
+                "Connect Claude Code",
+                "The assistant answers questions about your plan and suggests changes you can apply. It works through Claude Code, Anthropic's AI assistant, installed on this computer and signed in with your own Claude account or API key.\n\nInstall Claude Code, sign in once in a terminal, then come back here.",
+            ),
+            Setup::SignedOut(_) => ("Sign in to Claude Code", "Claude Code is installed but isn't signed in. Open a terminal, run this command and follow the steps:"),
+            _ => ("Looking for Claude Code…", "Checking this computer for Claude Code and its sign-in."),
+        };
+        text(&mut ui, title, sb(20.0), t.ink);
+        ui.add_space(8.0);
+        text(&mut ui, body, rg(14.0), t.ink2);
+        ui.add_space(16.0);
+        match &setup {
+            Setup::Missing => {
+                ui.horizontal(|ui| {
+                    if button(ui, "ai_install", Btn::Primary, None, "How to install", true).clicked() {
+                        ui.ctx().open_url(OpenUrl::new_tab(ai::INSTALL_URL));
+                    }
+                    if button(ui, "ai_recheck", Btn::Outline, None, "Check again", true).clicked() {
+                        self.assistant_check(ui.ctx());
+                    }
+                });
+            }
+            Setup::SignedOut(_) => {
+                Frame::NONE.fill(t.chip).corner_radius(8.0).inner_margin(Margin::symmetric(12, 8)).show(&mut ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ai::SIGN_IN_COMMAND).font(FontId::monospace(14.0)).color(t.ink));
+                    });
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "ai_copy", Btn::Outline, None, "Copy command", true).clicked() {
+                        ui.ctx().copy_text(ai::SIGN_IN_COMMAND.to_string());
+                        self.status = "Copied – paste it in a terminal".into();
+                    }
+                    if button(ui, "ai_recheck", Btn::Primary, None, "Check again", true).clicked() {
+                        self.assistant_check(ui.ctx());
+                    }
+                });
+            }
+            _ => {
+                ui.add(Spinner::new().size(18.0).color(t.accent));
+            }
+        }
+        ui.add_space(24.0);
+        text(&mut ui, "PlanDeck never sees your sign-in. Your questions, with a description of the open plan, go to Claude through Claude Code and count toward its usage.", rg(12.5), t.ink3);
+    }
+
+    fn assistant_chat(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = th();
+        let ctx = ui.ctx().clone();
+        let col_w = (rect.width() - 48.0).clamp(240.0, 760.0);
+        let x0 = rect.center().x - col_w / 2.0;
+        let busy = self.assistant.busy();
+
+        // ---- the question box, at the bottom ----
+        let foot = Rect::from_min_max(pos2(x0, rect.top() + 8.0), pos2(x0 + col_w, rect.bottom() - 12.0));
+        let mut fui = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::bottom_up(Align::Min)));
+        let how = match &self.assistant.setup {
+            Setup::Ready { how, .. } => how.clone(),
+            _ => String::new(),
+        };
+        text(&mut fui, &format!("Answers come from Claude Code, signed in with {how}. Nothing in the plan changes until you press Apply."), rg(12.0), t.ink3);
+        fui.add_space(6.0);
+        let id = Id::new(INPUT_ID);
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let enter = focused && !busy && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let mut send = false;
+        let mut stop = false;
+        let frame = Frame::NONE
+            .fill(t.surface)
+            .stroke(Stroke::new(if focused { 1.5 } else { 1.0 }, if focused { t.accent } else { t.line_strong }))
+            .corner_radius(14.0)
+            .inner_margin(Margin { left: 14, right: 8, top: 10, bottom: 8 });
+        let models = self.assistant_models();
+        let opts = ai::effective_options(&models, &self.prefs.ai_model, &self.prefs.ai_effort);
+        let model_choices = model_choices(&models);
+        let effort_choices = effort_choices(&models, &opts.model);
+        let mut picked_model: Option<String> = None;
+        let mut picked_effort: Option<String> = None;
+        let box_resp = frame.show(&mut fui, |ui| {
+            ui.set_width(col_w - 22.0);
+            // The footer lays out bottom-up, so the row of controls comes first and the
+            // text box above it second.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                picked_model = choice_chip(ui, "ai_model", &model_choices, &opts.model);
+                if !effort_choices.is_empty() {
+                    picked_effort = choice_chip(ui, "ai_effort", &effort_choices, &opts.effort);
+                }
+                ui.add_space((ui.available_width() - 34.0).max(0.0));
+                let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                if busy {
+                    stop = draw_button(ui, r, Id::new("ai_stop"), Btn::Outline, Some(Icon::Stop), "", true, false).on_hover_text("Stop").clicked();
+                } else {
+                    let ok = !self.assistant.input.trim().is_empty();
+                    send = draw_button(ui, r, Id::new("ai_send"), Btn::Primary, Some(Icon::ArrowUp), "", ok, false).on_hover_text("Send  (Enter; Shift+Enter for a new line)").clicked();
+                }
+            });
+            ui.add_space(2.0);
+            // Size the text area to its text (two to about six lines); a scroll area in a
+            // bottom-up layout would otherwise take the whole height.
+            let tw = ui.available_width();
+            let line = ui.painter().layout_no_wrap("Ag".into(), rg(14.5), t.ink).size().y;
+            let text_h = ui.painter().layout(self.assistant.input.clone(), rg(14.5), t.ink, tw - 8.0).size().y;
+            let h = text_h.max(line * 2.0).min(120.0) + 6.0;
+            ui.allocate_ui_with_layout(vec2(tw, h), Layout::top_down(Align::Min), |ui| {
+                ui.set_height(h);
+                ScrollArea::vertical().id_salt("assistant_input_scroll").max_height(h).stick_to_bottom(true).show(ui, |ui| {
+                    let hint = if self.proj.tasks.is_empty() { "Describe a project and ask for a plan…" } else { "Ask about this plan, or ask for changes…" };
+                    ui.add(TextEdit::multiline(&mut self.assistant.input).id(id).frame(Frame::NONE).desired_rows(2).desired_width(tw).font(rg(14.5)).hint_text(RichText::new(hint).color(t.ink3)));
+                });
+            });
+        });
+        if picked_model.is_some() || picked_effort.is_some() {
+            if let Some(m) = picked_model {
+                self.prefs.ai_model = m;
+            }
+            if let Some(e) = picked_effort {
+                self.prefs.ai_effort = e;
+            }
+            self.save_prefs();
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if self.assistant.focus_input {
+            self.assistant.focus_input = false;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if stop {
+            self.assistant_stop();
+        }
+        if send || enter {
+            let q = std::mem::take(&mut self.assistant.input);
+            self.assistant_send(&ctx, &q);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+
+        // ---- the conversation ----
+        let body = Rect::from_min_max(rect.min, pos2(rect.right(), box_resp.response.rect.top() - 10.0));
+        let mut bui = ui.new_child(UiBuilder::new().max_rect(body));
+        bui.set_clip_rect(body.intersect(rect));
+        let mut apply: Option<usize> = None;
+        let mut ask: Option<String> = None;
+        ScrollArea::vertical().id_salt("assistant_chat").stick_to_bottom(true).auto_shrink([false, false]).show(&mut bui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space((x0 - rect.left()).max(0.0));
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    ui.add_space(20.0);
+                    if self.assistant.msgs.is_empty() && !busy {
+                        ask = self.assistant_intro(ui);
+                    }
+                    let bubble_w = col_w * 0.82;
+                    for (k, m) in self.assistant.msgs.iter_mut().enumerate() {
+                        if m.user {
+                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                Frame::NONE.fill(t.accent_soft).corner_radius(14.0).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                    ui.set_max_width(bubble_w);
+                                    text(ui, &m.text, rg(14.5), t.ink);
+                                });
+                            });
+                        } else if m.note {
+                            text(ui, &m.text, rg(13.5), t.danger);
+                        } else {
+                            text(ui, &m.text, rg(14.5), t.ink);
+                            if let Some(p) = &mut m.proposal {
+                                ui.add_space(10.0);
+                                if proposal_card(ui, k, p, col_w) {
+                                    apply = Some(k);
+                                }
+                            }
+                        }
+                        ui.add_space(18.0);
+                    }
+                    if busy {
+                        if self.assistant.partial.trim().is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add(Spinner::new().size(14.0).color(t.accent));
+                                text(ui, "Thinking…", rg(14.0), t.ink3);
+                            });
+                        } else {
+                            text(ui, &self.assistant.partial, rg(14.5), t.ink);
+                        }
+                        ui.add_space(18.0);
+                    }
+                });
+            });
+        });
+        if let Some(k) = apply {
+            self.assistant_apply(k);
+        }
+        if let Some(q) = ask {
+            self.assistant_send(&ctx, &q);
+        }
+    }
+
+    /// What the empty conversation shows; returns a suggestion that was clicked.
+    fn assistant_intro(&mut self, ui: &mut Ui) -> Option<String> {
+        let t = th();
+        let mut picked = None;
+        text(ui, "Ask about this plan", sb(20.0), t.ink);
+        ui.add_space(6.0);
+        let empty = self.proj.tasks.is_empty();
+        let say = if empty {
+            "Describe what you want to do and the assistant drafts the tasks. You see every change before it goes into the plan."
+        } else {
+            "Ask what's late or at risk, get a summary, or ask for changes. You see every change before it goes into the plan."
+        };
+        text(ui, say, rg(14.0), t.ink2);
+        ui.add_space(16.0);
+        let mut ideas: Vec<&str> = if empty {
+            vec!["Plan a birthday party for next Saturday", "Draft the steps to launch a small website", "Plan moving house in six weeks"]
+        } else {
+            vec!["What's at risk of running late?", "Summarize this plan in a few lines", "Who has too much work, and what could change?"]
+        };
+        if !empty && !self.sel.is_empty() {
+            ideas.push("Break the selected task into smaller steps");
+        }
+        for (k, idea) in ideas.iter().enumerate() {
+            if button(ui, ("ai_idea", k), Btn::Outline, Some(Icon::Sparkle), idea, true).clicked() {
+                picked = Some(idea.to_string());
+            }
+            ui.add_space(4.0);
+        }
+        ui.add_space(12.0);
+        picked
+    }
+}
+
+/// The list of proposed changes with Apply; returns true when Apply was pressed.
+fn proposal_card(ui: &mut Ui, k: usize, p: &mut Proposal, col_w: f32) -> bool {
+    let t = th();
+    let mut apply = false;
+    Frame::NONE.fill(t.sunken).stroke(Stroke::new(1.0, t.line)).corner_radius(12.0).inner_margin(Margin::same(14)).show(ui, |ui| {
+        ui.set_width(col_w - 30.0);
+        let n = p.changes.len();
+        let header = |ui: &mut Ui, s: &str, c: Color32| text(ui, s, sb(12.0), c);
+        match &p.state {
+            PState::Open => {
+                header(ui, &format!("PROPOSED CHANGES · {n}"), t.ink3);
+                ui.add_space(6.0);
+                for (i, line) in p.lines.iter().enumerate() {
+                    ui.checkbox(&mut p.keep[i], RichText::new(line).font(rg(13.5)).color(t.ink));
+                }
+                ui.add_space(10.0);
+                let chosen = p.keep.iter().filter(|&&b| b).count();
+                ui.horizontal(|ui| {
+                    let label = if chosen == n { format!("Apply {}", if n == 1 { "change".to_string() } else { format!("all {n}") }) } else { format!("Apply {chosen}") };
+                    if button(ui, ("ai_apply", k), Btn::Primary, Some(Icon::Check), &label, chosen > 0).clicked() {
+                        apply = true;
+                    }
+                    if button(ui, ("ai_dismiss", k), Btn::Ghost, None, "Dismiss", true).clicked() {
+                        p.state = PState::Dismissed;
+                    }
+                });
+            }
+            PState::Applied { count, problems } => {
+                let s = if *count == 1 { "" } else { "s" };
+                header(ui, &crate::modern::keys(&format!("APPLIED {count} CHANGE{} · ⌘Z TO UNDO", s.to_uppercase())), t.success);
+                for line in p.lines.iter().zip(&p.keep).filter(|(_, k)| **k).map(|(l, _)| l) {
+                    text(ui, line, rg(13.0), t.ink2);
+                }
+                for pr in problems {
+                    text(ui, pr, rg(13.0), t.warn);
+                }
+            }
+            PState::Failed(problems) => {
+                header(ui, "NOTHING WAS CHANGED", t.danger);
+                for pr in problems {
+                    text(ui, pr, rg(13.0), t.ink2);
+                }
+            }
+            PState::Dismissed => header(ui, &format!("{n} PROPOSED CHANGE{} DISMISSED", if n == 1 { "" } else { "S" }), t.ink3),
+        }
+    });
+    apply
+}
+
+/// One entry in a model or effort menu.
+struct Choice {
+    value: String,
+    label: String,
+    tip: String,
+    /// Listed under "Older models".
+    older: bool,
+}
+
+/// The model menu: Claude Code's own setting first, then what it offers, older ones last.
+fn model_choices(models: &[ai::Model]) -> Vec<Choice> {
+    let mut out = vec![Choice { value: String::new(), label: "Default model".into(), tip: "Use the model set in Claude Code".into(), older: false }];
+    for m in models.iter().filter(|m| m.value != "default") {
+        let label = if m.display_name.is_empty() { m.value.clone() } else { m.display_name.clone() };
+        out.push(Choice { value: m.value.clone(), label, tip: m.description.clone(), older: m.overflow });
+    }
+    out
+}
+
+/// The effort menu for a model; empty when that model has no effort setting.
+fn effort_choices(models: &[ai::Model], model: &str) -> Vec<Choice> {
+    let Some(m) = ai::chosen_model(models, model) else { return Vec::new() };
+    if !m.supports_effort || m.supported_effort_levels.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once("")
+        .chain(m.supported_effort_levels.iter().map(String::as_str))
+        .map(|l| {
+            let (label, tip) = ai::effort_label(l);
+            Choice { value: l.to_string(), label, tip: tip.to_string(), older: false }
+        })
+        .collect()
+}
+
+/// One row of a choice menu: the name, a grey explanation under it, a check on the current one.
+fn choice_row(ui: &mut Ui, c: &Choice, cur: &str) -> bool {
+    let t = th();
+    let sel = c.value == cur;
+    let h = if c.tip.is_empty() { 30.0 } else { 42.0 };
+    let (r, row) = ui.allocate_exact_size(vec2(ui.available_width().max(250.0), h), Sense::click());
+    if sel || row.hovered() {
+        ui.painter().rect_filled(r, 6.0, if sel { t.accent_soft } else { t.hover });
+    }
+    ui.painter().text(pos2(r.left() + 10.0, r.top() + 7.0), Align2::LEFT_TOP, &c.label, md(13.5), if sel { t.accent_ink } else { t.ink });
+    if !c.tip.is_empty() {
+        ui.painter().text(pos2(r.left() + 10.0, r.top() + 24.0), Align2::LEFT_TOP, &c.tip, rg(12.0), t.ink3);
+    }
+    if sel {
+        icon(ui.painter(), Icon::Check, pos2(r.right() - 14.0, r.center().y), 13.0, t.accent_ink);
+    }
+    row.clicked()
+}
+
+/// A quiet button showing the current choice; clicking it opens a menu of the choices, each
+/// with a short explanation, older models in a submenu. Returns the newly picked value.
+fn choice_chip(ui: &mut Ui, id: &str, choices: &[Choice], cur: &str) -> Option<String> {
+    let t = th();
+    let label = choices.iter().find(|c| c.value == cur).or(choices.first()).map_or("", |c| c.label.as_str());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), md(12.5), Color32::PLACEHOLDER);
+    // Drawn 8 points left of its slot so the label lines up with the text box above.
+    let (slot, _) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 28.0), Sense::hover());
+    let rect = Rect::from_min_size(slot.min - vec2(8.0, 0.0), vec2(galley.size().x + 30.0, 28.0));
+    let resp = ui.interact(rect, Id::new(("choice_chip", id)), Sense::click());
+    let resp = resp.on_hover_text(choices.iter().find(|c| c.value == cur).map_or("", |c| c.tip.as_str()));
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&resp));
+    if open || resp.hovered() {
+        ui.painter().rect_filled(rect, 7.0, if open { t.accent_soft } else { t.hover });
+    }
+    let col = if open { t.accent_ink } else if resp.hovered() { t.ink } else { t.ink2 };
+    ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, col);
+    icon(ui.painter(), Icon::ChevronDown, pos2(rect.right() - 12.0, rect.center().y + 0.5), 11.0, col);
+    let mut picked = None;
+    Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(260.0);
+        for c in choices.iter().filter(|c| !c.older) {
+            if choice_row(ui, c, cur) {
+                picked = Some(c.value.clone());
+                ui.close();
+            }
+        }
+        if choices.iter().any(|c| c.older) {
+            ui.separator();
+            ui.menu_button(RichText::new("Older models").font(md(13.0)).color(t.ink2), |ui| {
+                ui.set_min_width(260.0);
+                for c in choices.iter().filter(|c| c.older) {
+                    if choice_row(ui, c, cur) {
+                        picked = Some(c.value.clone());
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
+    picked.filter(|v| v != cur)
+}

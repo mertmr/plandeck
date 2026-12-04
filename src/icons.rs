@@ -52,6 +52,10 @@ pub enum Icon {
     Today,
     Download,
     Sparkle,
+    /// A speech bubble: the Assistant.
+    Chat,
+    ArrowUp,
+    Stop,
     /// Half-filled circle: follow the system light/dark setting.
     Auto,
 }
@@ -320,6 +324,19 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             seg((0.0, -7.0), (0.0, 3.0));
             line(&[(-4.0, -1.0), (0.0, 3.0), (4.0, -1.0)]);
             line(&[(-7.0, 3.5), (-7.0, 7.0), (7.0, 7.0), (7.0, 3.5)]);
+        }
+        Icon::Chat => {
+            line(&[(-7.0, -6.0), (7.0, -6.0), (7.0, 3.5), (-1.0, 3.5), (-4.5, 7.0), (-4.5, 3.5), (-7.0, 3.5), (-7.0, -6.0)]);
+            for x in [-3.5, 0.0, 3.5] {
+                p.circle_filled(pt(x, -1.25), 0.95 * k, color);
+            }
+        }
+        Icon::ArrowUp => {
+            seg((0.0, 6.5), (0.0, -6.0));
+            line(&[(-5.0, -1.0), (0.0, -6.5), (5.0, -1.0)]);
+        }
+        Icon::Stop => {
+            p.rect_filled(rect(-4.5, -4.5, 4.5, 4.5), 1.5 * k, color);
         }
         Icon::Sparkle => {
             let pts = vec![pt(0.0, -7.5), pt(1.8, -1.8), pt(7.5, 0.0), pt(1.8, 1.8), pt(0.0, 7.5), pt(-1.8, 1.8), pt(-7.5, 0.0), pt(-1.8, -1.8)];
