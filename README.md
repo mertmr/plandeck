@@ -80,6 +80,20 @@ notarization key are secrets in the repository's `release` environment, which on
 | `APPLE_API_KEY_ID` | Its key ID |
 | `APPLE_API_ISSUER_ID` | Its issuer ID |
 
+### Microsoft Store
+
+The Store signs the Windows app, so Windows installs it without a SmartScreen warning. The Verify release
+workflow also builds the Store package (`.msix`) from the release's `PlanDeck.exe` with
+[`packaging/windows/make-msix.ps1`](packaging/windows/make-msix.ps1), installs it on Windows and runs the
+installed app. `mise run release` then downloads it to `dist/store/`, to upload in
+[Partner Center](https://partner.microsoft.com/dashboard) as a new submission. The package isn't attached to the
+GitHub release, because until the Store has signed it, Windows won't install it.
+
+[`packaging/windows/store.json`](packaging/windows/store.json) holds the app's Store identity, copied from
+Partner Center → PlanDeck → Product management → Product identity (`Package/Identity/Name`,
+`Package/Identity/Publisher` and `Package/Properties/PublisherDisplayName`). The icons come from
+[`packaging/icons/plandeck.svg`](packaging/icons/plandeck.svg); after changing it, run `mise run icons`.
+
 ## Credits
 
 See [CREDITS.md](CREDITS.md). PlanDeck isn't affiliated with or endorsed by Microsoft; Microsoft Project is a

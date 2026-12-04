@@ -44,9 +44,14 @@ Copy-Item "$here/Assets/*.png" "$layout/Assets"
 $pricfg = Join-Path ([IO.Path]::GetTempPath()) "plandeck-priconfig-$PID.xml"
 & $makepri createconfig /cf $pricfg /dq en-US /pv 10.0.0 /o | Out-Null
 if ($LASTEXITCODE) { throw "makepri createconfig failed" }
+# Keep every scale in the one resources.pri; split files are only read from app bundles.
+$cfg = [xml](Get-Content $pricfg -Raw)
+$cfg.SelectNodes('//packaging') | ForEach-Object { [void]$_.ParentNode.RemoveChild($_) }
+$cfg.Save($pricfg)
 & $makepri new /pr $layout /cf $pricfg /mn "$layout/AppxManifest.xml" /of "$layout/resources.pri" /o
 if ($LASTEXITCODE) { throw "makepri new failed" }
 Remove-Item $pricfg
+if (Get-ChildItem "$layout/resources.*.pri") { throw 'makepri split the resources into several files' }
 
 New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
 & $makeappx pack /d $layout /p $Out /o

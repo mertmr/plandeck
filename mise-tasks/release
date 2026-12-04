@@ -37,8 +37,15 @@ if [[ "${SKIP_VERIFY:-}" != 1 ]]; then
   if ! gh run watch "$run_id" --exit-status --interval 20; then
     die "the checks failed, so $tag stays a draft. See: $(gh run view "$run_id" --json url --jq .url)"
   fi
+  # The Microsoft Store package, built and tested on Windows by that run. It's uploaded to Partner Center
+  # by hand, not attached to the release: only the Store's signed copy installs with a double-click.
+  rm -rf dist/store
+  gh run download "$run_id" -n store-package -D dist/store
 fi
 
 gh release edit "$tag" --draft=false
 git fetch -q --tags origin
 echo "Published $(gh release view "$tag" --json url --jq .url)"
+if [[ -d dist/store ]]; then
+  echo "Microsoft Store package to upload in Partner Center: $(ls dist/store/*.msix)"
+fi
