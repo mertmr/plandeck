@@ -6,12 +6,65 @@ A fast desktop project planner for Windows, macOS and Linux that opens and saves
 
 ## Features
 
-- Opens `.mpp`, `.mpt`, `.mpx` and Project XML (MSPDI) files, and saves `.mpp` (Project 2010 format), `.mpt`, `.mpx`, Project XML, CSV and its own `.plandeck` format
-- Start from a template or an empty plan; Simple mode shows just the basics in everyday words, and auto save keeps your work
-- Grid, board, Gantt/timeline, tracking Gantt, task sheet, calendar, network diagram and resource sheet views
-- Scheduling with dependencies (FS/SS/FF/SF with lag), summary tasks, milestones, working time and holidays
-- Resources, costs, baselines and critical path
-- Command palette (Cmd/Ctrl+K), keyboard shortcuts, undo, light/dark theme that follows the system
+### Microsoft Project files
+
+- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx` and Project XML (MSPDI) files, and saves
+  `.mpp` (Project 2010 format, which every current version opens), `.mpt`, `.mpx`, Project XML, CSV and its own
+  `.plandeck` format
+- Saving back to a `.mpp` file keeps what PlanDeck doesn't show (views, tables, filters, reports, custom
+  fields, settings): the original file is updated, or rebuilt from it when the plan's structure changed. Each
+  saved `.mpp` file is read back and compared with the plan, and a save that would lose something is refused
+- Reads and writes the project calendar's holidays, currency, status date, hours per day, custom fields
+  (Text, Number) and notes, so dates match Microsoft Project's
+- Open a file by dropping it on the window; recent files are in the main menu
+
+### Easy to pick up
+
+- A welcome screen with ready-made plans (birthday party, moving house, school project, website launch), a
+  larger sample project, or an empty plan
+- **Simple mode**: fewer tools and everyday words ("Comes after" instead of "Predecessors"), with Microsoft
+  Project's terms one hover away
+- Type a task as a sentence: `Bake cake 2 days after Buy flour @Sam` becomes a 2-day task linked after
+  "Buy flour" and assigned to Sam. Plain names are left alone
+- Friendly dates ("tomorrow", "in 2 weeks"), with a calendar or quick lengths under the cell you're editing
+- **Why these dates?** Task details explain in plain words what decides a task's dates, like Microsoft
+  Project's Task Inspector
+- **Needs attention**: overdue tasks, missed deadlines, people with two tasks at once and links that go round
+  in a circle, each with a one-click fix ("Mark done", "Do B after A")
+- First-run tips, and a little celebration when tasks are done
+
+### Views
+
+- **Grid**: a clean task list with people, links and due dates (late in red, due soon in yellow); drag
+  columns to reorder them and show or hide any column, including custom fields
+- **Board**: cards in Not started / In progress / Completed; drag a card to change its progress
+- **Gantt** with a timeline strip, **Tracking Gantt** (against the baseline), **Task Sheet**, **Calendar**,
+  **Network Diagram** and **Resource Sheet**
+- In the Gantt chart, drag a bar to move a task, drag its end to change its length, and drag from one bar
+  to another to link them; zoom the timescale and jump to today
+- Search tasks by name, people or notes; hide completed tasks; project summary cards
+
+### Scheduling
+
+Dates are computed the way Microsoft Project computes them:
+
+- Links (finish-to-start, start-to-start, finish-to-finish, start-to-finish) with lag or lead, including
+  percentage and elapsed lags
+- Summary tasks and outlines, milestones, automatically and manually scheduled tasks
+- All eight constraint types, deadlines, priority, task types (fixed units, duration or work), effort-driven
+  scheduling, actual dates and % complete
+- Working-time calendars for the project, resources and tasks: work weeks, holidays and other exceptions
+  (Change Working Time), inherited from base calendars
+- Work and material resources with rates and availability; assignments with units and work; costs,
+  baselines and the critical path
+
+### Everyday use
+
+- Command palette (Cmd/Ctrl+K) to find any command or task, keyboard shortcuts that follow Microsoft Project
+  (F1 lists them), start typing on a row to rename it, undo and redo
+- Auto save after every change or every few minutes; an untitled plan with unsaved changes is kept and
+  offered again next time, so closing the window or a crash doesn't lose it
+- Light and dark themes that follow the system, adjustable text size
 - A single native app with no installer and no account; it goes online only to check GitHub for updates
 
 ## Download
