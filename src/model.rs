@@ -260,6 +260,24 @@ impl Project {
     }
 }
 
+/// Microsoft Project's name for a custom task field ("Text2", "Number6" ...), from the low 16
+/// bits of its field id (the full id is `0x0B40_0000 + id`).
+pub fn task_field_name(id: u16) -> Option<String> {
+    match id {
+        51 | 54 | 57 | 60 | 63 => Some(format!("Text{}", (id - 51) / 3 + 1)),
+        66..=70 => Some(format!("Text{}", id - 60)),
+        317..=336 => Some(format!("Text{}", id - 306)),
+        87..=91 => Some(format!("Number{}", id - 86)),
+        302..=316 => Some(format!("Number{}", id - 296)),
+        _ => None,
+    }
+}
+
+/// The field id (low 16 bits) for a custom task field name such as "Text2".
+pub fn task_field_id(name: &str) -> Option<u16> {
+    (0..400u16).find(|&id| task_field_name(id).is_some_and(|n| n.eq_ignore_ascii_case(name.trim())))
+}
+
 /// Number shown the way a custom number field is shown: up to two decimals.
 pub fn fmt_custom_number(v: f64) -> String {
     let s = format!("{:.2}", v);

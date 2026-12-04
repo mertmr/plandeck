@@ -9,7 +9,7 @@
 //! so the person can save in another format instead.
 
 use crate::model::*;
-use crate::mpp::{epoch, fixed_ranges, i32_at, parse_field_map, parse_props, u32_at, FIELD_MAP_RES, FIELD_MAP_TASK};
+use crate::mpp::{epoch, fixed_ranges, i32_at, min_to_tenths, minutes_per_day, parse_field_map, parse_props, u32_at, FIELD_MAP_RES, FIELD_MAP_TASK};
 use chrono::NaiveDateTime;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -258,6 +258,7 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
         let p = |s: &str| format!("/{}/{}", dir, s);
         let props = parse_props(&read_stream(&mut f, &p("Props"))?);
         let task_fm = FIELD_MAP_TASK.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0B40)).unwrap_or_default();
+        let mpd = minutes_per_day(&props);
         let _res_fm = FIELD_MAP_RES.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0C40)).unwrap_or_default();
         let off = |id: u16| task_fm.fixed.get(&id).and_then(|(blk, o)| if *blk == 0 { Some(*o) } else { None });
         let uid_off = off(F_UID).ok_or("This .mpp file has a layout that can't be updated.")?;
@@ -320,7 +321,7 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
                     let mut c = false;
                     // write only what changed, so values the file computed itself stay as they were
                     if dur_ch {
-                        let dur = (b.duration * 10).clamp(0, i32::MAX as i64) as i32;
+                        let dur = min_to_tenths(b.duration, mpd).clamp(0, i32::MAX as i64) as i32;
                         c |= put(&mut fdata, rec, F_DURATION, &dur.to_le_bytes());
                     }
                     if start_ch {

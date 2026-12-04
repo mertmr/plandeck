@@ -11,7 +11,7 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
     if bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
         return crate::mpp::read_mpp(path);
     }
-    let text = String::from_utf8_lossy(&bytes).to_string();
+    let text = decode_text(&bytes);
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with('{') {
         let mut p: Project = serde_json::from_str(trimmed).map_err(|e| format!("This project file is damaged: {e}"))?;
@@ -27,6 +27,21 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
         return Err("This .mpp file isn't in a format that can be read (it may be encrypted or damaged).".into());
     }
     Err("This file type isn't supported. Open .mpp, project .xml or .plandeck files.".into())
+}
+
+/// File text as UTF-8 or UTF-16 (Project XML can be saved either way).
+fn decode_text(b: &[u8]) -> String {
+    let utf16 = |big: bool, body: &[u8]| {
+        let units: Vec<u16> = body.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match b {
+        [0xFF, 0xFE, rest @ ..] => utf16(false, rest),
+        [0xFE, 0xFF, rest @ ..] => utf16(true, rest),
+        [b'<', 0, ..] => utf16(false, b),
+        [0, b'<', ..] => utf16(true, b),
+        _ => String::from_utf8_lossy(b).to_string(),
+    }
 }
 
 pub fn save_native(p: &Project, path: &Path) -> Result<(), String> {
@@ -87,5 +102,16 @@ mod tests {
         let body = |s: String| s.lines().skip(1).map(|l| l.to_string()).collect::<Vec<_>>();
         assert_eq!(body(dump(&p)), body(dump(&pa)));
         assert_eq!(body(dump(&p)), body(dump(&pb)));
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    #[test]
+    fn utf16_project_xml() {
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Project><Title>Ç</Title></Project>";
+        let mut b = vec![0xFF, 0xFE];
+        b.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(super::decode_text(&b), text);
     }
 }
