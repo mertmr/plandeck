@@ -377,6 +377,10 @@ impl Prefs {
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
+    // the browser build keeps its settings in the browser's storage
+    if cfg!(target_arch = "wasm32") {
+        return Some(PathBuf::from("/plandeck-data/settings.json"));
+    }
     let base = if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -470,11 +474,29 @@ pub struct PlanApp {
     pub assistant: crate::assistant::Assistant,
 }
 
+/// The browser build (no Assistant, no time machine: it can't run programs or keep files).
+pub const ON_WEB: bool = cfg!(target_arch = "wasm32");
+
+/// The browser's file chooser shows these.
+#[cfg(target_arch = "wasm32")]
+pub const PLAN_FILES: &str = ".mpp,.mpt,.mpx,.xml,.plandeck";
+
+/// The formats a project can be saved in, with their names in the save dialogs.
+pub const SAVE_FORMATS: [(&str, &str); 5] = [
+    ("Microsoft Project file (.mpp)", "mpp"),
+    ("PlanDeck project", crate::files::NATIVE_EXT),
+    ("Project XML (opens in desktop project apps)", "xml"),
+    ("Microsoft Project template (.mpt)", "mpt"),
+    ("MPX (Project 98 and earlier)", "mpx"),
+];
+
 pub const ZOOMS: [f32; 8] = [1.5, 3.0, 6.0, 10.0, 16.0, 24.0, 36.0, 56.0];
 
 impl PlanApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, shot: Option<PathBuf>) -> PlanApp {
         let ctx = &cc.egui_ctx;
+        #[cfg(target_arch = "wasm32")]
+        crate::storage::init(ctx);
         crate::modern::install_fonts(ctx);
         crate::theme::apply(ctx, false);
         let today = chrono::Local::now().date_naive();
@@ -554,7 +576,7 @@ impl PlanApp {
         if demo {
             app.sel = vec![6];
         }
-        app.prefs = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        app.prefs = prefs_path().and_then(|p| crate::storage::read(&p).ok()).and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
         // No update checks while taking screenshots.
         if app.shot.is_none() {
             app.updater = crate::update::Updater::start(ctx, !app.prefs.manual_updates, app.prefs.skip_version.clone());
@@ -628,6 +650,10 @@ impl PlanApp {
 
     /// Put a project file at the top of the recent files list.
     pub fn remember_recent(&mut self, path: &std::path::Path) {
+        // a browser can't open a file again by its name
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string();
         self.prefs.recent.retain(|x| *x != p);
         self.prefs.recent.insert(0, p);
@@ -652,10 +678,10 @@ impl PlanApp {
         }
         if let Some(p) = prefs_path() {
             if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                crate::storage::create_dir_all(dir);
             }
             if let Ok(t) = serde_json::to_string_pretty(&self.prefs) {
-                let _ = std::fs::write(p, t);
+                let _ = crate::storage::write(&p, t.as_bytes());
             }
         }
     }
@@ -970,16 +996,17 @@ impl PlanApp {
     /// carries over. Any other project is written as a new Project 2010 file.
     fn save_mpp(&mut self, path: PathBuf) -> bool {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        // Keep a copy of the original the first time it is overwritten.
+        // Keep a copy of the original the first time it is overwritten (in the browser, saving
+        // downloads a new file and the original stays as it was).
         let mut backup_note = String::new();
-        if path.exists() && self.mpp_base.as_ref().is_some_and(|(src, _)| *src == path) {
+        if cfg!(not(target_arch = "wasm32")) && path.exists() && self.mpp_base.as_ref().is_some_and(|(src, _)| *src == path) {
             let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let backup = path.with_file_name(format!("{stem} (backup).{ext}"));
             if !backup.exists() && std::fs::copy(&path, &backup).is_ok() {
                 backup_note = format!(" The original was kept as \"{}\".", backup.file_name().unwrap_or_default().to_string_lossy());
             }
         }
-        let base = self.mpp_base.clone().filter(|(src, _)| src.exists());
+        let base = self.mpp_base.clone().filter(|(src, _)| crate::storage::exists(src));
         let result = crate::files::save_mpp(&self.proj, &path, base.as_ref().map(|(src, b)| (src.as_path(), b)));
         match result {
             Ok(what) => {
@@ -1001,6 +1028,9 @@ impl PlanApp {
 
     /// Keep a copy of the plan just saved, for the time machine (in the background).
     fn keep_version(&self, path: &std::path::Path) {
+        if ON_WEB {
+            return;
+        }
         let (path, p) = (path.to_path_buf(), self.proj.clone());
         std::thread::spawn(move || {
             let _ = crate::history::record(&path, &p);
@@ -1015,8 +1045,8 @@ impl PlanApp {
         }
     }
 
-    pub fn save_as(&mut self) -> bool {
-        // Offer the format the project was opened in first.
+    /// The file name and format "Save as" offers first: the format the project was opened in.
+    pub fn save_as_default(&self) -> (String, &'static str) {
         let opened_ext = self.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let first = match opened_ext.as_str() {
             "mpp" => "mpp",
@@ -1027,14 +1057,14 @@ impl PlanApp {
             _ => crate::files::NATIVE_EXT,
         };
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| sanitize(&self.proj.name));
+        (stem, first)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_as(&mut self) -> bool {
+        let (stem, first) = self.save_as_default();
         let name = format!("{stem}.{first}");
-        let mut filters: Vec<(&str, &str)> = vec![
-            ("Microsoft Project file (.mpp)", "mpp"),
-            ("PlanDeck project", crate::files::NATIVE_EXT),
-            ("Project XML (opens in desktop project apps)", "xml"),
-            ("Microsoft Project template (.mpt)", "mpt"),
-            ("MPX (Project 98 and earlier)", "mpx"),
-        ];
+        let mut filters: Vec<(&str, &str)> = SAVE_FORMATS.to_vec();
         filters.sort_by_key(|f| f.1 != first);
         let mut dlg = rfd::FileDialog::new().set_title("Save Project As").set_file_name(&name);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
@@ -1051,23 +1081,38 @@ impl PlanApp {
         }
     }
 
+    /// In the browser, "Save as" asks for a name and a format in the app and downloads the file.
+    /// Returns false: the project is saved only once that question is answered.
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_as(&mut self) -> bool {
+        let (name, ext) = self.save_as_default();
+        self.dialog = Some(Dialog::SaveAs { name, ext });
+        false
+    }
+
     pub fn export(&mut self, xml: bool) {
         let ext = if xml { "xml" } else { "csv" };
         let name = format!("{}.{}", sanitize(&self.proj.name), ext);
-        if let Some(p) = rfd::FileDialog::new()
+        #[cfg(not(target_arch = "wasm32"))]
+        let Some(p) = rfd::FileDialog::new()
             .set_title(if xml { "Export as Project XML" } else { "Export task list as CSV" })
             .set_file_name(&name)
             .add_filter(if xml { "Project XML" } else { "CSV" }, &[ext])
             .save_file()
-        {
-            let r = if xml { crate::files::save_xml(&self.proj, &p) } else { crate::files::save_csv(&self.proj, &p) };
-            match r {
-                Ok(()) => self.status = format!("Exported {}", p.file_name().unwrap_or_default().to_string_lossy()),
-                Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't export".into(), text: e }),
-            }
+        else {
+            return;
+        };
+        // the browser downloads the file
+        #[cfg(target_arch = "wasm32")]
+        let p = PathBuf::from(&name);
+        let r = if xml { crate::files::save_xml(&self.proj, &p) } else { crate::files::save_csv(&self.proj, &p) };
+        match r {
+            Ok(()) => self.status = format!("Exported {}", p.file_name().unwrap_or_default().to_string_lossy()),
+            Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't export".into(), text: e }),
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn pick_open(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Open Project")
@@ -1081,6 +1126,12 @@ impl PlanApp {
         {
             self.open_path(p);
         }
+    }
+
+    /// The browser's file chooser; the chosen file opens on a later frame (see `open_picked`).
+    #[cfg(target_arch = "wasm32")]
+    fn pick_open(&mut self) {
+        crate::storage::pick_file(PLAN_FILES, "open");
     }
 
     /// Run `a` now, or ask to save first if there are unsaved changes.
@@ -1469,6 +1520,9 @@ impl PlanApp {
                 }
             }
             Action::SetView(v) => {
+                if ON_WEB && v == View::Assistant {
+                    return;
+                }
                 if self.simple() && !crate::modern::view_in_simple(v) {
                     self.status = format!("{} is one of the extra views – turn off Simple mode in the sidebar to see it.", crate::modern::view_title(v).0);
                     return;

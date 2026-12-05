@@ -3,6 +3,7 @@
 #   mise run test        run the tests
 #   mise run dist        build every platform into dist/ (macOS signed and notarized)
 #   mise run release     build everything and publish a GitHub release for the version in Cargo.toml
+#   mise run web         run the browser version at http://127.0.0.1:8080 (needs trunk)
 #   mise tasks           list all tasks
 
 [tools]
@@ -15,6 +16,14 @@ gh = "2.106.0"
 [tasks.test]
 description = "Run the tests"
 run = "cargo test --locked"
+
+[tasks.web]
+description = "Run the browser version locally (needs trunk and the wasm32-unknown-unknown target)"
+run = "trunk serve --open"
+
+[tasks."web:build"]
+description = "Build the browser version into target/web, as GitHub Pages serves it"
+run = "trunk build --release --locked --public-url /plandeck/"
 
 [tasks.dist]
 description = "Build every platform into dist/ and write SHA256SUMS.txt"

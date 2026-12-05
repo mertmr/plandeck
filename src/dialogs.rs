@@ -18,6 +18,9 @@ pub enum Dialog {
     Compare(crate::power::CompareState),
     Merge(crate::power::MergeState),
     Report(crate::power::ReportState),
+    /// "Save as" in the browser: a file name and a format, then the file downloads.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    SaveAs { name: String, ext: &'static str },
 }
 
 #[derive(Clone)]
@@ -730,6 +733,41 @@ impl PlanApp {
                     })
                 });
                 if r.inner || r.closed {
+                    keep = false;
+                }
+            }
+            Dialog::SaveAs { name, ext } => {
+                let mut go = false;
+                let r = dialog(ctx, "saveas", 520.0, "Save as", Some("The project downloads to your computer."), |ui| {
+                    body(ui, |ui| {
+                        field(ui, "File name", |ui| {
+                            let r = ui.add(input(name).desired_width(300.0));
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                go = true;
+                            }
+                        });
+                        field(ui, "Format", |ui| {
+                            let cur = crate::app::SAVE_FORMATS.iter().find(|f| f.1 == *ext).map(|f| f.0).unwrap_or_default();
+                            ComboBox::from_id_salt("saveasfmt").selected_text(cur).width(300.0).show_ui(ui, |ui| {
+                                for (label, e) in crate::app::SAVE_FORMATS {
+                                    ui.selectable_value(ext, e, label);
+                                }
+                            });
+                        });
+                    });
+                    footer(ui, |ui| {
+                        if btn(ui, "Download", Btn::Primary).clicked() {
+                            go = true;
+                        }
+                        btn(ui, "Cancel", Btn::Secondary).clicked()
+                    })
+                });
+                let stem = name.trim().trim_end_matches(&format!(".{ext}")).to_string();
+                if go && !stem.is_empty() {
+                    keep = false;
+                    let path = std::path::PathBuf::from("/opened").join(format!("{stem}.{ext}"));
+                    self.save_to(path);
+                } else if r.inner || r.closed {
                     keep = false;
                 }
             }

@@ -157,7 +157,8 @@ fn new_guid() -> Guid {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+    // (chrono rather than SystemTime, which the browser build doesn't have)
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let state = std::collections::hash_map::RandomState::new();
     let mut g = [0u8; 16];

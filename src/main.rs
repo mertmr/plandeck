@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The command-line tools in `main` (dumping, test saves) are desktop-only, so the browser build
+// leaves some helpers unused.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 mod ai;
 mod app;
@@ -26,15 +29,18 @@ mod report;
 mod grid;
 mod icons;
 mod shell;
+mod storage;
 mod templates;
 mod theme;
+// The browser build has nothing to update: it always runs the version the page serves.
+#[cfg_attr(target_arch = "wasm32", path = "update_web.rs")]
 mod update;
 mod views;
 mod xmlio;
 
-use std::path::PathBuf;
-
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
+    use std::path::PathBuf;
     let args: Vec<String> = std::env::args().collect();
     // Commands: `plandeck diff a.mpp b.mpp`, `plandeck mcp`, … (a file with that name opens instead)
     if let Some(cmd) = args.get(1) {
@@ -327,3 +333,23 @@ fn attach_console() {
 
 #[cfg(not(target_os = "windows"))]
 fn attach_console() {}
+
+/// The browser build: runs in the page's `<canvas id="plandeck">` (see index.html).
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast;
+    eframe::WebLogger::init(log::LevelFilter::Warn).ok();
+    wasm_bindgen_futures::spawn_local(async {
+        let document = web_sys::window().and_then(|w| w.document()).expect("no page");
+        let canvas = document.get_element_by_id("plandeck").expect("no canvas").unchecked_into::<web_sys::HtmlCanvasElement>();
+        let started = eframe::WebRunner::new()
+            .start(canvas, eframe::WebOptions::default(), Box::new(|cc| Ok(Box::new(app::PlanApp::new(cc, None, None)))))
+            .await;
+        if let Some(loading) = document.get_element_by_id("loading") {
+            match started {
+                Ok(()) => loading.remove(),
+                Err(e) => loading.set_inner_html(&format!("<p>PlanDeck couldn't start in this browser.</p><p><code>{e:?}</code></p>")),
+            }
+        }
+    });
+}
