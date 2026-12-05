@@ -4,7 +4,6 @@ version = "0.3.0"
 edition = "2021"
 
 [dependencies]
-eframe = "0.36"
 egui = "0.36"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,10 +30,13 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 # Native file dialogs; the browser build reads and writes files through the page instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = "0.17"
+eframe = "0.36"
 
 # The browser build (served on GitHub Pages): eframe's web runner and the browser APIs used for
 # opening and downloading files.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# Drawn with WebGL (glow), not wgpu: wgpu adds megabytes to the download for nothing a page needs.
+eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts", "links"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "BlobPropertyBag", "Url", "Storage", "EventTarget", "BeforeUnloadEvent", "Navigator", "PointerEvent"] }
@@ -43,3 +45,12 @@ log = "0.4"
 
 [profile.release]
 opt-level = 3
+
+# The browser build (trunk build --cargo-profile web): smaller over speed, since the page is
+# downloaded each time it changes.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

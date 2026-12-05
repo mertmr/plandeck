@@ -91,9 +91,9 @@ pub fn install_fonts(ctx: &Context) {
         f.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     };
     add(&mut f, "inter", crate::pdf::REGULAR_TTF);
-    add(&mut f, "inter-md", include_bytes!("../assets/fonts/Inter-Medium.ttf"));
+    add(&mut f, "inter-md", crate::pdf::MEDIUM_TTF);
     add(&mut f, "inter-sb", crate::pdf::BOLD_TTF);
-    add(&mut f, "inter-display", include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"));
+    add(&mut f, "inter-display", crate::pdf::DISPLAY_TTF);
     // egui's own fonts stay as fallbacks for symbols and emoji
     let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let fam = |first: &str| {

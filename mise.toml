@@ -23,7 +23,7 @@ run = "trunk serve --open"
 
 [tasks."web:build"]
 description = "Build the browser version into target/web, as GitHub Pages serves it"
-run = "trunk build --release --locked --public-url /plandeck/"
+run = "trunk build --release --cargo-profile web --locked --public-url /plandeck/"
 
 [tasks.dist]
 description = "Build every platform into dist/ and write SHA256SUMS.txt"

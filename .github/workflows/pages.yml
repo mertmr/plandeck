@@ -40,7 +40,7 @@ jobs:
           rm trunk.tar.gz
       - name: Build
         # Pages serves the site from /plandeck/, not from the root.
-        run: trunk build --release --locked --public-url /plandeck/
+        run: trunk build --release --cargo-profile web --locked --public-url /plandeck/
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'
         with:

@@ -13,9 +13,28 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 use ttf_parser::{Face, GlyphId};
 
+/// The app's fonts, picked by [`fonts!`]: in full on the desktop, and on the web cut down to the
+/// Latin, Greek and Cyrillic letters and the symbols in use (assets/fonts/web), which saves about
+/// a megabyte of download. Remake the web copies after updating a font with:
+/// `pyftsubset <font>.ttf --output-file=web/<font>.ttf --no-hinting --desubroutinize
+/// --layout-features='kern,liga,calt,tnum,case' --unicodes="U+0000-024F,U+0259,U+02B0-036F,
+/// U+0370-04FF,U+1E00-1EFF,U+2000-23FF,U+2460-27BF,U+FB00-FB06,U+FEFF,U+FFFD"`
+macro_rules! font {
+    ($name:literal) => {{
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes: &[u8] = include_bytes!(concat!("../assets/fonts/", $name));
+        #[cfg(target_arch = "wasm32")]
+        let bytes: &[u8] = include_bytes!(concat!("../assets/fonts/web/", $name));
+        bytes
+    }};
+}
+
 /// The fonts behind `Weight::Regular` and `Weight::Bold`.
-pub const REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
-pub const BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+pub const REGULAR_TTF: &[u8] = font!("Inter-Regular.ttf");
+pub const BOLD_TTF: &[u8] = font!("Inter-SemiBold.ttf");
+/// The other weights the interface uses.
+pub const MEDIUM_TTF: &[u8] = font!("Inter-Medium.ttf");
+pub const DISPLAY_TTF: &[u8] = font!("InterDisplay-SemiBold.ttf");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Weight {
