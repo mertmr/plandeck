@@ -1,0 +1,5 @@
+# The browser build of PlanDeck (served on GitHub Pages). `mise run web` serves it locally;
+# `mise run web:build` writes it to target/web. Release builds for desktops go to dist/.
+[build]
+target = "web/index.html"
+dist = "target/web"

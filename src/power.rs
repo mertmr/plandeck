@@ -87,7 +87,7 @@ fn start_forecast(p: &Project, spread: Spread, ctx: &Context) -> Job {
     let result = Arc::new(Mutex::new(None));
     let (d2, r2, ctx2) = (done.clone(), result.clone(), ctx.clone());
     let plan = p.clone();
-    std::thread::spawn(move || {
+    let work = move || {
         let f = forecast::run(&plan, runs, spread, |share| {
             d2.store((share * runs as f64) as usize, Ordering::Relaxed);
             ctx2.request_repaint();
@@ -97,7 +97,12 @@ fn start_forecast(p: &Project, spread: Spread, ctx: &Context) -> Job {
             *slot = Some(f);
         }
         ctx2.request_repaint();
-    });
+    };
+    // the browser build has no threads; there the forecast runs before the window opens
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(work);
+    #[cfg(target_arch = "wasm32")]
+    work();
     Job { done, runs, result }
 }
 
@@ -159,6 +164,10 @@ impl PlanApp {
     }
 
     pub fn open_compare(&mut self) {
+        // in the browser the file arrives on a later frame and goes to `compare_with`
+        #[cfg(target_arch = "wasm32")]
+        crate::storage::pick_file(crate::app::PLAN_FILES, "compare");
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = pick_plan("Compare with another file") {
             self.compare_with(path);
         }
@@ -188,6 +197,12 @@ impl PlanApp {
     }
 
     pub fn open_merge(&mut self, path: Option<PathBuf>) {
+        #[cfg(target_arch = "wasm32")]
+        let Some(path) = path else {
+            crate::storage::pick_file(crate::app::PLAN_FILES, "merge");
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let Some(path) = path.or_else(|| pick_plan("Merge changes from another copy")) else {
             return;
         };
@@ -795,20 +810,27 @@ impl PlanApp {
                 sanitize(&self.proj.name),
                 self.today.format("%Y-%m-%d")
             );
-            let mut dlg = rfd::FileDialog::new()
-                .set_title("Save the status report")
-                .set_file_name(&name)
-                .add_filter(if save_pdf { "PDF" } else { "Text" }, &[ext]);
-            if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-                dlg = dlg.set_directory(dir);
-            }
-            if let Some(p) = dlg.save_file() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let picked = {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Save the status report")
+                    .set_file_name(&name)
+                    .add_filter(if save_pdf { "PDF" } else { "Text" }, &[ext]);
+                if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg.save_file()
+            };
+            // the browser downloads it
+            #[cfg(target_arch = "wasm32")]
+            let picked = Some(PathBuf::from(&name));
+            if let Some(p) = picked {
                 let bytes = if save_pdf {
                     st.report.pdf()
                 } else {
                     st.report.text().into_bytes()
                 };
-                match std::fs::write(&p, bytes) {
+                match crate::storage::write(&p, &bytes) {
                     Ok(()) => {
                         self.status = format!(
                             "Saved {}",
@@ -827,6 +849,7 @@ impl PlanApp {
 // Pieces
 // ---------------------------------------------------------------------------------------
 
+#[cfg(not(target_arch = "wasm32"))]
 fn pick_plan(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title(title)

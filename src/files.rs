@@ -6,7 +6,7 @@ use std::path::Path;
 pub const NATIVE_EXT: &str = "plandeck";
 
 pub fn open_any(path: &Path) -> Result<Project, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
+    let bytes = crate::storage::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Project".into());
     if bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
         return crate::mpp::read_mpp(path);
@@ -49,7 +49,7 @@ fn decode_text(b: &[u8]) -> String {
 
 pub fn save_native(p: &Project, path: &Path) -> Result<(), String> {
     let s = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
-    std::fs::write(path, s).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write(path, s.as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// Save as .mpp (or a .mpt template, which is the same format). With `base` (the .mpp file the
@@ -62,13 +62,17 @@ pub fn save_mpp(
     path: &Path,
     base: Option<(&Path, &Project)>,
 ) -> Result<String, String> {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_else(|| "mpp".into());
     match base {
         Some((src, base)) if crate::mppwrite::unsupported_changes(base, p).is_empty() => {
-            crate::mppwrite::write_mpp(src, path, base, p).map(|(t, r)| match (t, r) {
+            crate::storage::read(src)
+                .map_err(|e| format!("Couldn't copy the original .mpp file: {e}"))
+                .and_then(|original| crate::mppwrite::write_mpp_bytes(original, base, p))
+                .and_then(|(b, t, r)| {
+                    crate::storage::write_replacing(path, &b)
+                        .map(|_| (t, r))
+                        .map_err(|e| format!("Couldn't save: {e}"))
+                })
+                .map(|(t, r)| match (t, r) {
                 (0, 0) => "no changes to write".to_string(),
                 (t, 0) => format!("{t} task{} updated", if t == 1 { "" } else { "s" }),
                 (t, r) => format!(
@@ -80,7 +84,7 @@ pub fn save_mpp(
         }
         _ => {
             use crate::mppbuild::{build_mpp, BuildError, Template};
-            let from_original = base.map(|(src, base)| match std::fs::read(src) {
+            let from_original = base.map(|(src, base)| match crate::storage::read(src) {
                 Ok(b) => build_mpp(Template::Original(&b, base), p),
                 Err(e) => Err(BuildError::Template(e.to_string())),
             });
@@ -101,13 +105,8 @@ pub fn save_mpp(
             };
             bytes
                 .and_then(|b| {
-                    let tmp = path.with_extension(format!("{ext}.saving"));
-                    std::fs::write(&tmp, &b)
-                        .and_then(|_| std::fs::rename(&tmp, path))
-                        .map_err(|e| {
-                            let _ = std::fs::remove_file(&tmp);
-                            format!("Couldn't save: {e}")
-                        })
+                    crate::storage::write_replacing(path, &b)
+                        .map_err(|e| format!("Couldn't save: {e}"))
                 })
                 .map(|_| note.to_string())
         }
@@ -135,17 +134,17 @@ pub fn save_any(
 }
 
 pub fn save_xml(p: &Project, path: &Path) -> Result<(), String> {
-    std::fs::write(path, crate::xmlio::write_mspdi(p)).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write(path, crate::xmlio::write_mspdi(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// MPX, the exchange format of Project 98 and earlier. It can't hold everything a project has
 /// (deadlines, task calendars, manual scheduling and material or cost resources are left out).
 pub fn save_mpx(p: &Project, path: &Path) -> Result<(), String> {
-    std::fs::write(path, crate::mpx::write_mpx_bytes(p)).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write(path, &crate::mpx::write_mpx_bytes(p)).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 pub fn save_csv(p: &Project, path: &Path) -> Result<(), String> {
-    std::fs::write(path, crate::xmlio::write_csv(p)).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write(path, crate::xmlio::write_csv(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// Text dump used for checking imports from the command line.

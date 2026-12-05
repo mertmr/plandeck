@@ -60,7 +60,7 @@ impl PlanApp {
             let views = [View::Grid, View::Board, View::Gantt, View::Tracking, View::TaskSheet, View::Calendar, View::Network, View::Resources, View::Assistant];
             let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
             for (k, v) in keys.iter().zip(views) {
-                if i.consume_key(cmd, *k) {
+                if i.consume_key(cmd, *k) && !(ON_WEB && v == View::Assistant) {
                     acts.push(Action::SetView(v));
                 }
             }
@@ -188,6 +188,8 @@ impl PlanApp {
         let t = format!("{}{} - PlanDeck", self.display_name(), if self.dirty { " •" } else { "" });
         if t != self.last_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(t.clone()));
+            #[cfg(target_arch = "wasm32")]
+            crate::storage::set_title(&t);
             self.last_title = t;
         }
     }
@@ -280,9 +282,28 @@ impl PlanApp {
     }
 
     fn handle_drops(&mut self, ctx: &Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
-        if let Some(p) = dropped.into_iter().next() {
-            self.actions.push(Action::OpenPath(p));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>());
+            if let Some(p) = dropped.into_iter().next() {
+                self.actions.push(Action::OpenPath(p));
+            }
+        }
+        // In the browser a dropped file (like one picked in "Open") has to be read first; it
+        // opens on a later frame.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(f) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.web_file().cloned())) {
+                crate::storage::read_picked(f, "open");
+            }
+            for (purpose, p) in crate::storage::take_picked() {
+                match purpose {
+                    "compare" => self.compare_with(p),
+                    "merge" => self.open_merge(Some(p)),
+                    _ => self.actions.push(Action::OpenPath(p)),
+                }
+            }
+            crate::storage::set_unsaved(self.dirty);
         }
     }
 }

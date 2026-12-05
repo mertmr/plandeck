@@ -1086,7 +1086,7 @@ impl PlanApp {
         }
         if let Some(rp) = recovery_path() {
             if let Some(dir) = rp.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                crate::storage::create_dir_all(dir);
             }
             let _ = crate::files::save_native(&self.proj, &rp);
         }
@@ -1104,7 +1104,7 @@ impl PlanApp {
                 return true;
             }
             self.write_recovery();
-            return recovery_path().is_some_and(|p| p.exists());
+            return recovery_path().is_some_and(|p| crate::storage::exists(&p));
         }
         if self.prefs.autosave {
             if let Some(p) = self.path.clone() {
@@ -1119,7 +1119,7 @@ impl PlanApp {
             return;
         }
         if let Some(rp) = recovery_path() {
-            let _ = std::fs::remove_file(rp);
+            crate::storage::remove(&rp);
         }
         self.recovery_name = None;
     }
@@ -1127,7 +1127,7 @@ impl PlanApp {
     /// The name of the plan in the recovery copy, if there is one.
     pub fn find_recovery() -> Option<String> {
         let rp = recovery_path()?;
-        if !rp.exists() {
+        if !crate::storage::exists(&rp) {
             return None;
         }
         crate::files::open_any(&rp).ok().filter(|p| !p.tasks.is_empty()).map(|p| p.name)

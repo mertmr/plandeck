@@ -10,7 +10,6 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cfb = "0.10"
-rfd = "0.17"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Checksums of update downloads.
 sha2 = "0.10"
@@ -26,8 +25,21 @@ winit = { version = "0.30", default-features = false }
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
-[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+[target.'cfg(not(any(target_os = "windows", target_os = "macos", target_arch = "wasm32")))'.dependencies]
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+
+# Native file dialogs; the browser build reads and writes files through the page instead.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.17"
+
+# The browser build (served on GitHub Pages): eframe's web runner and the browser APIs used for
+# opening and downloading files.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "BlobPropertyBag", "Url", "Storage", "EventTarget", "BeforeUnloadEvent", "Navigator"] }
+js-sys = "0.3"
+log = "0.4"
 
 [profile.release]
 opt-level = 3

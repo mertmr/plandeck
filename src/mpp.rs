@@ -341,7 +341,7 @@ impl Ole {
 }
 
 pub fn read_mpp(path: &Path) -> Result<Project, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
+    let bytes = crate::storage::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Project".into());
     read_mpp_bytes(bytes, &stem)
 }

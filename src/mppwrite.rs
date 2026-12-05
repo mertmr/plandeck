@@ -256,14 +256,14 @@ impl VarTable {
     }
 }
 
-fn read_stream(f: &mut cfb::CompoundFile<std::fs::File>, path: &str) -> Result<Vec<u8>, String> {
+fn read_stream<F: std::io::Read + std::io::Seek>(f: &mut cfb::CompoundFile<F>, path: &str) -> Result<Vec<u8>, String> {
     let mut s = f.open_stream(path).map_err(|e| format!("Couldn't read part of the .mpp file ({path}): {e}"))?;
     let mut v = vec![];
     s.read_to_end(&mut v).map_err(|e| e.to_string())?;
     Ok(v)
 }
 
-fn write_stream(f: &mut cfb::CompoundFile<std::fs::File>, path: &str, data: &[u8]) -> Result<(), String> {
+fn write_stream<F: std::io::Read + std::io::Write + std::io::Seek>(f: &mut cfb::CompoundFile<F>, path: &str, data: &[u8]) -> Result<(), String> {
     let mut s = f.create_stream(path).map_err(|e| format!("Couldn't write the .mpp file: {e}"))?;
     s.write_all(data).map_err(|e| format!("Couldn't write the .mpp file: {e}"))?;
     Ok(())
@@ -272,6 +272,20 @@ fn write_stream(f: &mut cfb::CompoundFile<std::fs::File>, path: &str, data: &[u8
 /// Write `cur` into a copy of the .mpp file `src` (opened as `base`) at `out`.
 /// Returns how many tasks and people were updated.
 pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Result<(usize, usize), String> {
+    let original = std::fs::read(src).map_err(|e| format!("Couldn't copy the original .mpp file: {e}"))?;
+    let (bytes, t, r) = write_mpp_bytes(original, base, cur)?;
+    // Write next to the target, then move it into place.
+    let tmp = out.with_extension("mpp.saving");
+    std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, out)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Couldn't save: {e}")
+    })?;
+    Ok((t, r))
+}
+
+/// Write `cur` into a copy of the .mpp file held in `src` (opened as `base`), in memory.
+/// Returns the new file and how many tasks and people were updated.
+pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(Vec<u8>, usize, usize), String> {
     let problems = unsupported_changes(base, cur);
     if !problems.is_empty() {
         return Err(format!(
@@ -279,11 +293,8 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
             problems.join("; ")
         ));
     }
-    // Work on a copy next to the target, then move it into place.
-    let tmp = out.with_extension("mpp.saving");
-    std::fs::copy(src, &tmp).map_err(|e| format!("Couldn't copy the original .mpp file: {e}"))?;
-    let result = (|| -> Result<(usize, usize), String> {
-        let mut f = cfb::open_rw(&tmp).map_err(|e| format!("The original .mpp file can't be updated ({e})."))?;
+    (|| -> Result<(Vec<u8>, usize, usize), String> {
+        let mut f = cfb::CompoundFile::open(std::io::Cursor::new(src)).map_err(|e| format!("The original .mpp file can't be updated ({e})."))?;
         let dir = f
             .read_root_storage()
             .find(|e| e.is_storage() && e.name().trim() == "114")
@@ -543,10 +554,10 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
             write_stream(&mut f, &p("TBkndRsc/VarMeta"), &rvar.meta_bytes())?;
         }
         f.flush().map_err(|e| format!("Couldn't write the .mpp file: {e}"))?;
-        drop(f);
+        let written = f.into_inner().into_inner();
 
         // ---- read it back to make sure the file is sound ----
-        let back = crate::mpp::read_mpp(&tmp).map_err(|e| format!("The updated file didn't read back correctly, so nothing was saved ({e})."))?;
+        let back = crate::mpp::read_mpp_bytes(written.clone(), "check").map_err(|e| format!("The updated file didn't read back correctly, so nothing was saved ({e})."))?;
         let mut diff: Vec<String> = vec![];
         if back.tasks.len() != cur.tasks.len() {
             diff.push(format!("{} tasks instead of {}", back.tasks.len(), cur.tasks.len()));
@@ -589,21 +600,8 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
         if !diff.is_empty() {
             return Err(format!("The updated file didn't read back the same as the plan ({}), so nothing was saved. Use \"Save as\" and pick Project XML instead.", diff.join("; ")));
         }
-        Ok((tasks_changed, res_changed))
-    })();
-    match result {
-        Ok(r) => {
-            std::fs::rename(&tmp, out).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("Couldn't save: {e}")
-            })?;
-            Ok(r)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+        Ok((written, tasks_changed, res_changed))
+    })()
 }
 
 

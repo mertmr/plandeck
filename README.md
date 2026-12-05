@@ -1,6 +1,7 @@
 # PlanDeck
 
 A fast desktop project planner for Windows, macOS and Linux that opens and saves Microsoft Project files.
+It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.io/plandeck/).
 
 ![PlanDeck showing a sample project in the grid view](docs/screenshot.png)
 
@@ -112,6 +113,16 @@ scoop install plandeck
 The Windows build isn't code-signed yet: if SmartScreen says "Windows protected your PC", click
 **More info → Run anyway**.
 
+### In your browser
+
+PlanDeck also runs in the browser, with nothing to install: **https://mertmr.github.io/plandeck/**
+
+It is the same app built for WebAssembly. Your files stay on your computer: **Open** reads a file into the
+page, and **Save** downloads the project (saving a `.mpp` you opened updates a copy of it, as on the desktop).
+Settings and the copy of an unsaved plan are kept in the browser. The browser asks before you close a page
+with unsaved changes. The desktop app is needed for the Assistant (it runs Claude Code on your computer), the
+time machine, auto save, recent files and the command line.
+
 ### Updates
 
 PlanDeck checks this page for a newer version a few seconds after it starts and every six hours. It downloads
@@ -134,6 +145,10 @@ cargo run --release              # start the app
 cargo run --release -- plan.mpp  # open a file
 mise run test                    # or: cargo test
 ```
+
+The browser version needs [trunk](https://trunkrs.dev) and the WebAssembly target
+(`rustup target add wasm32-unknown-unknown`). `mise run web` serves it locally; pushes to `main` publish it on
+GitHub Pages (`.github/workflows/pages.yml`).
 
 ## Releasing
 

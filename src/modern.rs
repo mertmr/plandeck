@@ -44,7 +44,7 @@ pub fn window_drag_area(ui: &Ui, rect: Rect, id: &str) {
 /// Shortcut labels are written the macOS way ("⇧⌘S"). On Windows and Linux they read
 /// "Ctrl+Shift+S": ⌘ (egui's COMMAND) and ⌃ are Ctrl there, ⌥ is Alt and ⇧ is Shift.
 pub fn keys(s: &str) -> String {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || crate::storage::on_mac() {
         s.to_string()
     } else {
         keys_for_pc(s)
@@ -715,7 +715,8 @@ impl PlanApp {
             }
         }
         let ai_dot = if self.assistant.busy() { Some(t.accent) } else { None };
-        if nav_item(ui, &mut y, "assistant", Icon::Chat, "Assistant", self.view == View::Assistant, None, ai_dot, "Assistant  (⌘9)") {
+        // the Assistant runs Claude Code on this computer, which a web page can't do
+        if !ON_WEB && nav_item(ui, &mut y, "assistant", Icon::Chat, "Assistant", self.view == View::Assistant, None, ai_dot, "Assistant  (⌘9)") {
             self.actions.push(Action::SetView(View::Assistant));
         }
         y += 10.0;
@@ -897,8 +898,11 @@ impl PlanApp {
         if let Some(ext) = self.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_uppercase()) {
             bx = pill(&p, pos2(pr.right() + 6.0, ty), &ext, md(10.5), t.chip, t.ink2).right();
         }
-        // AutoSave switch, like the one at the top of Microsoft Project's window
-        let title_end = {
+        // AutoSave switch, like the one at the top of Microsoft Project's window (not in the
+        // browser, where saving downloads a file)
+        let title_end = if cfg!(target_arch = "wasm32") {
+            bx
+        } else {
             let on = self.prefs.autosave && self.path.is_some();
             let g = p.layout_no_wrap("AutoSave".to_string(), md(11.5), t.ink2);
             let sr = Rect::from_min_size(pos2(bx + 12.0, ty - 12.0), vec2(g.size().x + 52.0, 24.0));
@@ -1577,7 +1581,9 @@ impl PlanApp {
                             heading(ui, "Insights");
                             item(ui, Some(Icon::Target), "Odds of finishing on time…", "", true, Action::ShowForecast);
                             item(ui, Some(Icon::Note), "Status report…", "", true, Action::StatusReport);
-                            item(ui, Some(Icon::Clock), "Time machine…", "", true, Action::ShowHistory);
+                            if !ON_WEB {
+                                item(ui, Some(Icon::Clock), "Time machine…", "", true, Action::ShowHistory);
+                            }
                             item(ui, Some(Icon::Layers), "Compare with another file…", "", true, Action::CompareFile);
                             item(ui, None, "Merge changes from another copy…", "", true, Action::MergeFile);
                             separator(ui);
@@ -1604,16 +1610,18 @@ impl PlanApp {
                             }
                             separator(ui);
                             check_item(ui, "Simple mode", &mut simple_on);
-                            separator(ui);
-                            heading(ui, "Auto save");
-                            let mut as_on = autosave != 0;
-                            check_item(ui, "Save automatically", &mut as_on);
-                            if as_on != (autosave != 0) {
-                                autosave_toggle = true;
-                            }
-                            for (secs, label) in [(1, "After every change"), (300, "Every 5 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")] {
-                                if menu_item(ui, Some(Icon::Clock), label, "", true, autosave == secs) {
-                                    autosave_pick = Some(secs);
+                            if !cfg!(target_arch = "wasm32") {
+                                separator(ui);
+                                heading(ui, "Auto save");
+                                let mut as_on = autosave != 0;
+                                check_item(ui, "Save automatically", &mut as_on);
+                                if as_on != (autosave != 0) {
+                                    autosave_toggle = true;
+                                }
+                                for (secs, label) in [(1, "After every change"), (300, "Every 5 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")] {
+                                    if menu_item(ui, Some(Icon::Clock), label, "", true, autosave == secs) {
+                                        autosave_pick = Some(secs);
+                                    }
                                 }
                             }
                             separator(ui);
@@ -1639,11 +1647,14 @@ impl PlanApp {
                                 }
                             }
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
-                            separator(ui);
-                            heading(ui, &format!("Updates  ·  version {}", crate::update::CURRENT));
-                            item(ui, Some(Icon::Download), "Check for updates", "", true, Action::CheckForUpdates);
-                            if crate::update::managed_by().is_none() {
-                                check_item(ui, "Install updates automatically", &mut auto_update);
+                            // the browser always runs the newest version
+                            if !cfg!(target_arch = "wasm32") {
+                                separator(ui);
+                                heading(ui, &format!("Updates  ·  version {}", crate::update::CURRENT));
+                                item(ui, Some(Icon::Download), "Check for updates", "", true, Action::CheckForUpdates);
+                                if crate::update::managed_by().is_none() {
+                                    check_item(ui, "Install updates automatically", &mut auto_update);
+                                }
                             }
                         }
                         Menu::Columns => {
@@ -1824,8 +1835,10 @@ impl PlanApp {
             add("Go to", &format!("{label} view"), &format!("⌘{}", k + 1), *ic, PalKind::Act(Action::SetView(*v)), 20);
         }
         add("Go to", "People view", "⌘8", Icon::People, PalKind::Act(Action::SetView(View::Resources)), 20);
-        add("Go to", "Assistant", "⌘9", Icon::Chat, PalKind::Act(Action::SetView(View::Assistant)), 20);
-        let acts: Vec<(&str, &str, Icon, Action)> = vec![
+        if !ON_WEB {
+            add("Go to", "Assistant", "⌘9", Icon::Chat, PalKind::Act(Action::SetView(View::Assistant)), 20);
+        }
+        let mut acts: Vec<(&str, &str, Icon, Action)> = vec![
             ("Odds of finishing on time (forecast)", "", Icon::Target, Action::ShowForecast),
             ("Status report (copy or PDF)", "", Icon::Note, Action::StatusReport),
             ("Time machine: earlier versions", "", Icon::Clock, Action::ShowHistory),
@@ -1880,6 +1893,9 @@ impl PlanApp {
             ("Select all tasks", "⌘A", Icon::Check, Action::SelectAll),
             ("Scroll to the selected task", "⌃⇧F5", Icon::Timeline, Action::ScrollToTask),
         ];
+        if ON_WEB {
+            acts.retain(|a| !matches!(a.3, Action::ShowHistory));
+        }
         for (label, key, ic, a) in acts {
             add("Actions", label, key, ic, PalKind::Act(a), 0);
         }
