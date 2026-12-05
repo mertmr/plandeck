@@ -15,6 +15,14 @@ pub const SIDEBAR_W: f32 = 236.0;
 /// Collapsed sidebar width; on macOS it also has to hold the three traffic-light buttons.
 pub const SIDEBAR_MIN: f32 = if cfg!(target_os = "macos") { 76.0 } else { 64.0 };
 pub const TOPBAR_H: f32 = 72.0;
+/// The top bar on a phone: one row of buttons with the title and a short meta line.
+pub const TOPBAR_H_COMPACT: f32 = 64.0;
+/// Narrower than this (a phone), the layout is compact: the sidebar becomes a drawer.
+pub const COMPACT_W: f32 = 700.0;
+/// Shorter than this (a phone on its side) the layout is compact too.
+pub const COMPACT_H: f32 = 500.0;
+/// The height the sidebar needs; a shorter drawer scrolls.
+const SIDEBAR_FULL_H: f32 = 640.0;
 pub const TOOLBAR_H: f32 = 52.0;
 pub const SUMMARY_H: f32 = 104.0;
 /// Space between the window edge and the content card.
@@ -548,8 +556,16 @@ pub fn view_title(v: View) -> (&'static str, Icon) {
 }
 
 impl PlanApp {
+    /// The sidebar shows only icons (never in the phone drawer, which has room for names).
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.prefs.sidebar_collapsed && !self.compact
+    }
+
     pub fn sidebar_width(&self) -> f32 {
-        if self.prefs.sidebar_collapsed {
+        if self.compact {
+            // a drawer over the page, not beside it
+            0.0
+        } else if self.sidebar_collapsed() {
             SIDEBAR_MIN
         } else {
             SIDEBAR_W
@@ -627,7 +643,7 @@ impl PlanApp {
         let p = ui.painter().clone();
         p.rect_filled(rect, 0.0, t.sidebar);
         p.line_segment([rect.right_top() + vec2(-0.5, 0.0), rect.right_bottom() + vec2(-0.5, 0.0)], Stroke::new(1.0, t.line));
-        let collapsed = self.prefs.sidebar_collapsed;
+        let collapsed = self.sidebar_collapsed();
         let pad = if collapsed { 12.0 } else { 14.0 };
         let (x0, x1) = (rect.left() + pad, rect.right() - pad);
         let top = rect.top() + TITLEBAR_INSET;
@@ -645,7 +661,8 @@ impl PlanApp {
             logo(&p, pos2(x0 + 15.0, by), 30.0);
             p.text(pos2(x0 + 40.0, by), Align2::LEFT_CENTER, "PlanDeck", display(17.0), t.ink);
             let cr = Rect::from_center_size(pos2(x1 - 14.0, by), vec2(28.0, 28.0));
-            if draw_button(ui, cr, Id::new("collapse"), Btn::Ghost, Some(Icon::Sidebar), "", true, false).on_hover_text(keys("Collapse the sidebar  (⌘\\)")).clicked() {
+            let (ic, tip) = if self.compact { (Icon::Close, "Close".to_string()) } else { (Icon::Sidebar, keys("Collapse the sidebar  (⌘\\)")) };
+            if draw_button(ui, cr, Id::new("collapse"), Btn::Ghost, Some(ic), "", true, false).on_hover_text(tip).clicked() {
                 self.actions.push(Action::ToggleSidebar);
             }
         }
@@ -839,8 +856,10 @@ impl PlanApp {
         }
         if !collapsed {
             // command palette hint
-            let key = p.layout_no_wrap(keys("⌘K"), md(12.5), t.ink2);
-            let go = p.layout_no_wrap("Go".into(), rg(12.5), t.ink3);
+            // on a phone there is no keyboard shortcut to show
+            let (key, go) = if self.compact { ("Search".to_string(), String::new()) } else { (keys("⌘K"), "Go".to_string()) };
+            let key = p.layout_no_wrap(key, md(12.5), t.ink2);
+            let go = p.layout_no_wrap(go, rg(12.5), t.ink3);
             let w = 8.0 + key.size().x + 8.0 + go.size().x + 10.0;
             let kr = Rect::from_min_max(pos2(x1 - w, foot + 13.0), pos2(x1, foot + 43.0));
             let resp = ui.interact(kr, Id::new("palette_hint"), Sense::click());
@@ -856,9 +875,94 @@ impl PlanApp {
         }
     }
 
+    /// On a phone the sidebar slides in over the page from the menu button.
+    pub fn drawer(&mut self, ctx: &Context) {
+        let t = th();
+        let screen = ctx.content_rect();
+        let w = SIDEBAR_W.min(screen.width() - 56.0);
+        let before = self.actions.len();
+        let mut close = false;
+        Area::new(Id::new("drawer")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (_, scrim) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(if t.dark { 150 } else { 80 }));
+            close = scrim.clicked();
+            let rect = Rect::from_min_size(screen.min, vec2(w, screen.height()));
+            shadow(ui.painter(), rect, 0.0, 24, 0);
+            let mut dui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("drawer_sidebar"));
+            dui.set_clip_rect(rect);
+            if rect.height() >= SIDEBAR_FULL_H {
+                self.sidebar(&mut dui);
+            } else {
+                // a phone on its side: the drawer scrolls
+                dui.painter().rect_filled(rect, 0.0, t.sidebar);
+                ScrollArea::vertical().id_salt("drawer_scroll").auto_shrink([false, false]).show(&mut dui, |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, SIDEBAR_FULL_H), Sense::hover());
+                    let mut sui = ui.new_child(UiBuilder::new().max_rect(r).id_salt("drawer_inner"));
+                    self.sidebar(&mut sui);
+                });
+            }
+        });
+        // going somewhere closes the drawer; switches (theme, simple mode) leave it open
+        let went = self.actions[before..].iter().any(|a| !matches!(a, Action::SetTheme(_) | Action::ToggleSimple | Action::ToggleSidebar));
+        if close || went || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.drawer_open = false;
+        }
+    }
+
+    /// The top bar on a phone: menu, title and the few buttons that matter most.
+    fn topbar_compact(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = th();
+        let p = ui.painter().clone();
+        let cy = rect.top() + 24.0;
+        let mr = Rect::from_center_size(pos2(rect.left() + 8.0 + 18.0, cy), vec2(36.0, 36.0));
+        if draw_button(ui, mr, Id::new("drawer_btn"), Btn::Ghost, Some(Icon::Menu), "", true, self.drawer_open).on_hover_text("Views, people and settings").clicked() {
+            self.actions.push(Action::ToggleSidebar);
+        }
+        let mut row = Row { l: rect.left(), r: rect.right() - 8.0, top: cy - 18.0, h: 36.0, font: BTN_FONT };
+        if row.right(ui, "more", Btn::Ghost, Some(Icon::Layers), "", true, matches!(self.menu, Some((Menu::Launcher, _)))).on_hover_text("File, export and project menu").clicked() {
+            let at = pos2(rect.right() - 8.0 - 230.0, rect.top() + 46.0);
+            self.toggle_menu(Menu::Launcher, at);
+        }
+        let save_kind = if self.dirty { Btn::Primary } else { Btn::Ghost };
+        if row.right(ui, "save", save_kind, Some(Icon::Save), "", true, false).on_hover_text("Save").clicked() {
+            self.actions.push(Action::Save);
+        }
+        if row.right(ui, "redo", Btn::Ghost, Some(Icon::Redo), "", !self.redo.is_empty(), false).on_hover_text("Redo").clicked() {
+            self.actions.push(Action::Redo);
+        }
+        if row.right(ui, "undo", Btn::Ghost, Some(Icon::Undo), "", !self.undo.is_empty(), false).on_hover_text("Undo").clicked() {
+            self.actions.push(Action::Undo);
+        }
+        let left = mr.right() + 8.0;
+        let limit = row.r - 6.0;
+        // title, with a dot while there are unsaved changes
+        let dot = if self.dirty { Some(t.warn) } else { None };
+        let room = (limit - left - if dot.is_some() { 14.0 } else { 0.0 }).max(20.0);
+        let g = trunc(&p, &self.proj.name, display(17.0), t.ink, room);
+        let tr = Rect::from_min_size(pos2(left, cy - 9.0 - g.size().y / 2.0), g.size());
+        let tresp = ui.interact(tr.expand(4.0), Id::new("title_click"), Sense::click());
+        p.galley(tr.min, g, if tresp.hovered() { t.accent_ink } else { t.ink });
+        if tresp.on_hover_text("Edit project details").clicked() {
+            self.actions.push(Action::ProjectInfo);
+        }
+        if let Some(c) = dot {
+            p.circle_filled(pos2(tr.right() + 9.0, tr.center().y), 3.5, c);
+        }
+        // dates and size
+        let leaves = self.proj.tasks.iter().filter(|t| !t.summary).count();
+        let dates = self.date_range_text();
+        let meta = format!("{dates}  ·  {} task{}", leaves, if leaves == 1 { "" } else { "s" });
+        let fits = p.layout_no_wrap(meta.clone(), rg(12.0), t.ink2).size().x <= limit - left;
+        let g = trunc(&p, if fits { &meta } else { &dates }, rg(12.0), t.ink2, limit - left);
+        p.galley(pos2(left, cy + 11.0 - g.size().y / 2.0), g, t.ink2);
+    }
+
     // ---- top bar ----
 
     pub fn topbar(&mut self, ui: &mut Ui, rect: Rect) {
+        if self.compact {
+            return self.topbar_compact(ui, rect);
+        }
         let t = th();
         let p = ui.painter().clone();
         window_drag_area(ui, rect, "topbar");
@@ -1102,10 +1206,53 @@ impl PlanApp {
     }
 
     pub fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
+        if !self.compact {
+            self.toolbar_row(ui, rect);
+            return;
+        }
+        // On a phone the buttons don't all fit: they keep their size and the bar scrolls
+        // sideways. It is laid out as wide as it needed last frame.
+        let need = self.toolbar_need.max(rect.width());
+        let mut bar = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("toolbar_bar"));
+        bar.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let out = ScrollArea::horizontal().id_salt("toolbar_scroll").auto_shrink([false, false]).scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut bar, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(need, rect.height()), Sense::hover());
+            self.toolbar_row(ui, r)
+        });
+        self.toolbar_need = need - out.inner;
+        // fade the edge that has more buttons behind it
+        let t = th();
+        let off = out.state.offset.x;
+        let p = ui.painter();
+        let fade = |x0: f32, x1: f32, from_left: bool| {
+            let n = 12;
+            for k in 0..n {
+                let a = k as f32 / n as f32;
+                let xa = x0 + (x1 - x0) * a;
+                let xb = x0 + (x1 - x0) * (a + 1.0 / n as f32);
+                let alpha = if from_left { 1.0 - a } else { a };
+                p.rect_filled(Rect::from_min_max(pos2(xa.min(xb), rect.top()), pos2(xa.max(xb), rect.bottom())), 0.0, t.bg.gamma_multiply(alpha));
+            }
+        };
+        if off > 1.0 {
+            fade(rect.left(), rect.left() + 28.0, true);
+        }
+        if off + rect.width() < need - 1.0 {
+            fade(rect.right() - 28.0, rect.right(), false);
+        }
+        if self.toolbar_need > rect.width() + 0.5 && (self.toolbar_need - need).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The toolbar's buttons laid out in `rect`. Returns the room left over between the
+    /// tools on the left and those on the right (negative when they overlap).
+    fn toolbar_row(&mut self, ui: &mut Ui, rect: Rect) -> f32 {
         let t = th();
         let p = ui.painter().clone();
-        let mut compact = rect.width() < 1380.0;
-        let very_compact = rect.width() < 900.0;
+        let phone = self.compact;
+        let mut compact = phone || rect.width() < 1380.0;
+        let very_compact = !phone && rect.width() < 900.0;
         let (title, ic) = view_title(self.view);
         let mut row = Row { l: rect.left() + PAD + 6.0, r: rect.right() - PAD - 4.0, top: rect.top() + 6.0, h: 40.0, font: TOOLBAR_FONT };
         // view name
@@ -1147,7 +1294,7 @@ impl PlanApp {
             if self.view != View::Board {
                 right_full += bw(Some(Icon::ChevronDown), "Expand") + bw(Some(Icon::ChevronRight), "Collapse") + bw(Some(Icon::Check), &self.done_toggle_label());
             }
-            compact = row.r - row.l - 8.0 - right_full < left_full;
+            compact = phone || row.r - row.l - 8.0 - right_full < left_full;
         } else if matches!(self.view, View::Gantt | View::Tracking) {
             let mut right_full = bw(Some(Icon::Fit), "All") + bw(None, "Months") + bw(None, "Weeks") + bw(None, "Days") + bw(None, "Today") + 22.0;
             if !self.simple() {
@@ -1276,8 +1423,8 @@ impl PlanApp {
         }
         // task tools on the left, named whenever the remaining space allows
         let avail = row.r - row.l - 8.0;
-        let compact = avail < left_full;
-        let very_compact = avail < 480.0;
+        let compact = phone || avail < left_full;
+        let very_compact = !phone && avail < 480.0;
         let lbl = |s: &'static str| if compact { "" } else { s };
         if task_view {
             if row.left(ui, "add", Btn::Soft, Some(Icon::Plus), if very_compact { "" } else { "Task" }, true, false).on_hover_text(keys("Insert a task  (⌘I)")).clicked() {
@@ -1315,6 +1462,7 @@ impl PlanApp {
                 self.actions.push(Action::Delete);
             }
         }
+        row.r - row.l
     }
 
     // ---- summary cards ----
@@ -2093,8 +2241,8 @@ impl PlanApp {
         };
         let bg = if t.dark { t.raised } else { t.ink };
         let fg = if t.dark { t.ink } else { t.surface };
-        let g = p.layout(self.toast_text.clone(), md(13.5), fg, 560.0);
         let undo_w = if self.toast_undo { 76.0 } else { 0.0 };
+        let g = p.layout(self.toast_text.clone(), md(13.5), fg, 560.0f32.min(screen.width() - 24.0 - 62.0 - undo_w));
         let size = g.size() + vec2(62.0 + undo_w, 24.0);
         let center_x = screen.center().x + self.sidebar_width() / 2.0;
         let r = Rect::from_center_size(pos2(center_x, screen.bottom() - 36.0 - size.y / 2.0 + rise), size);

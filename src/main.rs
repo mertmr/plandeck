@@ -30,6 +30,7 @@ mod grid;
 mod icons;
 mod shell;
 mod storage;
+mod touch;
 mod templates;
 mod theme;
 // The browser build has nothing to update: it always runs the version the page serves.
@@ -342,6 +343,7 @@ fn main() {
     wasm_bindgen_futures::spawn_local(async {
         let document = web_sys::window().and_then(|w| w.document()).expect("no page");
         let canvas = document.get_element_by_id("plandeck").expect("no canvas").unchecked_into::<web_sys::HtmlCanvasElement>();
+        touch::ignore_finger_pointer_events();
         let started = eframe::WebRunner::new()
             .start(canvas, eframe::WebOptions::default(), Box::new(|cc| Ok(Box::new(app::PlanApp::new(cc, None, None)))))
             .await;

@@ -115,7 +115,9 @@ impl PlanApp {
         let (table_rect, gantt_rect, split_rect) = if sheet_only {
             (Rect::from_min_max(area.min, pos2(area.right() - sb, area.bottom() - sb)), Rect::NOTHING, Rect::NOTHING)
         } else {
-            let tw = self.table_w.clamp(120.0, (area.width() - 160.0).max(120.0));
+            // on a phone the chart keeps most of the width
+            let most = if self.compact { area.width() * 0.42 } else { area.width() - 160.0 };
+            let tw = self.table_w.clamp(120.0, most.max(120.0));
             let t = Rect::from_min_max(area.min, pos2(area.left() + tw, area.bottom() - sb));
             let s = Rect::from_min_max(pos2(t.right(), area.top()), pos2(t.right() + 5.0, area.bottom()));
             let g = Rect::from_min_max(pos2(s.right(), area.top()), pos2(area.right() - sb, area.bottom() - sb));

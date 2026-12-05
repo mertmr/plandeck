@@ -272,7 +272,9 @@ impl PlanApp {
         // column geometry: number, check and name stay put; the rest scroll sideways
         let frozen_fixed = GCol::Num.width() + GCol::Check.width();
         let rest: f32 = cols.iter().filter(|c| !matches!(c, GCol::Num | GCol::Check | GCol::Name)).map(|c| c.width()).sum();
-        let name_w = (area.width() - frozen_fixed - rest).clamp(300.0, 460.0);
+        // on a phone the name column gives up room so the other columns can scroll into view
+        let min_name = if self.compact { (area.width() - frozen_fixed - 110.0).clamp(130.0, 300.0) } else { 300.0 };
+        let name_w = (area.width() - frozen_fixed - rest).clamp(min_name, 460.0);
         let frozen_right = area.left() + frozen_fixed + name_w;
         let scroll_view = (area.right() - frozen_right).max(50.0);
         let max_sx = (rest - scroll_view).max(0.0);
@@ -830,8 +832,10 @@ impl PlanApp {
         }
         let titles = ["Not started", "In progress", "Completed"];
         let gap = 16.0;
-        let col_w = ((full.width() - 32.0 - 2.0 * gap) / 3.0).clamp(250.0, 440.0);
-        let left = full.left() + 16.0;
+        // on a phone a column is nearly as wide as the screen and the board scrolls sideways
+        let col_w = if self.compact { (full.width() - 56.0).clamp(220.0, 320.0) } else { ((full.width() - 32.0 - 2.0 * gap) / 3.0).clamp(250.0, 440.0) };
+        let content_w = 32.0 + 3.0 * col_w + 2.0 * gap;
+        let left = full.left() + 16.0 - self.board_scroll_x;
         let top = full.top() + 14.0;
         let card_h = 112.0;
         let max_len = groups.iter().map(|g| g.len()).max().unwrap_or(0) as f32;
@@ -840,10 +844,13 @@ impl PlanApp {
         let ctx = ui.ctx().clone();
         if let Some(hp) = ctx.pointer_hover_pos() {
             if full.contains(hp) && self.dialog.is_none() && self.menu.is_none() && self.palette.is_none() {
-                self.board_scroll -= ctx.input(|i| i.smooth_scroll_delta.y);
+                let d = ctx.input(|i| i.smooth_scroll_delta);
+                self.board_scroll -= d.y;
+                self.board_scroll_x -= d.x;
             }
         }
         self.board_scroll = self.board_scroll.clamp(0.0, (content_h - view_h).max(0.0));
+        self.board_scroll_x = self.board_scroll_x.clamp(0.0, (content_w - full.width()).max(0.0));
         let parents = self.parent_names();
         let pointer = ctx.pointer_interact_pos();
         let released = ctx.input(|i| i.pointer.any_released());

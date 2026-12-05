@@ -2,7 +2,7 @@
 
 use crate::app::*;
 use crate::dialogs::Dialog;
-use crate::modern::{CARD_R, PAD, SUMMARY_H, TOOLBAR_H, TOPBAR_H};
+use crate::modern::{CARD_R, COMPACT_H, COMPACT_W, PAD, SUMMARY_H, TOOLBAR_H, TOPBAR_H, TOPBAR_H_COMPACT};
 use egui::*;
 
 impl PlanApp {
@@ -313,6 +313,16 @@ impl PlanApp {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for PlanApp {
+    /// In the browser, a finger drag on a view scrolls it (see touch.rs).
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
+        if ON_WEB {
+            let area = self.touch_area;
+            if self.touch.process(raw, |p| crate::touch::over_view(ctx, area, p)) {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.resolve_theme(&ctx);
@@ -336,27 +346,36 @@ impl eframe::App for PlanApp {
             ctx.set_zoom_factor(self.prefs.ui_scale.clamp(0.8, 1.6));
         }
         let welcome = self.show_welcome();
+        // a phone: the sidebar becomes a drawer and the margins get smaller
+        let screen = ctx.content_rect();
+        self.compact = screen.width() < COMPACT_W || screen.height() < COMPACT_H;
+        if !self.compact {
+            self.drawer_open = false;
+        }
+        let pad = if self.compact { 8.0 } else { PAD };
 
         let t = th();
-        Panel::left("sidebar")
-            .frame(Frame::NONE.fill(t.sidebar))
-            .exact_size(self.sidebar_width())
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.sidebar(ui));
+        if !self.compact {
+            Panel::left("sidebar")
+                .frame(Frame::NONE.fill(t.sidebar))
+                .exact_size(self.sidebar_width())
+                .resizable(false)
+                .show_separator_line(false)
+                .show(ui, |ui| self.sidebar(ui));
+        }
         CentralPanel::default().frame(Frame::NONE.fill(t.bg)).show(ui, |ui| {
             let full = ui.max_rect();
-            let top = Rect::from_min_size(full.min, vec2(full.width(), TOPBAR_H));
+            let top = Rect::from_min_size(full.min, vec2(full.width(), if self.compact { TOPBAR_H_COMPACT } else { TOPBAR_H }));
             self.topbar(ui, top);
             let tb = Rect::from_min_size(pos2(full.left(), top.bottom()), vec2(full.width(), TOOLBAR_H));
             self.toolbar(ui, tb);
             let mut y = tb.bottom() + 2.0;
-            if !welcome && matches!(self.view, View::Grid | View::Board) && !self.prefs.hide_summary && full.height() > 560.0 {
+            if !welcome && !self.compact && matches!(self.view, View::Grid | View::Board) && !self.prefs.hide_summary && full.height() > 560.0 {
                 let sr = Rect::from_min_max(pos2(full.left() + PAD, y), pos2(full.right() - PAD, y + SUMMARY_H));
                 self.summary_cards(ui, sr);
                 y = sr.bottom() + 14.0;
             }
-            let card = Rect::from_min_max(pos2(full.left() + PAD, y), pos2(full.right() - PAD, full.bottom() - PAD));
+            let card = Rect::from_min_max(pos2(full.left() + pad, y), pos2(full.right() - pad, full.bottom() - pad));
             let p = ui.painter().clone();
             crate::modern::shadow(&p, card, CARD_R, 10, 1);
             p.rect_filled(card, CARD_R, t.surface);
@@ -369,6 +388,7 @@ impl eframe::App for PlanApp {
                 p.line_segment([pos2(tr.left(), tr.bottom()), pos2(tr.right(), tr.bottom())], Stroke::new(1.0, t.line));
                 inner.min.y = tr.bottom() + 1.0;
             }
+            self.touch_area = inner;
             let mut cui = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("view"));
             cui.set_clip_rect(inner);
             match self.view {
@@ -386,6 +406,9 @@ impl eframe::App for PlanApp {
             crate::modern::mask_corners(&fg, card, CARD_R, t.bg);
             fg.rect_stroke(card, CARD_R, Stroke::new(1.0, t.line), StrokeKind::Inside);
         });
+        if self.compact && self.drawer_open {
+            self.drawer(&ctx);
+        }
         self.show_menu(&ctx);
         self.show_palette(&ctx);
         self.updater.set_config(!self.prefs.manual_updates, &self.prefs.skip_version);

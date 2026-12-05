@@ -435,6 +435,20 @@ pub struct PlanApp {
     pub grid_scroll_y: f32,
     pub grid_scroll_x: f32,
     pub board_scroll: f32,
+    /// How far the board is scrolled sideways (on a phone its columns don't all fit).
+    pub board_scroll_x: f32,
+    /// The screen is phone-sized: the sidebar becomes a drawer and the bars get smaller.
+    pub compact: bool,
+    /// The sidebar drawer is open (compact layout only).
+    pub drawer_open: bool,
+    /// How wide the toolbar's buttons were last frame, for scrolling it sideways when the
+    /// screen is narrower.
+    pub toolbar_need: f32,
+    /// How far the start screen is scrolled.
+    pub welcome_scroll: f32,
+    /// Where a finger drag scrolls the view instead of pressing on it (the view's card).
+    pub touch_area: Rect,
+    pub touch: crate::touch::TouchScroll,
     pub board_drag: Option<usize>,
     pub board_people: BoardPeople,
     pub col_drag: Option<crate::grid::GCol>,
@@ -548,6 +562,13 @@ impl PlanApp {
             grid_scroll_y: 0.0,
             grid_scroll_x: 0.0,
             board_scroll: 0.0,
+            board_scroll_x: 0.0,
+            compact: false,
+            drawer_open: false,
+            toolbar_need: 0.0,
+            welcome_scroll: 0.0,
+            touch_area: Rect::NOTHING,
+            touch: Default::default(),
             board_drag: None,
             board_people: BoardPeople::Everyone,
             col_drag: None,
@@ -1685,6 +1706,7 @@ impl PlanApp {
                 }
             }
             Action::ToggleTimelineStrip => self.show_timeline = !self.show_timeline,
+            Action::ToggleSidebar if self.compact => self.drawer_open = !self.drawer_open,
             Action::ToggleSidebar => {
                 self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
                 self.save_prefs();

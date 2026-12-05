@@ -54,6 +54,8 @@ pub enum Icon {
     Sparkle,
     /// A speech bubble: the Assistant.
     Chat,
+    /// Three lines: opens the sidebar on a phone.
+    Menu,
     ArrowUp,
     Stop,
     /// Half-filled circle: follow the system light/dark setting.
@@ -270,6 +272,11 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             p.add(Shape::line(pts, st));
             seg((0.0, -2.5), (0.0, 1.8));
             p.circle_filled(pt(0.0, 4.2), 0.95 * k, color);
+        }
+        Icon::Menu => {
+            for y in [-5.0, 0.0, 5.0] {
+                seg((-7.0, y), (7.0, y));
+            }
         }
         Icon::Sidebar => {
             rrect(p, rect(-7.0, -6.0, 7.0, 6.0), 2.0 * k, st);

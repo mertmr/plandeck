@@ -968,31 +968,58 @@ impl PlanApp {
         ui.allocate_rect(full, Sense::hover());
         let p = ui.painter_at(full);
         p.rect_filled(full, 0.0, t.surface);
-        let maxw = 860.0f32.min(full.width() - 48.0);
+        // a phone: one column, smaller type, and the page scrolls
+        let narrow = full.width() < 560.0;
+        let maxw = 860.0f32.min(full.width() - if narrow { 24.0 } else { 48.0 });
         let left = full.center().x - maxw / 2.0;
-        let mut y = full.top() + (full.height() * 0.07).clamp(24.0, 70.0);
+        if ui.rect_contains_pointer(full) && self.dialog.is_none() && self.menu.is_none() && self.palette.is_none() {
+            self.welcome_scroll -= ui.input(|i| i.smooth_scroll_delta.y);
+        }
+        self.welcome_scroll = self.welcome_scroll.max(0.0);
+        let top = full.top() + (full.height() * 0.07).clamp(if narrow { 16.0 } else { 24.0 }, 70.0) - self.welcome_scroll;
+        let mut y = top;
+        // centered text, wrapped to the page's width; returns its height
+        let centered = |text: &str, font: FontId, color: Color32, top: f32| -> f32 {
+            let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, maxw);
+            job.halign = Align::Center;
+            let g = p.layout_job(job);
+            let h = g.size().y;
+            p.galley(pos2(full.center().x, top), g, color);
+            h
+        };
 
         // pick up unsaved work from last time
         if let Some(name) = self.recovery_name.clone() {
-            let br = Rect::from_min_size(pos2(left, y), vec2(maxw, 58.0));
+            let text = format!("You have an unsaved plan from last time: \"{name}\"");
+            let (br, msg) = if narrow {
+                // the message on top, the buttons under it
+                let msg = p.layout(text, md(14.0), t.accent_ink, maxw - 64.0);
+                (Rect::from_min_size(pos2(left, y), vec2(maxw, msg.size().y + 76.0)), msg)
+            } else {
+                (Rect::from_min_size(pos2(left, y), vec2(maxw, 58.0)), trunc(&p, &text, md(14.0), t.accent_ink, maxw - 260.0))
+            };
             p.rect(br, 12.0, t.accent_soft, Stroke::new(1.0, mix(t.accent, t.surface, 0.5)), StrokeKind::Inside);
-            icon(&p, Icon::Undo, pos2(br.left() + 26.0, br.center().y), 17.0, t.accent);
-            let msg = trunc(&p, &format!("You have an unsaved plan from last time: \"{name}\""), md(14.0), t.accent_ink, maxw - 260.0);
-            put(&p, pos2(br.left() + 48.0, br.center().y), msg, t.accent_ink);
-            let cr = Rect::from_min_size(pos2(br.right() - 186.0, br.center().y - 17.0), vec2(124.0, 34.0));
+            let (cr, xr) = if narrow {
+                icon(&p, Icon::Undo, pos2(br.left() + 26.0, br.top() + 16.0 + 9.0), 17.0, t.accent);
+                p.galley(pos2(br.left() + 48.0, br.top() + 16.0), msg, t.accent_ink);
+                let by = br.bottom() - 14.0 - 34.0;
+                (Rect::from_min_size(pos2(br.right() - 14.0 - 124.0, by), vec2(124.0, 34.0)), Rect::from_min_size(pos2(br.right() - 14.0 - 124.0 - 8.0 - 34.0, by), vec2(34.0, 34.0)))
+            } else {
+                icon(&p, Icon::Undo, pos2(br.left() + 26.0, br.center().y), 17.0, t.accent);
+                put(&p, pos2(br.left() + 48.0, br.center().y), msg, t.accent_ink);
+                (Rect::from_min_size(pos2(br.right() - 186.0, br.center().y - 17.0), vec2(124.0, 34.0)), Rect::from_min_size(pos2(br.right() - 50.0, br.center().y - 17.0), vec2(34.0, 34.0)))
+            };
             if draw_button(ui, cr, Id::new("recover_go"), Btn::Primary, None, "Continue it", true, false).clicked() {
                 self.actions.push(Action::RestoreRecovery);
             }
-            let xr = Rect::from_min_size(pos2(br.right() - 50.0, br.center().y - 17.0), vec2(34.0, 34.0));
             if draw_button(ui, xr, Id::new("recover_x"), Btn::Ghost, Some(Icon::Close), "", true, false).on_hover_text("Throw it away").clicked() {
                 self.actions.push(Action::DiscardRecovery);
             }
-            y = br.bottom() + 26.0;
+            y = br.bottom() + if narrow { 20.0 } else { 26.0 };
         }
 
-        p.text(pos2(full.center().x, y + 18.0), Align2::CENTER_CENTER, "What do you want to plan?", display(30.0), t.ink);
-        p.text(pos2(full.center().x, y + 52.0), Align2::CENTER_CENTER, "Start from an example or from an empty plan. You can change everything later.", rg(15.0), t.ink2);
-        y += 88.0;
+        y += centered("What do you want to plan?", display(if narrow { 24.0 } else { 30.0 }), t.ink, y) + 8.0;
+        y += centered("Start from an example or from an empty plan. You can change everything later.", rg(if narrow { 14.0 } else { 15.0 }), t.ink2, y) + if narrow { 20.0 } else { 26.0 };
 
         // cards
         let mut cards: Vec<(String, Icon, String, String, Action)> = vec![("blank".into(), Icon::Plus, "Start from scratch".into(), "An empty plan. Type your first task and go.".into(), Action::StartBlank)];
@@ -1003,7 +1030,7 @@ impl PlanApp {
         let gap = 14.0;
         let cols = if maxw >= 760.0 { 3 } else if maxw >= 500.0 { 2 } else { 1 };
         let cw = (maxw - gap * (cols as f32 - 1.0)) / cols as f32;
-        let ch = 96.0;
+        let ch = if narrow { 84.0 } else { 96.0 };
         for (k, (id, ic, name, blurb, act)) in cards.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(left + (k % cols) as f32 * (cw + gap), y + (k / cols) as f32 * (ch + gap)), vec2(cw, ch));
             let resp = ui.interact(r, Id::new(("welcome_card", id.as_str())), Sense::click());
@@ -1046,9 +1073,6 @@ impl PlanApp {
                 let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let g = p.layout_no_wrap(name, md(13.5), t.accent_ink);
                 let r = Rect::from_center_size(pos2(full.center().x, y + 12.0), g.size() + vec2(16.0, 8.0));
-                if r.bottom() > full.bottom() - 6.0 {
-                    break;
-                }
                 let resp = ui.interact(r, Id::new(("welcome_recent", path.to_string_lossy().to_string())), Sense::click());
                 if resp.hovered() {
                     p.rect_filled(r, 6.0, t.hover);
@@ -1061,6 +1085,9 @@ impl PlanApp {
                 y += 28.0;
             }
         }
+        // how far the page can scroll
+        let content_h = y + 20.0 - top;
+        self.welcome_scroll = self.welcome_scroll.min((content_h - full.height()).max(0.0));
     }
 
     // ---- recovery ----

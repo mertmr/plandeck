@@ -320,11 +320,17 @@ pub(crate) struct Shown<R> {
     pub closed: bool,
 }
 
+/// The screen is phone-sized: dialogs fill its width and put labels above their controls.
+pub(crate) fn narrow(ctx: &Context) -> bool {
+    ctx.content_rect().width() < crate::modern::COMPACT_W
+}
+
 /// Show a dialog card `width` points wide (narrower on small windows).
 pub(crate) fn dialog<R>(ctx: &Context, id: &str, width: f32, title: &str, subtitle: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> Shown<R> {
     let t = th();
     let screen = ctx.content_rect();
-    let width = width.min(screen.width() - 48.0).max(280.0);
+    let margin = if narrow(ctx) { 16.0 } else { 48.0 };
+    let width = width.min(screen.width() - margin).max(280.0f32.min(screen.width() - margin));
     let mut x_clicked = false;
     let frame = Frame::NONE
         .fill(t.raised)
@@ -402,6 +408,18 @@ pub(crate) fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// A form row: a label in the label column, then the controls.
 fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    if narrow(ui.ctx()) {
+        // on a phone the label goes above the control, which gets the whole width
+        if !label.is_empty() {
+            ui.label(RichText::new(label).font(md(13.0)).color(th().ink2));
+            ui.add_space(-4.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            add(ui);
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (r, _) = ui.allocate_exact_size(vec2(LABEL_W, ROW_H), Sense::hover());
