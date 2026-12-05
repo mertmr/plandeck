@@ -94,7 +94,7 @@ pub fn install_fonts(ctx: &Context) {
     add(&mut f, "inter-md", crate::pdf::MEDIUM_TTF);
     add(&mut f, "inter-sb", crate::pdf::BOLD_TTF);
     add(&mut f, "inter-display", crate::pdf::DISPLAY_TTF);
-    // egui's own fonts stay as fallbacks for symbols and emoji
+    // egui's own fonts (desktop only) stay as fallbacks for symbols and emoji
     let rest = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let fam = |first: &str| {
         let mut v = vec![first.to_string()];
@@ -105,6 +105,12 @@ pub fn install_fonts(ctx: &Context) {
     f.families.insert(FontFamily::Name("medium".into()), fam("inter-md"));
     f.families.insert(FontFamily::Name("semibold".into()), fam("inter-sb"));
     f.families.insert(FontFamily::Name("display".into()), fam("inter-display"));
+    // The web build leaves egui's fonts out to keep the download small, so
+    // monospace text falls back to Inter there.
+    let mono = f.families.entry(FontFamily::Monospace).or_default();
+    if mono.is_empty() {
+        mono.push("inter".into());
+    }
     ctx.set_fonts(f);
 }
 
