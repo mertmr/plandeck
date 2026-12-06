@@ -1794,6 +1794,7 @@ impl PlanApp {
                             heading(ui, "File");
                             item(ui, Some(Icon::File), "New project", "⌘N", true, Action::New);
                             item(ui, Some(Icon::Folder), "Open…", "⌘O", true, Action::Open);
+                            item(ui, Some(Icon::File), "Open a task list from a spreadsheet…", "", true, Action::ImportCsv);
                             for path in &recent {
                                 let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                                 item(ui, None, &name, "", true, Action::OpenPath(path.clone()));
@@ -2301,6 +2302,7 @@ impl PlanApp {
             ("Save", "⌘S", Icon::Save, Action::Save),
             ("Save as…", "⇧⌘S", Icon::Save, Action::SaveAs),
             ("Open project…", "⌘O", Icon::Folder, Action::Open),
+            ("Open a task list from a spreadsheet (CSV)…", "", Icon::File, Action::ImportCsv),
             ("New project", "⌘N", Icon::File, Action::New),
             ("Export to Project XML…", "", Icon::Download, Action::ExportXml),
             ("Export to CSV…", "", Icon::Download, Action::ExportCsv),

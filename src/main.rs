@@ -9,6 +9,7 @@ mod assistant;
 mod calendar;
 mod chart;
 mod cli;
+mod csv;
 mod dialogs;
 mod diff;
 mod easy;

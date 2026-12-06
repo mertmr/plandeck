@@ -1060,8 +1060,8 @@ impl PlanApp {
         y += rows as f32 * (ch + gap) + 14.0;
 
         // open a file
-        let or = Rect::from_min_size(pos2(full.center().x - 110.0, y), vec2(220.0, 38.0));
-        if draw_button(ui, or, Id::new("welcome_open"), Btn::Outline, Some(Icon::Folder), "Open a project file…", true, false).on_hover_text("Microsoft Project (.mpp, .mpt, .xml, .mpx) or PlanDeck files").clicked() {
+        let or = Rect::from_min_size(pos2(full.center().x - 130.0, y), vec2(260.0, 38.0));
+        if draw_button(ui, or, Id::new("welcome_open"), Btn::Outline, Some(Icon::Folder), "Open a project or spreadsheet…", true, false).on_hover_text("Microsoft Project (.mpp, .mpt, .xml, .mpx), PlanDeck files, or a task list in a spreadsheet (.csv, .tsv)").clicked() {
             self.actions.push(Action::Open);
         }
         y = or.bottom() + 14.0;

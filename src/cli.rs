@@ -18,7 +18,8 @@ const HELP: &str = "PlanDeck command line
 
   plandeck info <file> [--json]                 What's in a plan: dates, progress, health
   plandeck tasks <file> [--json]                The task list
-  plandeck convert <in> <out>                   Save in another format (.mpp .xml .mpx .csv .ics .plandeck)
+  plandeck convert <in> <out>                   Save in another format (.mpp .xml .mpx .csv .ics .plandeck);
+                                                a .csv or .tsv spreadsheet is read as a task list
   plandeck diff <older> <newer> [--json]        What changed between two versions
   plandeck merge <base> <mine> <theirs> -o <out> [--theirs]
                                                 Merge two copies that started from <base>; where

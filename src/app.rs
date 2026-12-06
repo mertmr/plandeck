@@ -136,6 +136,8 @@ pub enum Export {
 pub enum Action {
     New,
     Open,
+    /// Open a spreadsheet (CSV/TSV) as a new plan.
+    ImportCsv,
     OpenPath(PathBuf),
     Save,
     SaveAs,
@@ -677,7 +679,7 @@ pub const ON_WEB: bool = cfg!(target_arch = "wasm32");
 
 /// The browser's file chooser shows these.
 #[cfg(target_arch = "wasm32")]
-pub const PLAN_FILES: &str = ".mpp,.mpt,.mpx,.xml,.plandeck";
+pub const PLAN_FILES: &str = ".mpp,.mpt,.mpx,.xml,.plandeck,.csv,.tsv";
 
 /// The formats a project can be saved in, with their names in the save dialogs.
 pub const SAVE_FORMATS: [(&str, &str); 5] = [
@@ -1086,6 +1088,8 @@ impl PlanApp {
                 let fname = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                 self.status = if template {
                     format!("New project from the template {fname} ({n} tasks)")
+                } else if ext == "csv" || ext == "tsv" {
+                    format!("Imported {fname} – {n} tasks. Save it as a project file to keep it.")
                 } else if src.is_empty() {
                     format!("Opened {fname} ({n} tasks)")
                 } else {
@@ -1267,12 +1271,13 @@ impl PlanApp {
     fn pick_open(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Open Project")
-            .add_filter("All project files", &["mpp", "mpt", "mpx", "xml", crate::files::NATIVE_EXT])
+            .add_filter("All supported files", &["mpp", "mpt", "mpx", "xml", crate::files::NATIVE_EXT, "csv", "tsv"])
             .add_filter("Microsoft Project (.mpp)", &["mpp"])
             .add_filter("Microsoft Project template (.mpt)", &["mpt"])
             .add_filter("MPX (.mpx)", &["mpx"])
             .add_filter("Project XML (.xml)", &["xml"])
             .add_filter("PlanDeck (.plandeck)", &[crate::files::NATIVE_EXT])
+            .add_filter("Spreadsheet (.csv, .tsv)", &["csv", "tsv"])
             .pick_file()
         {
             self.open_path(p);
@@ -1283,6 +1288,23 @@ impl PlanApp {
     #[cfg(target_arch = "wasm32")]
     fn pick_open(&mut self) {
         crate::storage::pick_file(PLAN_FILES, "open");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pick_import_csv(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Open a task list from a spreadsheet")
+            .add_filter("Spreadsheet (.csv, .tsv)", &["csv", "tsv"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            self.open_path(p);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn pick_import_csv(&mut self) {
+        crate::storage::pick_file(".csv,.tsv", "open");
     }
 
     /// Run `a` now, or ask to save first if there are unsaved changes.
@@ -1341,6 +1363,7 @@ impl PlanApp {
                 self.reset_view_for_project();
             }
             Action::Open => self.pick_open(),
+            Action::ImportCsv => self.pick_import_csv(),
             Action::OpenPath(p) => self.open_path(p),
             Action::Quit => {
                 self.allow_close = true;
@@ -1360,7 +1383,7 @@ impl PlanApp {
     pub fn apply(&mut self, a: Action, ctx: &Context) {
         let n = self.proj.tasks.len();
         match a {
-            Action::New | Action::Open | Action::OpenPath(_) | Action::LoadSample | Action::LoadTemplate(_) | Action::RestoreRecovery => self.guarded(a),
+            Action::New | Action::Open | Action::ImportCsv | Action::OpenPath(_) | Action::LoadSample | Action::LoadTemplate(_) | Action::RestoreRecovery => self.guarded(a),
             Action::DiscardRecovery => {
                 self.clear_recovery();
                 self.status = "Thrown away".into();

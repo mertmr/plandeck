@@ -9,9 +9,9 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
 
 ### Microsoft Project files
 
-- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx` and Project XML (MSPDI) files, and saves
-  `.mpp` (Project 2010 format, which every current version opens), `.mpt`, `.mpx`, Project XML, CSV and its own
-  `.plandeck` format
+- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx`, Project XML (MSPDI) and spreadsheet
+  task lists (`.csv`, `.tsv`), and saves `.mpp` (Project 2010 format, which every current version opens), `.mpt`,
+  `.mpx`, Project XML, CSV and its own `.plandeck` format
 - Exports tasks and milestones as a calendar (`.ics`) for Apple Calendar, Outlook, Google Calendar and other
   apps, with people, notes and deadlines; importing a newer copy updates its events instead of duplicating them
 - Saving back to a `.mpp` file keeps what PlanDeck doesn't show (views, tables, filters, reports, custom
@@ -29,6 +29,8 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
   Project's terms one hover away
 - Type a task as a sentence: `Bake cake 2 days after Buy flour @Sam` becomes a 2-day task linked after
   "Buy flour" and assigned to Sam. Plain names are left alone
+- Import a task list from Excel, Numbers or Google Sheets (`.csv` or `.tsv`): columns are matched by their
+  headings, indentation or WBS numbers make the outline, and columns PlanDeck doesn't know become custom fields
 - Friendly dates ("tomorrow", "in 2 weeks"), with a calendar or quick lengths under the cell you're editing
 - **Why these dates?** Task details explain in plain words what decides a task's dates, like Microsoft
   Project's Task Inspector

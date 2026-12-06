@@ -12,6 +12,10 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
         return crate::mpp::read_mpp(path);
     }
     let text = decode_text(&bytes);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext == "csv" || ext == "tsv" {
+        return crate::csv::read_csv(&text, &stem);
+    }
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with("MPX") {
         return crate::mpx::read_mpx_bytes(&bytes, &stem);
@@ -25,11 +29,10 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
     if trimmed.starts_with('<') {
         return crate::xmlio::read_mspdi(trimmed, &stem);
     }
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if ext == "mpp" || ext == "mpt" {
         return Err(format!("This .{ext} file isn't in a format that can be read (it may be encrypted or damaged)."));
     }
-    Err("This file type isn't supported. Open .mpp, .mpt, .mpx, project .xml or .plandeck files.".into())
+    Err("This file type isn't supported. Open .mpp, .mpt, .mpx, project .xml, .plandeck or spreadsheet (.csv, .tsv) files.".into())
 }
 
 /// File text as UTF-8 or UTF-16 (Project XML can be saved either way).
@@ -289,6 +292,21 @@ mod project_file_tests {
         let names = |p: &Project| p.tasks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&q), names(&p));
         assert_eq!(q.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>(), p.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn spreadsheets_open_as_task_lists() {
+        let path = tmp("tasks.csv");
+        std::fs::write(
+            &path,
+            "Task Name,Duration,Predecessors\nPlan,2 days,\nBuild,3 days,1\n",
+        )
+        .unwrap();
+        let p = open_any(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(p.source, "CSV spreadsheet");
+        assert_eq!(p.tasks.len(), 2);
+        assert_eq!(p.tasks[1].preds[0].pred, p.tasks[0].uid);
     }
 
     #[test]
