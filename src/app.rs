@@ -684,7 +684,7 @@ pub const ON_WEB: bool = cfg!(target_arch = "wasm32");
 
 /// The browser's file chooser shows these.
 #[cfg(target_arch = "wasm32")]
-pub const PLAN_FILES: &str = ".mpp,.mpt,.mpx,.xml,.plandeck";
+pub const PLAN_FILES: &str = ".mpp,.mpt,.mpx,.xml,.csv,.tsv,.plandeck";
 
 /// The formats a project can be saved in, with their names in the save dialogs.
 pub const SAVE_FORMATS: [(&str, &str); 5] = [
@@ -1278,11 +1278,12 @@ impl PlanApp {
     fn pick_open(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Open Project")
-            .add_filter("All project files", &["mpp", "mpt", "mpx", "xml", crate::files::NATIVE_EXT])
+            .add_filter("All project files", &["mpp", "mpt", "mpx", "xml", "csv", "tsv", crate::files::NATIVE_EXT])
             .add_filter("Microsoft Project (.mpp)", &["mpp"])
             .add_filter("Microsoft Project template (.mpt)", &["mpt"])
             .add_filter("MPX (.mpx)", &["mpx"])
             .add_filter("Project XML (.xml)", &["xml"])
+            .add_filter("Task list (.csv, .tsv)", &["csv", "tsv"])
             .add_filter("PlanDeck (.plandeck)", &[crate::files::NATIVE_EXT])
             .pick_file()
         {
