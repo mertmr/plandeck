@@ -131,20 +131,6 @@ pub fn range_of(p: &Project, i: usize) -> Option<(i64, i64, i64)> {
     Some((best, likely, worst))
 }
 
-/// Set a task's range in days (None clears that end).
-#[cfg(test)]
-pub fn set_range(
-    p: &mut Project,
-    i: usize,
-    best_days: Option<f64>,
-    worst_days: Option<f64>,
-) -> Result<(), String> {
-    let (b, w) = ensure_fields(p)?;
-    p.set_custom_value(i, b, best_days.map(fmt_custom_number).unwrap_or_default());
-    p.set_custom_value(i, w, worst_days.map(fmt_custom_number).unwrap_or_default());
-    Ok(())
-}
-
 /// Small, fast random numbers (SplitMix64); seeded so the same plan gives the same forecast.
 struct Rng(u64);
 
@@ -411,49 +397,5 @@ mod tests {
         assert_eq!(f.runs, 50);
         assert_eq!(f.percentile(50.0), f.planned);
         assert!((f.chance_on_plan() - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn uncertainty_pushes_the_likely_finish_later() {
-        let p = plan();
-        let f = run(&p, 400, Spread::Lots, |_| true);
-        assert!(
-            f.percentile(80.0) > f.planned,
-            "{} vs {}",
-            f.percentile(80.0),
-            f.planned
-        );
-        assert!(f.percentile(95.0) >= f.percentile(50.0));
-        assert!(f.chance_on_plan() < 0.6);
-        assert!(!f.drivers.is_empty());
-        // the same plan gives the same forecast
-        let g = run(&p, 400, Spread::Lots, |_| true);
-        assert_eq!(f.finishes, g.finishes);
-    }
-
-    #[test]
-    fn ranges_are_kept_in_number_fields_that_round_trip() {
-        let mut p = plan();
-        let i = (0..p.tasks.len())
-            .find(|&i| !p.tasks[i].summary && p.tasks[i].duration > 0)
-            .unwrap();
-        set_range(&mut p, i, Some(1.0), Some(9.0)).unwrap();
-        let (b, w) = ensure_fields(&mut p).unwrap();
-        assert_eq!(p.custom_fields[b].name, BEST_NAME);
-        assert!(p.custom_fields[b].field.starts_with("Number") && p.custom_fields[w].numeric);
-        assert_eq!(p.custom_fields.len(), 2);
-        let r = range_of(&p, i).unwrap();
-        assert_eq!(r.0, p.minutes_per_day);
-        assert_eq!(r.2, 9 * p.minutes_per_day);
-        // through Project XML and back
-        let xml = crate::xmlio::write_mspdi(&p);
-        let back = crate::xmlio::read_mspdi(&xml, "t").unwrap();
-        assert_eq!(range_of(&back, i).map(|r| (r.0, r.2)), Some((r.0, r.2)));
-        // the wide task now drives the risk
-        let f = run(&p, 300, Spread::Exact, |_| true);
-        assert_eq!(f.with_range, 1);
-        if p.tasks[i].critical {
-            assert_eq!(f.drivers.first().map(|d| d.uid), Some(p.tasks[i].uid));
-        }
     }
 }

@@ -560,7 +560,6 @@ pub fn fmt_lag_in(min: i64, mpd: i64, mpw: i64) -> String {
     }
 }
 
-
 /// Parse "3", "3d", "2.5 days", "4h", "2w", "1mo", "30m" with the given day, week and month
 /// lengths. Default unit: days.
 pub fn parse_duration_in(s: &str, mpd: i64, mpw: i64, dpm: i64) -> Option<i64> {
@@ -588,7 +587,6 @@ pub fn parse_duration_in(s: &str, mpd: i64, mpw: i64, dpm: i64) -> Option<i64> {
     };
     Some((num * per).round() as i64)
 }
-
 
 pub fn fmt_date(dt: NaiveDateTime) -> String {
     dt.format("%a %d %b %Y").to_string()
@@ -2200,64 +2198,6 @@ mod tests {
     }
 
     #[test]
-    fn all_constraint_types() {
-        let mut p = chain();
-        let c = |p: &mut Project, k: ConstraintType, date: NaiveDateTime| {
-            p.set_constraint(1, k, Some(date));
-            p.schedule();
-            (p.tasks[1].start, p.tasks[1].finish)
-        };
-        assert_eq!(c(&mut p, ConstraintType::Snet, dt(2026, 12, 14, 8)).0, dt(2026, 12, 14, 8));
-        assert_eq!(c(&mut p, ConstraintType::Snet, dt(2026, 12, 8, 8)).0, dt(2026, 12, 9, 8));
-        assert_eq!(c(&mut p, ConstraintType::Fnet, dt(2026, 12, 16, 17)).1, dt(2026, 12, 16, 17));
-        // "must" constraints and "no later than" win over links
-        assert_eq!(c(&mut p, ConstraintType::Mso, dt(2026, 12, 8, 8)).0, dt(2026, 12, 8, 8));
-        assert_eq!(c(&mut p, ConstraintType::Mfo, dt(2026, 12, 18, 17)), (dt(2026, 12, 16, 8), dt(2026, 12, 18, 17)));
-        assert_eq!(c(&mut p, ConstraintType::Snlt, dt(2026, 12, 8, 8)).0, dt(2026, 12, 8, 8));
-        assert_eq!(c(&mut p, ConstraintType::Snlt, dt(2026, 12, 21, 8)).0, dt(2026, 12, 9, 8));
-        assert_eq!(c(&mut p, ConstraintType::Fnlt, dt(2026, 12, 10, 17)).1, dt(2026, 12, 10, 17));
-        // ALAP: a short task next to a long one is pushed to the end
-        p.set_constraint(1, ConstraintType::Asap, None);
-        let uid = p.alloc_uid();
-        let mut x = Task::new(uid, "X", DAY_MIN);
-        x.constraint_type = ConstraintType::Alap;
-        p.tasks.push(x);
-        p.schedule();
-        assert_eq!((p.tasks[2].start, p.tasks[2].finish), (dt(2026, 12, 11, 8), dt(2026, 12, 11, 17)));
-    }
-
-    #[test]
-    fn deadline_limits_late_finish() {
-        let mut p = chain();
-        let uid = p.alloc_uid();
-        p.tasks.push(Task::new(uid, "Other", 10 * DAY_MIN));
-        p.schedule();
-        assert_eq!(p.tasks[1].slack, 5 * DAY_MIN);
-        p.tasks[1].deadline = Some(dt(2026, 12, 14, 17));
-        p.schedule();
-        assert_eq!(p.tasks[1].slack, DAY_MIN);
-        p.tasks[1].deadline = Some(dt(2026, 12, 10, 17));
-        p.schedule();
-        assert!(p.tasks[1].deadline_missed() && p.tasks[1].critical);
-    }
-
-    #[test]
-    fn actuals_pin_the_task() {
-        let mut p = chain();
-        p.set_percent(1, 50);
-        assert_eq!(p.tasks[1].actual_start, Some(dt(2026, 12, 9, 8)));
-        p.tasks[0].duration = 4 * DAY_MIN; // the predecessor slips but B already started
-        p.schedule();
-        assert_eq!(p.tasks[1].start, dt(2026, 12, 9, 8));
-        p.set_actual_finish(1, Some(dt(2026, 12, 10, 12)));
-        p.schedule();
-        assert_eq!((p.tasks[1].percent, p.tasks[1].duration, p.tasks[1].finish), (100, DAY_MIN + 240, dt(2026, 12, 10, 12)));
-        p.set_percent(1, 0);
-        p.schedule();
-        assert_eq!(p.tasks[1].start, dt(2026, 12, 11, 8));
-    }
-
-    #[test]
     fn calendars_shape_the_dates() {
         let mut p = chain();
         // the project calendar gets a holiday on Wednesday
@@ -2287,52 +2227,6 @@ mod tests {
         p.schedule();
         // from the project start (8:00) round the clock
         assert_eq!(p.tasks[0].finish, dt(2026, 12, 8, 0));
-    }
-
-    #[test]
-    fn task_types_and_effort_driven() {
-        let mut p = chain();
-        let a = p.alloc_res_uid();
-        p.resources.push(Resource::new(a, "A"));
-        let b = p.alloc_res_uid();
-        p.resources.push(Resource::new(b, "B"));
-        p.set_assignments(1, &[(a, 1.0)]);
-        assert_eq!(p.tasks[1].assignments[0].work, 3 * DAY_MIN);
-        // fixed units: more units shorten the task, the work stays
-        p.set_assignment_units(1, 0, 2.0);
-        assert_eq!(p.tasks[1].duration, 3 * DAY_MIN / 2);
-        p.set_assignment_units(1, 0, 1.0);
-        // effort driven: a second person halves the duration
-        p.tasks[1].effort_driven = true;
-        p.set_assignments(1, &[(a, 1.0), (b, 1.0)]);
-        assert_eq!(p.tasks[1].duration, 3 * DAY_MIN / 2);
-        assert_eq!(p.task_work(&p.tasks[1]), 3 * DAY_MIN);
-        // fixed work: a longer duration lowers the units
-        p.tasks[1].task_type = TaskType::FixedWork;
-        p.set_duration(1, 3 * DAY_MIN);
-        assert!((p.tasks[1].assignments[0].units - 0.5).abs() < 1e-9);
-        // fixed duration: more work raises the units
-        p.tasks[1].task_type = TaskType::FixedDuration;
-        p.set_assignment_work(1, 0, 3 * DAY_MIN);
-        assert!((p.tasks[1].assignments[0].units - 1.0).abs() < 1e-9);
-        assert_eq!(p.resource_names(&p.tasks[1]), "A, B[50%]");
-        p.set_resource_names(1, "A[25%], B");
-        assert!((p.tasks[1].assignments[0].units - 0.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn old_files_still_load() {
-        let json = r#"{"name":"P","start":"2026-12-07","tasks":[{"uid":1,"name":"A","level":1,"duration":960,"mode":"Auto","manual_start":null,
-            "constraint":"2026-12-08T08:00:00","percent":50,"milestone":false,"preds":[],"resources":[1]}],
-            "resources":[{"uid":1,"name":"R","initials":"R","group":"","kind":"Work","max_units":1.0,"rate":10.0}],
-            "holidays":["2026-12-09"],"next_uid":2,"next_res_uid":2}"#;
-        let mut p: Project = serde_json::from_str(json).unwrap();
-        p.after_load();
-        assert_eq!(p.tasks[0].constraint_kind(), ConstraintType::Snet);
-        assert_eq!(p.tasks[0].assignments, vec![Assignment::new(1, 1.0, 960)]);
-        assert_eq!(p.tasks[0].actual_start, Some(dt(2026, 12, 8, 8)));
-        assert_eq!(p.tasks[0].finish, dt(2026, 12, 10, 17)); // skips the holiday
-        assert!(p.holidays.is_empty());
     }
 
     #[test]

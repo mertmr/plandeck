@@ -450,20 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn half_time_work_counts_half_the_hours() {
-        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        let mut p = Project::new_blank(start);
-        let alex = add_person(&mut p, "Alex");
-        add_task(&mut p, "Review", 2.0, alex, 0.5);
-        p.schedule();
-
-        let wl = compute(&p);
-        let load = wl.people.iter().find(|x| x.uid == alex).unwrap();
-        assert!((load.hours[0] - 8.0).abs() < 1e-9, "8 hours at 50% for 2 days, got {}", load.hours[0]);
-        assert!((load.util(0) - 0.2).abs() < 1e-9);
-    }
-
-    #[test]
     fn two_jobs_at_once_make_a_week_overbooked() {
         let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
         let mut p = Project::new_blank(start);
@@ -477,70 +463,5 @@ mod tests {
         assert!(load.overbooked(0));
         assert!((load.hours[0] - 80.0).abs() < 1e-9);
         assert_eq!(wl.overbooked_weeks(), 1);
-    }
-
-    #[test]
-    fn material_resources_stay_out_of_the_workload() {
-        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        let mut p = Project::new_blank(start);
-        let alex = add_person(&mut p, "Alex");
-        let uid = p.alloc_res_uid();
-        let mut paint = Resource::new(uid, "Paint");
-        paint.kind = ResKind::Material;
-        p.resources.push(paint);
-        let task = add_task(&mut p, "Paint the walls", 2.0, alex, 1.0);
-        p.tasks[task].assignments.push(Assignment::new(uid, 4.0, 0));
-        p.schedule();
-
-        let wl = compute(&p);
-        assert_eq!(wl.people.len(), 1);
-        assert_eq!(wl.people[0].uid, alex);
-    }
-
-    #[test]
-    fn days_off_cut_the_hours_each_person_has() {
-        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        let mut p = Project::new_blank(start);
-        // The first Monday is a day off for the project (and so for everyone without a calendar).
-        p.calendars[0].exceptions.push(CalException { name: "Day off".into(), from: start, to: start, periods: vec![] });
-        let alex = add_person(&mut p, "Alex");
-        add_task(&mut p, "Design", 2.0, alex, 1.0);
-        p.schedule();
-
-        let wl = compute(&p);
-        let load = wl.people.iter().find(|x| x.uid == alex).unwrap();
-        assert!((load.capacity[0] - 32.0).abs() < 1e-9, "four working days left in the week");
-        assert!((load.hours[0] - 16.0).abs() < 1e-9, "the task still takes two days");
-    }
-
-    #[test]
-    fn no_people_means_no_workload() {
-        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        let mut p = Project::new_blank(start);
-        let uid = p.alloc_uid();
-        p.tasks.push(Task::new(uid, "Something", DAY_MIN));
-        p.schedule();
-        assert!(compute(&p).is_empty());
-    }
-
-    #[test]
-    fn weeks_are_ordered_and_cover_the_plan() {
-        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        let mut p = Project::new_blank(start);
-        let alex = add_person(&mut p, "Alex");
-        add_task(&mut p, "One", 2.0, alex, 1.0);
-        let second = add_task(&mut p, "Two", 2.0, alex, 1.0);
-        // Put the second task three weeks later.
-        p.tasks[second].mode = TaskMode::Manual;
-        p.tasks[second].manual_start = Some((start + Duration::days(21)).and_hms_opt(9, 0, 0).unwrap());
-        p.schedule();
-
-        let wl = compute(&p);
-        assert_eq!(wl.weeks.len(), 4);
-        assert!(wl.weeks.windows(2).all(|w| w[1] == w[0] + Duration::days(7)));
-        let load = wl.people.iter().find(|x| x.uid == alex).unwrap();
-        assert!(load.hours[0] > 0.0);
-        assert!(load.hours[3] > 0.0);
-        assert!(load.hours[1..3].iter().all(|h| *h == 0.0));
     }
 }

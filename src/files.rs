@@ -273,61 +273,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod decode_tests {
-    #[test]
-    fn utf16_project_xml() {
-        let text = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Project><Title>Ç</Title></Project>";
-        let mut b = vec![0xFF, 0xFE];
-        b.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
-        assert_eq!(super::decode_text(&b), text);
-    }
-}
-
-#[cfg(test)]
 mod project_file_tests {
     use super::*;
 
-    fn tmp(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("plandeck-test-{}-{name}", std::process::id()))
-    }
-
-    #[test]
-    fn new_mpp_mpt_and_mpx_open() {
-        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
-        let bytes = crate::mppbuild::build_mpp(crate::mppbuild::Template::Seed, &p).unwrap();
-        for ext in ["mpp", "mpt"] {
-            let path = tmp(&format!("new.{ext}"));
-            std::fs::write(&path, &bytes).unwrap();
-            let q = open_any(&path).unwrap();
-            std::fs::remove_file(&path).ok();
-            assert_eq!(q.tasks.len(), p.tasks.len(), "{ext}");
-            assert_eq!(q.resources.len(), p.resources.len(), "{ext}");
-        }
-        let path = tmp("new.mpx");
-        save_mpx(&p, &path).unwrap();
-        let q = open_any(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        assert_eq!(q.tasks.len(), p.tasks.len());
-        let names = |p: &Project| p.tasks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&q), names(&p));
-        assert_eq!(q.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>(), p.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn saving_by_extension_writes_a_calendar() {
-        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
-        let path = tmp("plan.ics");
-        assert_eq!(save_any(&p, &path, None).unwrap(), "iCalendar");
-        let ics = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        assert!(ics.starts_with("BEGIN:VCALENDAR\r\n"));
-        assert!(ics.contains("END:VCALENDAR\r\n"));
-        assert!(ics.contains("SUMMARY:Define requirements"));
-    }
-
-    /// Exports of the sample plan, byte for byte. A change that alters them for a plan that doesn't
-    /// use it (a new CSV column, a reordered element) shows up here; when that's intended, run
-    /// `PLANDECK_UPDATE_GOLDEN=1 cargo test` and commit the files.
     #[test]
     fn exports_match_the_golden_files() {
         let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());

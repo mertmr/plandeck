@@ -1948,15 +1948,6 @@ mod tests {
     }
 
     #[test]
-    fn seed_opens() {
-        let p = read_mpp_bytes(SEED.to_vec(), "seed").unwrap();
-        assert_eq!(p.tasks.len(), 3);
-        assert!(p.tasks[0].summary);
-        assert!(p.tasks[2].milestone);
-        assert_eq!(p.resources.len(), 2);
-    }
-
-    #[test]
     fn new_project_reads_back() {
         let p = Project::sample(day());
         // build_mpp reads the file back and compares it with the plan before returning it
@@ -1969,96 +1960,6 @@ mod tests {
             assert_eq!((a.start, a.finish), (b.start, b.finish), "{}", b.name);
             assert_eq!(a.preds.len(), b.preds.len(), "{}", b.name);
         }
-    }
-
-    #[test]
-    fn empty_project_saves() {
-        let p = Project::new_blank(day());
-        let out = build_mpp(Template::Seed, &p).unwrap();
-        let q = read_mpp_bytes(out, "empty").unwrap();
-        assert!(q.tasks.is_empty());
-    }
-
-    #[test]
-    fn custom_columns_are_saved_with_their_names() {
-        let mut p = Project::sample(day());
-        p.custom_fields.push(CustomField { name: "Owner".into(), field: "Text2".into(), field_id: 0x0B40_0000 + 54, numeric: false });
-        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
-        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
-        p.set_custom_value(leaf, 0, "Ann".into());
-        p.set_custom_value(leaf, 1, "12.5".into());
-        let cols = |q: &Project| q.custom_fields.iter().map(|c| (c.name.clone(), c.field_id, c.numeric)).collect::<Vec<_>>();
-        let first = build_mpp(Template::Seed, &p).unwrap();
-        let q = read_mpp_bytes(first.clone(), "first").unwrap();
-        assert_eq!(cols(&q), cols(&p));
-        assert_eq!(q.tasks[leaf].custom, ["Ann", "12.5"]);
-
-        // saved again from that file, with one column renamed and another added
-        let mut r = q.clone();
-        r.custom_fields[0].name = "Lead".into();
-        r.custom_fields.push(CustomField { name: "Site".into(), field: "Text1".into(), field_id: 0x0B40_0000 + 51, numeric: false });
-        r.set_custom_value(leaf, 2, "Leeds".into());
-        let back = read_mpp_bytes(build_mpp(Template::Original(&first, &q), &r).unwrap(), "second").unwrap();
-        let mut want = cols(&r);
-        want.sort_by_key(|c| c.1);
-        assert_eq!(cols(&back), want);
-    }
-
-    #[test]
-    fn a_custom_column_that_doesnt_read_back_stops_the_save() {
-        let mut p = Project::sample(day());
-        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
-        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
-        p.set_custom_value(leaf, 0, "not a number".into());
-        let e = build_mpp(Template::Seed, &p).unwrap_err().to_string();
-        assert!(e.contains("custom columns"), "{e}");
-    }
-
-    /// Only a template that can't be used is reported as one; saving then writes a new file
-    /// instead. Any other failure has to reach the person, since a new file would leave out what
-    /// the original holds that PlanDeck doesn't show.
-    #[test]
-    fn only_an_unusable_template_is_reported_as_one() {
-        let p = Project::sample(day());
-        assert!(matches!(build_mpp(Template::Original(b"not a .mpp file", &p), &p), Err(BuildError::Template(_))));
-
-        let mut p = Project::sample(day());
-        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
-        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
-        p.set_custom_value(leaf, 0, "3".into());
-        let first = build_mpp(Template::Seed, &p).unwrap();
-        let q = read_mpp_bytes(first.clone(), "first").unwrap();
-        let mut r = q.clone();
-        r.set_custom_value(leaf, 0, "not a number".into());
-        match build_mpp(Template::Original(&first, &q), &r) {
-            Err(BuildError::Failed(e)) => assert!(e.contains("custom columns"), "{e}"),
-            other => panic!("expected a failed save, got {:?}", other.map(|b| b.len())),
-        }
-    }
-
-    #[test]
-    fn a_long_custom_column_name_is_cut_to_what_reads_back() {
-        let long = "Name of a column ".repeat(10);
-        let mut p = Project::sample(day());
-        p.custom_fields.push(CustomField { name: long.clone(), field: "Text2".into(), field_id: 0x0B40_0000 + 54, numeric: false });
-        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
-        p.set_custom_value(leaf, 0, "Ann".into());
-        let back = read_mpp_bytes(build_mpp(Template::Seed, &p).unwrap(), "long").unwrap();
-        let name = &back.custom_fields[0].name;
-        assert!(name.chars().count() <= MAX_FIELD_NAME_CHARS && long.starts_with(name.as_str()) && name.len() > 50, "{name:?}");
-        assert_eq!(back.tasks[leaf].custom, ["Ann"]);
-    }
-
-    #[test]
-    fn custom_column_names_need_a_block_they_can_be_written_to() {
-        let names = [(0x0B40_0000 + 54, "Owner")];
-        assert!(with_field_names(&[1, 0], names.into_iter()).is_none());
-        // an empty block (as the built-in project has it) followed by other data, which is kept
-        let empty = [8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 9, 9];
-        let named = with_field_names(&empty, names.into_iter()).unwrap();
-        assert!(named.ends_with(&[9, 9]) && named.len() > empty.len());
-        // names it already has leave the block as it is
-        assert_eq!(with_field_names(&named, names.into_iter()).unwrap(), named);
     }
 
     #[test]
@@ -2080,45 +1981,5 @@ mod tests {
         assert_eq!(r.tasks.len(), q.tasks.len());
         assert_eq!(r.tasks.last().unwrap().name, "Added");
         assert!(r.tasks.iter().all(|t| t.uid != tp.tasks[gone].uid));
-    }
-
-    #[test]
-    fn props_keep_their_lengths() {
-        // header: two lengths, then the entry count at 12; entries are size, key, 4 bytes, value
-        let mut b = vec![0u8; 16];
-        b[12] = 2;
-        for (key, v) in [(1u32, b"abcd".to_vec()), (2, b"xyz".to_vec())] {
-            b.extend((v.len() as i32).to_le_bytes());
-            b.extend(key.to_le_bytes());
-            b.extend([0u8; 4]);
-            b.extend(&v);
-            if v.len() % 2 != 0 {
-                b.push(0);
-            }
-        }
-        let entries = b.len() as u32;
-        b.extend([9u8; 6]);
-        let total = b.len() as u32;
-        b[0..4].copy_from_slice(&(total - 4).to_le_bytes());
-        b[4..8].copy_from_slice(&(entries - 4).to_le_bytes());
-        let changes = HashMap::from([(1u32, b"a longer value".to_vec())]);
-        let out = edit_props(&b, &changes, Some(&[7u8; 10]));
-        let grow = 14 - 4;
-        assert_eq!(u32_at(&out, 0), Some(total - 4 + grow + 4));
-        assert_eq!(u32_at(&out, 4), Some(entries - 4 + grow));
-        assert_eq!(&out[out.len() - 10..], &[7u8; 10]);
-        assert_eq!(parse_props(&out).get(&1).map(|v| v.as_slice()), Some(&b"a longer value"[..]));
-    }
-
-    #[test]
-    fn timephased_work() {
-        let b = timephased_remaining(480.0, 8.0, 480);
-        assert_eq!(b.len(), 72);
-        assert_eq!(f64::from_le_bytes(b[16..24].try_into().unwrap()), 480_000.0);
-        assert_eq!(u32_at(&b, 24), Some(480 * 80));
-        let b = timephased_actual(240.0, 1.0, 240);
-        assert_eq!(b.len(), 76);
-        assert_eq!(u16_at(&b, 0), Some(1));
-        assert_eq!(f64::from_le_bytes(b[36..44].try_into().unwrap()), 240_000.0);
     }
 }

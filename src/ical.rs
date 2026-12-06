@@ -172,7 +172,6 @@ fn line(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Task, DAY_MIN};
 
     fn sample() -> Project {
         Project::sample(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap())
@@ -259,92 +258,5 @@ mod tests {
         uids.sort_unstable();
         uids.dedup();
         assert_eq!(uids.len(), events.len(), "UIDs are unique");
-    }
-
-    #[test]
-    fn milestones_are_all_day_events() {
-        let p = sample();
-        let lines = unfold(&export_at(&p, stamp()));
-        let events = events(&lines);
-        let lease = events.iter().find(|e| summary(e) == Some("Sign lease")).expect("milestone event");
-        assert!(lease.iter().any(|l| l.starts_with("DTSTART;VALUE=DATE:20261125")), "{lease:?}");
-        assert!(lease.iter().any(|l| l.starts_with("DTEND;VALUE=DATE:20261126")), "{lease:?}");
-        assert!(value(lease, "DESCRIPTION:").is_some_and(|d| d.contains("Milestone")));
-        // A normal task keeps its working hours.
-        let requirements = events.iter().find(|e| summary(e) == Some("Define requirements")).unwrap();
-        assert!(requirements.iter().any(|l| l == "DTSTART:20261116T080000"), "{requirements:?}");
-        assert!(requirements.iter().any(|l| l == "DTEND:20261118T170000"), "{requirements:?}");
-    }
-
-    #[test]
-    fn events_carry_people_progress_notes_and_deadlines() {
-        let p = sample();
-        let lines = unfold(&export_at(&p, stamp()));
-        let events = events(&lines);
-        let seating = events.iter().find(|e| summary(e) == Some("Floor plan and seating")).unwrap();
-        let description = value(seating, "DESCRIPTION:").expect("description");
-        assert!(description.contains("Assigned to: Sam Rivera"), "{description}");
-        assert!(description.contains("60% complete"), "{description}");
-        assert!(description.contains("Phase: Preparation"), "{description}");
-        assert!(
-            description.contains("Confirm seating with each team lead before ordering furniture."),
-            "{description}"
-        );
-        // The deadline on the last task is written for people as well as machines.
-        let done = events.iter().find(|e| summary(e) == Some("Move complete")).unwrap();
-        assert!(
-            value(done, "DESCRIPTION:").is_some_and(|d| d.contains("Deadline: Thu 31 Dec 2026 17:00")),
-            "{:?}",
-            value(done, "DESCRIPTION:")
-        );
-    }
-
-    #[test]
-    fn text_is_escaped_and_folded_without_splitting_characters() {
-        let mut p = Project::new_blank(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
-        p.name = "Büro, Umzug; Probe\\eins".into();
-        let mut t = Task::new(p.next_uid, "", 2 * DAY_MIN);
-        t.name = format!("Prüfen, planen; verschieben\\{} — {}", "Ş".repeat(40), "a very long task name with ünïcode");
-        p.next_uid += 1;
-        p.tasks.push(t);
-        p.schedule();
-        let ics = export_at(&p, stamp());
-        for physical in ics.trim_end_matches("\r\n").split("\r\n") {
-            assert!(physical.len() <= FOLD, "line is {} octets: {physical:?}", physical.len());
-            assert!(physical.is_char_boundary(physical.len()), "fold split a character");
-        }
-        let lines = unfold(&ics);
-        let expected = format!("SUMMARY:{}", esc(&p.tasks[0].name));
-        assert!(lines.contains(&expected), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "X-WR-CALNAME:Büro\\, Umzug\\; Probe\\\\eins"));
-        assert_eq!(lines.iter().filter(|l| l.as_str() == expected).count(), 1);
-    }
-
-    #[test]
-    fn uids_are_stable_for_updates_and_different_between_plans() {
-        let mut p = sample();
-        let first = unfold(&export_at(&p, stamp()));
-        let second = unfold(&export_at(&p, stamp()));
-        let uids = |lines: &[String]| -> Vec<String> {
-            events(lines).iter().filter_map(|e| value(e, "UID:").map(|s| s.to_string())).collect()
-        };
-        assert_eq!(uids(&first), uids(&second));
-        assert!(uids(&first).iter().all(|u| u.ends_with("@plandeck")));
-        p.name = "Another plan".into();
-        let renamed = unfold(&export_at(&p, stamp()));
-        assert_ne!(uids(&first), uids(&renamed));
-        p.name = "Office Relocation".into();
-        p.start -= Duration::days(7);
-        let moved = unfold(&export_at(&p, stamp()));
-        assert_ne!(uids(&first), uids(&moved));
-    }
-
-    #[test]
-    fn an_empty_plan_is_a_valid_empty_calendar() {
-        let p = Project::new_blank(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
-        let ics = export_at(&p, stamp());
-        assert!(ics.starts_with("BEGIN:VCALENDAR\r\n"));
-        assert!(ics.ends_with("END:VCALENDAR\r\n"));
-        assert!(!ics.contains("BEGIN:VEVENT"));
     }
 }

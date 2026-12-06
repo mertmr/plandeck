@@ -604,7 +604,6 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
     })()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

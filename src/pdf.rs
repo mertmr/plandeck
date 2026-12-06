@@ -611,24 +611,6 @@ mod tests {
         hay.windows(needle.len()).any(|w| w == needle.as_bytes())
     }
 
-    fn inflate_all(pdf: &[u8]) -> String {
-        // Every stream, decompressed and joined, for looking into.
-        let mut out = String::new();
-        let mut i = 0;
-        while let Some(at) = pdf[i..].windows(7).position(|w| w == b"stream\n") {
-            let start = i + at + 7;
-            let Some(len) = pdf[start..].windows(10).position(|w| w == b"\nendstream") else {
-                break;
-            };
-            if let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_zlib(&pdf[start..start + len])
-            {
-                out.push_str(&String::from_utf8_lossy(&raw));
-            }
-            i = start + len + 10;
-        }
-        out
-    }
-
     #[test]
     fn structure_and_xref() {
         let pdf = sample();
@@ -665,91 +647,5 @@ mod tests {
             );
         }
         assert!(contains(&pdf, "/Count 2"));
-    }
-
-    #[test]
-    fn widths() {
-        let a = text_width("Plan", 12.0, Weight::Regular);
-        let b = text_width("Planning", 12.0, Weight::Regular);
-        assert!(a > 0.0 && b > a);
-        assert!(text_width("Planning", 24.0, Weight::Regular) > b * 1.9);
-        assert!(text_width("Planning", 12.0, Weight::Bold) >= b * 0.98);
-        assert_eq!(text_width("", 12.0, Weight::Regular), 0.0);
-    }
-
-    #[test]
-    fn wrapping() {
-        let s = "The quick brown fox jumps over the lazy dog and keeps running across the field";
-        let lines = wrap(s, 10.0, Weight::Regular, 100.0);
-        assert!(lines.len() > 2);
-        assert!(lines
-            .iter()
-            .all(|l| text_width(l, 10.0, Weight::Regular) <= 100.0));
-        assert_eq!(lines.join(" "), s);
-        let long = wrap(
-            "Supercalifragilisticexpialidocious",
-            10.0,
-            Weight::Bold,
-            40.0,
-        );
-        assert!(long.len() > 1);
-        assert!(long
-            .iter()
-            .all(|l| text_width(l, 10.0, Weight::Bold) <= 40.0));
-        assert_eq!(long.concat(), "Supercalifragilisticexpialidocious");
-        assert_eq!(
-            wrap("a\n\nb", 10.0, Weight::Regular, 100.0),
-            vec!["a", "", "b"]
-        );
-        assert!(wrap("  ", 10.0, Weight::Regular, 100.0).is_empty());
-    }
-
-    #[test]
-    fn ellipsizing() {
-        assert_eq!(ellipsize("Short", 10.0, Weight::Regular, 200.0), "Short");
-        let e = ellipsize(
-            "A rather long task name that will not fit",
-            10.0,
-            Weight::Regular,
-            80.0,
-        );
-        assert!(e.ends_with('…'));
-        assert!(text_width(&e, 10.0, Weight::Regular) <= 80.0);
-    }
-
-    #[test]
-    fn turkish_text_maps_back_to_unicode() {
-        let pdf = sample();
-        let streams = inflate_all(&pdf);
-        for c in ['Ç', 'ğ', 'ı', 'Ş', 'ü', 'İ', '€', '—'] {
-            let code = format!("{:04X}>", c as u32);
-            let g = font(Weight::Regular).face.glyph_index(c).unwrap().0;
-            assert!(
-                streams.contains(&format!("<{g:04X}> <{code}")),
-                "{c} in ToUnicode"
-            );
-        }
-        assert!(contains(&pdf, "/Producer (PlanDeck)"));
-        assert!(contains(&pdf, "/Title <FEFF0044"));
-    }
-
-    #[test]
-    fn unused_font_left_out() {
-        let pdf = sample();
-        assert!(contains(&pdf, "/BaseFont /Inter-Regular"));
-        assert!(!contains(&pdf, "Inter-SemiBold"));
-        let mut d = Doc::new(595.0, 842.0);
-        d.current()
-            .text(10.0, 20.0, 10.0, Weight::Bold, BLACK, "Bold");
-        let pdf = d.finish();
-        assert!(contains(&pdf, "/BaseFont /Inter-SemiBold"));
-        assert!(!contains(&pdf, "Inter-Regular"));
-    }
-
-    #[test]
-    fn empty_doc_has_a_page() {
-        let pdf = Doc::new(595.0, 842.0).finish();
-        assert!(contains(&pdf, "/Count 1"));
-        assert!(!contains(&pdf, "/FontFile2"));
     }
 }

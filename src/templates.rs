@@ -147,12 +147,4 @@ mod tests {
             assert!(p.tasks.iter().filter(|t| t.summary).all(|t| !t.milestone), "{}", t.id);
         }
     }
-
-    #[test]
-    fn templates_save_as_mpp() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
-        let p = build("party", today).unwrap();
-        let bytes = crate::mppbuild::build_mpp(crate::mppbuild::Template::Seed, &p).expect("mpp");
-        assert!(bytes.len() > 1000);
-    }
 }

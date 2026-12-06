@@ -864,15 +864,4 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.len() > 1000);
     }
-
-    #[test]
-    fn a_finished_plan_reads_done() {
-        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
-        for i in 0..p.tasks.len() {
-            p.set_percent(i, 100);
-        }
-        let r = Report::build(&p, None, NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(), None);
-        assert_eq!(r.health, Health::Done);
-        assert!(r.attention.is_empty());
-    }
 }

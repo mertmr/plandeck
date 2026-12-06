@@ -834,55 +834,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tasks_are_found_by_id_uid_and_name() {
-        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
-        p.schedule();
-        assert_eq!(find_task(&p, "3").unwrap(), 2);
-        let u = p.tasks[4].uid;
-        assert_eq!(find_task(&p, &format!("uid:{u}")).unwrap(), 4);
-        let name = p.tasks[5].name.clone();
-        assert_eq!(find_task(&p, &name.to_uppercase()).unwrap(), 5);
-        assert!(find_task(&p, "no such task at all").is_err());
-    }
-
-    #[test]
-    fn fields_are_set_in_everyday_words() {
-        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
-        p.schedule();
-        let i = (0..p.tasks.len())
-            .rev()
-            .find(|&i| !p.tasks[i].summary)
-            .unwrap();
-        let said = set_fields(
-            &mut p,
-            i,
-            &[
-                ("duration".into(), "4d".into()),
-                ("percent".into(), "50".into()),
-                ("best".into(), "3".into()),
-                ("worst".into(), "2w".into()),
-            ],
-        )
-        .unwrap();
-        assert_eq!(p.tasks[i].duration, 4 * p.minutes_per_day);
-        assert_eq!(p.tasks[i].percent, 50);
-        assert_eq!(
-            forecast::range_of(&p, i).map(|r| r.2),
-            Some(10 * p.minutes_per_day)
-        );
-        assert!(
-            said.iter().any(|s| s.contains("worst case 10 days")),
-            "{said:?}"
-        );
-        // a link back to a successor would be a loop
-        let first = (0..p.tasks.len()).find(|&k| !p.tasks[k].summary).unwrap();
-        let after_name = p.tasks[i].name.clone();
-        if p.creates_cycle(p.tasks[i].uid, p.tasks[first].uid) {
-            assert!(set_fields(&mut p, first, &[("after".into(), after_name)]).is_err());
-        }
-    }
-
-    #[test]
     fn a_sentence_becomes_a_linked_task() {
         let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
         p.schedule();

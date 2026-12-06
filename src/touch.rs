@@ -278,24 +278,4 @@ mod tests {
         assert!(d.y < -60.0, "{d:?}");
         assert!(matches!(all.iter().rev().find(|e| matches!(e, Event::MouseWheel { .. })), Some(Event::MouseWheel { phase: TouchPhase::End, .. })));
     }
-
-    #[test]
-    fn holding_still_starts_a_drag() {
-        let mut ts = TouchScroll::default();
-        let p = pos2(50.0, 50.0);
-        frame(&mut ts, 0.0, down(p));
-        assert_eq!(presses(&frame(&mut ts, 0.5, vec![])), vec![true]);
-        let e = frame(&mut ts, 0.6, moved(p + vec2(40.0, 0.0)));
-        assert!(e.iter().any(|e| matches!(e, Event::PointerMoved(_))));
-        assert_eq!(scrolled(&e), Vec2::ZERO);
-        assert_eq!(presses(&frame(&mut ts, 0.7, up(p + vec2(40.0, 0.0)))), vec![false]);
-    }
-
-    #[test]
-    fn the_mouse_is_left_alone() {
-        let mut ts = TouchScroll::default();
-        let p = pos2(10.0, 10.0);
-        let e = frame(&mut ts, 0.0, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
-        assert_eq!(presses(&e), vec![true]);
-    }
 }

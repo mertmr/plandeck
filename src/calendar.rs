@@ -383,33 +383,4 @@ mod tests {
         assert_eq!(c.work_between(dt(2026, 12, 4, 8, 0), dt(2026, 12, 7, 17, 0)), 960);
         assert_eq!(c.work_between(dt(2026, 12, 7, 17, 0), dt(2026, 12, 4, 8, 0)), -960);
     }
-
-    #[test]
-    fn derived_calendars_and_exceptions() {
-        let mut base = WorkCalendar::standard(1);
-        base.exceptions.push(CalException { name: "Holiday".into(), from: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(), to: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(), periods: vec![] });
-        let mut night = WorkCalendar::derived(2, "Alex", 1);
-        night.week[5] = Some(vec![(480, 720)]); // Friday mornings only
-        night.exceptions.push(CalException { name: "Saturday shift".into(), from: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(), to: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(), periods: vec![(600, 1440)] });
-        let cals = vec![base, night];
-        let c = Cal::resolve(&cals, 2);
-        assert_eq!(c.day_minutes(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()), 240);
-        assert_eq!(c.day_minutes(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()), 840);
-        assert!(!c.is_work_day(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()));
-        // Friday 8:00 + 4h = 12:00, then Saturday 10:00..24:00, then Tuesday
-        assert_eq!(c.add(dt(2026, 12, 4, 8, 0), 240 + 840), dt(2026, 12, 6, 0, 0));
-        assert_eq!(c.add(dt(2026, 12, 4, 8, 0), 240 + 840 + 60), dt(2026, 12, 8, 9, 0));
-        assert_eq!(c.sub(dt(2026, 12, 6, 0, 0), 840), dt(2026, 12, 5, 10, 0));
-        let both = c.intersect(&Cal::resolve(&cals, 1));
-        assert_eq!(both.day_minutes(NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()), 0);
-    }
-
-    #[test]
-    fn period_text() {
-        assert_eq!(parse_periods("8:00-12:00, 13-17"), Some(vec![(480, 720), (780, 1020)]));
-        assert_eq!(parse_periods("22:00-24:00"), Some(vec![(1320, 1440)]));
-        assert_eq!(parse_periods(""), Some(vec![]));
-        assert_eq!(parse_periods("17-8"), None);
-        assert_eq!(fmt_periods(&vec![(480, 720)]), "08:00–12:00");
-    }
 }

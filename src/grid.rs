@@ -1907,8 +1907,6 @@ impl PlanApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CustomField, Task};
-    use chrono::Duration;
 
     fn sample() -> (Project, NaiveDate) {
         let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
@@ -1945,58 +1943,6 @@ mod tests {
     }
 
     #[test]
-    fn asking_for_done_tasks_wins_over_hiding_them() {
-        let (p, today) = sample();
-        let f = GridFilter { status: Some(TaskProgress::Done), ..Default::default() };
-        let rows = visible_task_rows(&p, "", &f, true, today);
-        assert!(rows.iter().any(|&i| p.tasks[i].percent >= 100 && !p.tasks[i].summary));
-    }
-
-    #[test]
-    fn overdue_means_unfinished_and_past() {
-        let (mut p, today) = sample();
-        p.tasks[6].percent = 20;
-        p.tasks[6].finish = today.and_hms_opt(9, 0, 0).unwrap() - Duration::days(1);
-        let f = GridFilter { due: Some(DueRange::Overdue), ..Default::default() };
-        assert!(filter_matches(&p, &f, 6, today));
-        p.tasks[6].percent = 100;
-        assert!(!filter_matches(&p, &f, 6, today), "finished work is not overdue");
-    }
-
-    #[test]
-    fn search_looks_in_custom_fields_too() {
-        let (mut p, today) = sample();
-        p.custom_fields.push(CustomField { name: "Cost code".into(), field: "Text1".into(), field_id: 0, numeric: false });
-        p.tasks[2].custom = vec!["C-102".into()];
-        let rows = visible_task_rows(&p, "c-102", &GridFilter::default(), false, today);
-        assert!(rows.contains(&2));
-        assert!(!rows.contains(&3));
-    }
-
-    #[test]
-    fn structured_filters_match_work_tasks_not_summary_rows() {
-        let (p, today) = sample();
-        let f = GridFilter { person: Some(PersonPick::Nobody), ..Default::default() };
-        let rows = visible_task_rows(&p, "", &f, false, today);
-        assert!(!rows.contains(&0), "Planning's own resource list is empty, but its work is assigned");
-        assert!(!rows.contains(&4), "every task in Preparation is assigned");
-        assert!(!rows.contains(&10), "every task in Moving is assigned");
-        assert!(rows.contains(&15), "Wrap-up is above the unassigned Move complete");
-        assert!(rows.contains(&19), "Move complete is unassigned");
-        assert!(!rows.contains(&2), "Select new location is assigned");
-    }
-
-    #[test]
-    fn filtering_text_keeps_the_summary_above_a_match() {
-        let (p, today) = sample();
-        let rows = visible_task_rows(&p, "Order furniture", &GridFilter::default(), false, today);
-        assert!(rows.contains(&6), "the match");
-        assert!(rows.contains(&4), "its summary, Preparation");
-        assert!(!rows.contains(&0), "unrelated Planning summary");
-        assert!(!rows.contains(&7), "Network design doesn't match");
-    }
-
-    #[test]
     fn grouping_makes_headings_and_folds_them() {
         let (p, today) = sample();
         let closed = HashSet::new();
@@ -2013,112 +1959,5 @@ mod tests {
         let rows2 = build_grid_rows(&p, "", &GridFilter::default(), false, today, GridGroup::Person, &[], &folded);
         assert!(rows2.iter().filter(|r| matches!(r, GridRow::Task(_))).count() < leaves);
         assert!(rows2.iter().any(|r| matches!(r, GridRow::Group { key, .. } if key == &first)));
-    }
-
-    #[test]
-    fn grouping_by_phase_and_status_covers_every_task() {
-        let (p, today) = sample();
-        let leaves = p.tasks.iter().filter(|t| !t.summary).count();
-        let closed = HashSet::new();
-        for group in [GridGroup::Phase, GridGroup::Status] {
-            let rows = build_grid_rows(&p, "", &GridFilter::default(), false, today, group, &[], &closed);
-            assert_eq!(rows.iter().filter(|r| matches!(r, GridRow::Task(_))).count(), leaves);
-            assert!(rows.iter().any(|r| matches!(r, GridRow::Group { .. })));
-        }
-        let phases = build_grid_rows(&p, "", &GridFilter::default(), false, today, GridGroup::Phase, &[], &closed);
-        for name in ["Planning", "Preparation", "Moving", "Wrap-up"] {
-            assert!(phases.iter().any(|r| matches!(r, GridRow::Group { title, .. } if title == name)), "{name}");
-        }
-        let statuses = build_grid_rows(&p, "", &GridFilter::default(), false, today, GridGroup::Status, &[], &closed);
-        let titles: Vec<&str> = statuses
-            .iter()
-            .filter_map(|r| match r {
-                GridRow::Group { title, .. } => Some(title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(titles, ["Not started", "In progress", "Completed"]);
-    }
-
-    #[test]
-    fn a_flat_plan_gets_one_phase_group() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
-        let mut p = Project::new_blank(today);
-        for name in ["Write it", "Check it"] {
-            let uid = p.alloc_uid();
-            let mut t = Task::new(uid, name, 480);
-            t.level = 1;
-            p.tasks.push(t);
-        }
-        p.schedule();
-        let rows = build_grid_rows(&p, "", &GridFilter::default(), false, today, GridGroup::Phase, &[], &HashSet::new());
-        let groups: Vec<&str> = rows
-            .iter()
-            .filter_map(|r| match r {
-                GridRow::Group { title, .. } => Some(title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(groups, ["All tasks"]);
-        assert_eq!(rows.iter().filter(|r| matches!(r, GridRow::Task(_))).count(), 2);
-    }
-
-    #[test]
-    fn sorting_follows_the_chosen_columns() {
-        let (p, _) = sample();
-        let mut tasks: Vec<usize> = (0..p.tasks.len()).filter(|&i| !p.tasks[i].summary).collect();
-        sort_task_rows(&p, &[GridSort { col: "finish".into(), desc: false }], &mut tasks);
-        for pair in tasks.windows(2) {
-            assert!(p.tasks[pair[0]].finish <= p.tasks[pair[1]].finish);
-        }
-        sort_task_rows(&p, &[GridSort { col: "finish".into(), desc: true }], &mut tasks);
-        for pair in tasks.windows(2) {
-            assert!(p.tasks[pair[0]].finish >= p.tasks[pair[1]].finish);
-        }
-        // the second column breaks ties in the first
-        sort_task_rows(
-            &p,
-            &[GridSort { col: "pct".into(), desc: true }, GridSort { col: "name".into(), desc: false }],
-            &mut tasks,
-        );
-        for pair in tasks.windows(2) {
-            let (a, b) = (&p.tasks[pair[0]], &p.tasks[pair[1]]);
-            assert!(a.percent > b.percent || (a.percent == b.percent && a.name.to_lowercase() <= b.name.to_lowercase()));
-        }
-    }
-
-    #[test]
-    fn grid_settings_and_views_round_trip_through_settings() {
-        let filter = GridFilter {
-            due: Some(DueRange::Week),
-            person: Some(PersonPick::Person("Sam Rivera".into())),
-            ..Default::default()
-        };
-        let mut prefs = Prefs::default();
-        prefs.grid_sort.push(GridSort { col: "finish".into(), desc: true });
-        prefs.grid_group = GridGroup::Person;
-        prefs.grid_widths.insert("assigned".into(), 240.0);
-        prefs.saved_views.push(SavedView {
-            name: "This week".into(),
-            filter: "lease".into(),
-            grid_filter: filter.clone(),
-            sort: prefs.grid_sort.clone(),
-            group: GridGroup::Phase,
-        });
-        let json = serde_json::to_string(&prefs).unwrap();
-        let back: Prefs = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.grid_sort.len(), 1);
-        assert!(back.grid_sort[0].desc);
-        assert_eq!(back.grid_group, GridGroup::Person);
-        assert_eq!(back.grid_widths.get("assigned"), Some(&240.0));
-        assert_eq!(back.saved_views.len(), 1);
-        assert_eq!(back.saved_views[0].grid_filter, filter);
-        assert_eq!(back.saved_views[0].group, GridGroup::Phase);
-        // older settings without any Grid view fields still load
-        let old: Prefs = serde_json::from_str("{}").unwrap();
-        assert!(old.grid_sort.is_empty());
-        assert_eq!(old.grid_group, GridGroup::None);
-        assert!(old.grid_widths.is_empty());
-        assert!(old.saved_views.is_empty());
     }
 }

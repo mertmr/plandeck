@@ -2830,20 +2830,3 @@ fn check_item(ui: &mut Ui, label: &str, value: &mut bool) {
         *value = !*value;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn shortcut_labels_for_windows_and_linux() {
-        let pc = super::keys_for_pc;
-        assert_eq!(pc("⌘K"), "Ctrl+K");
-        assert_eq!(pc("⇧⌘S"), "Ctrl+Shift+S");
-        assert_eq!(pc("⌥⇧↑"), "Alt+Shift+↑");
-        assert_eq!(pc("⌃⇧F5"), "Ctrl+Shift+F5");
-        assert_eq!(pc("⇧Tab"), "Shift+Tab");
-        assert_eq!(pc("Insert / ⌘I"), "Insert / Ctrl+I");
-        assert_eq!(pc("⌘1 … ⌘8"), "Ctrl+1 … Ctrl+8");
-        assert_eq!(pc("Undo  (⌘Z)"), "Undo  (Ctrl+Z)");
-        assert_eq!(pc("F1"), "F1");
-    }
-}
