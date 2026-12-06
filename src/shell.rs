@@ -24,6 +24,7 @@ impl PlanApp {
         }
         let editing = self.edit.is_some() || self.palette.is_some() || ctx.memory(|m| m.focused().is_some());
         let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet);
+        let selection_view = matches!(self.view, View::Grid | View::Board | View::Gantt | View::Tracking | View::TaskSheet);
         let menu_closed = self.menu.is_none();
         let assistant_page = self.view == View::Assistant;
         let mut clear_sel = false;
@@ -72,6 +73,20 @@ impl PlanApp {
             }
             if i.consume_key(cmd, Key::A) {
                 acts.push(Action::SelectAll);
+            }
+            if selection_view {
+                if i.consume_key(cmd, Key::C) {
+                    acts.push(Action::Copy);
+                }
+                if i.consume_key(cmd, Key::X) {
+                    acts.push(Action::Cut);
+                }
+                if i.consume_key(cmd, Key::V) {
+                    acts.push(Action::Paste);
+                }
+                if i.consume_key(cmd, Key::D) {
+                    acts.push(Action::Duplicate);
+                }
             }
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F5) {
                 acts.push(Action::ScrollToTask);

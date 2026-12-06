@@ -1504,6 +1504,9 @@ impl PlanApp {
             if row.left(ui, "details", Btn::Ghost, Some(Icon::Info), lbl("Details"), self.primary().is_some(), false).on_hover_text(keys("Task details  (⇧F2 or double-click)")).clicked() {
                 self.actions.push(Action::TaskInfo);
             }
+            if row.left(ui, "dup", Btn::Ghost, Some(Icon::Copy), "", has_sel, false).on_hover_text(keys("Duplicate the selected tasks  (⌘D)")).clicked() {
+                self.actions.push(Action::Duplicate);
+            }
             if row.left(ui, "del", Btn::Ghost, Some(Icon::Trash), "", has_sel, false).on_hover_text("Delete the selected tasks  (Delete)").clicked() {
                 self.actions.push(Action::Delete);
             }
@@ -1710,6 +1713,9 @@ impl PlanApp {
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
         let has_sel = !self.sel.is_empty();
+        // Copy, cut, paste and duplicate apply to the task selection, which the other views don't show.
+        let task_sel = has_sel && matches!(self.view, View::Grid | View::Board | View::Gantt | View::Tracking | View::TaskSheet);
+        let can_paste = task_sel && self.task_clip.as_ref().is_some_and(|c| !c.is_empty());
         // columns of the Grid: (column, title, shown)
         let col_list: Vec<(crate::grid::GCol, String, bool)> =
             self.grid_movable_order().into_iter().map(|c| (c, self.gcol_title(c), !self.grid_col_hidden(c))).collect();
@@ -1808,6 +1814,11 @@ impl PlanApp {
                             heading(ui, "Edit");
                             item(ui, Some(Icon::Undo), "Undo", "⌘Z", can_undo, Action::Undo);
                             item(ui, Some(Icon::Redo), "Redo", "⇧⌘Z", can_redo, Action::Redo);
+                            separator(ui);
+                            item(ui, Some(Icon::Cut), "Cut", "⌘X", task_sel, Action::Cut);
+                            item(ui, Some(Icon::Copy), "Copy", "⌘C", task_sel, Action::Copy);
+                            item(ui, Some(Icon::Paste), "Paste", "⌘V", can_paste, Action::Paste);
+                            item(ui, Some(Icon::Copy), "Duplicate", "⌘D", task_sel, Action::Duplicate);
                             separator(ui);
                             heading(ui, "Project");
                             item(ui, Some(Icon::Info), "Project details…", "", true, Action::ProjectInfo);
@@ -2100,6 +2111,11 @@ impl PlanApp {
                             item(ui, Some(Icon::Note), "Notes…", "", true, Action::Notes);
                             item(ui, Some(Icon::People), "Assign people…", "", true, Action::AssignResources);
                             separator(ui);
+                            item(ui, Some(Icon::Copy), "Duplicate", "⌘D", true, Action::Duplicate);
+                            item(ui, Some(Icon::Copy), "Copy", "⌘C", true, Action::Copy);
+                            item(ui, Some(Icon::Cut), "Cut", "⌘X", true, Action::Cut);
+                            item(ui, Some(Icon::Paste), "Paste", "⌘V", can_paste, Action::Paste);
+                            separator(ui);
                             item(ui, Some(Icon::Check), "Mark complete", "", has_sel, Action::Percent(100));
                             item(ui, None, "Mark in progress (50%)", "", has_sel, Action::Percent(50));
                             item(ui, None, "Mark not started", "", has_sel, Action::Percent(0));
@@ -2270,6 +2286,10 @@ impl PlanApp {
             ("New task", "⌘I", Icon::Plus, Action::InsertTask),
             ("New milestone", "", Icon::Milestone, Action::InsertMilestone),
             ("Group under a summary task", "", Icon::Layers, Action::InsertSummary),
+            ("Duplicate selected tasks", "⌘D", Icon::Copy, Action::Duplicate),
+            ("Copy selected tasks", "⌘C", Icon::Copy, Action::Copy),
+            ("Cut selected tasks", "⌘X", Icon::Cut, Action::Cut),
+            ("Paste tasks", "⌘V", Icon::Paste, Action::Paste),
             ("Mark complete", "", Icon::Check, Action::Percent(100)),
             ("Mark not started", "", Icon::Check, Action::Percent(0)),
             ("Indent task", "Tab", Icon::Indent, Action::Indent),

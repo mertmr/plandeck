@@ -69,6 +69,8 @@ Dates are computed the way Microsoft Project computes them:
 
 - Command palette (Cmd/Ctrl+K) to find any command or task, keyboard shortcuts that follow Microsoft Project
   (F1 lists them), start typing on a row to rename it, undo and redo
+- Select tasks with Shift or Cmd/Ctrl-click, then copy, cut, paste or duplicate them (⌘C / ⌘X / ⌘V / ⌘D);
+  pasting into another plan keeps their people, notes, custom values and the links between them
 - Auto save after every change or every few minutes; an untitled plan with unsaved changes is kept and
   offered again next time, so closing the window or a crash doesn't lose it
 - Light and dark themes that follow the system, adjustable text size
