@@ -68,6 +68,8 @@ pub enum Icon {
     Bookmark,
     /// Indented rows: group the task list.
     GroupBy,
+    /// Rising bars: how much work each person has.
+    Chart,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
@@ -210,6 +212,12 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             seg((0.0, -4.0), (7.0, -4.0));
             seg((0.0, 0.0), (7.0, 0.0));
             seg((0.0, 4.0), (7.0, 4.0));
+        }
+        Icon::Chart => {
+            seg((-6.0, 6.0), (-6.0, 0.0));
+            seg((-1.0, 6.0), (-1.0, -4.0));
+            seg((4.0, 6.0), (4.0, -1.0));
+            seg((-7.0, 7.0), (7.0, 7.0));
         }
         Icon::ChevronDown => line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]),
         Icon::ChevronRight => line(&[(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]),
