@@ -26,10 +26,13 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
         return crate::xmlio::read_mspdi(trimmed, &stem);
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext == "csv" || ext == "tsv" {
+        return crate::csv::read_csv(&text, &stem);
+    }
     if ext == "mpp" || ext == "mpt" {
         return Err(format!("This .{ext} file isn't in a format that can be read (it may be encrypted or damaged)."));
     }
-    Err("This file type isn't supported. Open .mpp, .mpt, .mpx, project .xml or .plandeck files.".into())
+    Err("This file type isn't supported. Open .mpp, .mpt, .mpx, project .xml, .csv or .plandeck files.".into())
 }
 
 /// File text as UTF-8 or UTF-16 (Project XML can be saved either way).
@@ -234,6 +237,25 @@ pub fn dump(p: &Project) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn csv_and_tsv_files_open_as_projects() {
+        let dir = std::env::temp_dir();
+        let csv = dir.join(format!("plandeck_open_{}.csv", std::process::id()));
+        std::fs::write(&csv, "Task Name,Duration,Owner\nDesign,2 days,Alex\nBuild,3 days,Sam\n").unwrap();
+        let p = open_any(&csv).unwrap();
+        std::fs::remove_file(&csv).ok();
+        assert_eq!(p.tasks.len(), 2);
+        assert_eq!(p.tasks[0].name, "Design");
+        assert_eq!(p.tasks[0].duration, 2 * crate::model::DAY_MIN);
+        assert_eq!(p.resources[0].name, "Alex");
+
+        let tsv = dir.join(format!("plandeck_open_{}.tsv", std::process::id()));
+        std::fs::write(&tsv, "Task\tDuration\nDesign\t2 days\n").unwrap();
+        let p = open_any(&tsv).unwrap();
+        std::fs::remove_file(&tsv).ok();
+        assert_eq!(p.tasks[0].name, "Design");
+    }
+
     #[test]
     fn native_and_xml_roundtrip() {
         let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());

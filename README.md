@@ -9,7 +9,8 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
 
 ### Microsoft Project files
 
-- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx` and Project XML (MSPDI) files, and saves
+- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx` and Project XML (MSPDI) files, plus CSV
+  or TSV task lists from a spreadsheet, and saves
   `.mpp` (Project 2010 format, which every current version opens), `.mpt`, `.mpx`, Project XML, CSV and its own
   `.plandeck` format
 - Exports tasks and milestones as a calendar (`.ics`) for Apple Calendar, Outlook, Google Calendar and other

@@ -720,7 +720,7 @@ impl PlanApp {
                             ui.label(RichText::new(format!("Version {}", crate::update::CURRENT)).font(rg(13.0)).color(th().ink3));
                             ui.add_space(4.0);
                             ui.label(RichText::new("Files").font(sb(14.0)).color(th().ink));
-                            bullet(ui, "Opens Microsoft Project .mpp files (Project 2000 to current), .mpt templates, .mpx files and Project XML files.");
+                            bullet(ui, "Opens Microsoft Project .mpp files (Project 2000 to current), .mpt templates, .mpx files, Project XML files and CSV or TSV task lists from a spreadsheet.");
                             bullet(ui, "Reads tasks, outline, dates, durations, % complete, links, resources, assignments, notes, custom fields, calendars (work weeks and exceptions), constraints, deadlines, actual dates and assignment units and work.");
                             bullet(ui, "Saves as .mpp (Project 2010 format), .mpt, .mpx, Project XML or .plandeck, and exports CSV and iCalendar (.ics) files.");
                             section(ui, "Getting around", None);
