@@ -124,6 +124,14 @@ impl Col {
     }
 }
 
+/// The file formats the File menu can export (not save): a plan stays the project it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Export {
+    Xml,
+    Csv,
+    Ics,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     New,
@@ -133,6 +141,7 @@ pub enum Action {
     SaveAs,
     ExportXml,
     ExportCsv,
+    ExportIcs,
     Undo,
     Redo,
     InsertTask,
@@ -1111,22 +1120,36 @@ impl PlanApp {
         false
     }
 
-    pub fn export(&mut self, xml: bool) {
-        let ext = if xml { "xml" } else { "csv" };
+    pub fn export(&mut self, kind: Export) {
+        let ext = match kind {
+            Export::Xml => "xml",
+            Export::Csv => "csv",
+            Export::Ics => "ics",
+        };
         let name = format!("{}.{}", sanitize(&self.proj.name), ext);
         #[cfg(not(target_arch = "wasm32"))]
-        let Some(p) = rfd::FileDialog::new()
-            .set_title(if xml { "Export as Project XML" } else { "Export task list as CSV" })
-            .set_file_name(&name)
-            .add_filter(if xml { "Project XML" } else { "CSV" }, &[ext])
-            .save_file()
-        else {
+        let Some(p) = ({
+            let (title, filter) = match kind {
+                Export::Xml => ("Export as Project XML", "Project XML"),
+                Export::Csv => ("Export task list as CSV", "CSV"),
+                Export::Ics => ("Export tasks and milestones as a calendar", "iCalendar"),
+            };
+            rfd::FileDialog::new()
+                .set_title(title)
+                .set_file_name(&name)
+                .add_filter(filter, &[ext])
+                .save_file()
+        }) else {
             return;
         };
         // the browser downloads the file
         #[cfg(target_arch = "wasm32")]
         let p = PathBuf::from(&name);
-        let r = if xml { crate::files::save_xml(&self.proj, &p) } else { crate::files::save_csv(&self.proj, &p) };
+        let r = match kind {
+            Export::Xml => crate::files::save_xml(&self.proj, &p),
+            Export::Csv => crate::files::save_csv(&self.proj, &p),
+            Export::Ics => crate::files::save_ics(&self.proj, &p),
+        };
         match r {
             Ok(()) => self.status = format!("Exported {}", p.file_name().unwrap_or_default().to_string_lossy()),
             Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't export".into(), text: e }),
@@ -1316,8 +1339,9 @@ impl PlanApp {
             Action::SaveAs => {
                 self.save_as();
             }
-            Action::ExportXml => self.export(true),
-            Action::ExportCsv => self.export(false),
+            Action::ExportXml => self.export(Export::Xml),
+            Action::ExportCsv => self.export(Export::Csv),
+            Action::ExportIcs => self.export(Export::Ics),
             Action::Undo => {
                 if let Some(p) = self.undo.pop() {
                     let layout = (self.proj.grid_order.clone(), self.proj.grid_hidden.clone());

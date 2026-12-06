@@ -16,6 +16,7 @@ mod files;
 mod forecast;
 mod gantt;
 mod history;
+mod ical;
 mod mcp;
 mod model;
 mod modern;
