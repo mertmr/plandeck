@@ -1019,7 +1019,7 @@ impl PlanApp {
         }
 
         y += centered("What do you want to plan?", display(if narrow { 24.0 } else { 30.0 }), t.ink, y) + 8.0;
-        y += centered("Start from an example or from an empty plan. You can change everything later.", rg(if narrow { 14.0 } else { 15.0 }), t.ink2, y) + if narrow { 20.0 } else { 26.0 };
+        y += centered(&crate::modern::keys("Start from an example, an empty plan, or paste a list of tasks (⌘V). You can change everything later."), rg(if narrow { 14.0 } else { 15.0 }), t.ink2, y) + if narrow { 20.0 } else { 26.0 };
 
         // cards
         let mut cards: Vec<(String, Icon, String, String, Action)> = vec![("blank".into(), Icon::Plus, "Start from scratch".into(), "An empty plan. Type your first task and go.".into(), Action::StartBlank)];

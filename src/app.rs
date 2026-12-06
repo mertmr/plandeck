@@ -132,6 +132,13 @@ pub enum Export {
     Ics,
 }
 
+/// What to paste: tasks copied in PlanDeck, or text from another app.
+#[derive(Clone, Copy)]
+pub enum Paste<'a> {
+    Clip(&'a crate::clipboard::Clip),
+    Text(&'a str),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     New,
@@ -148,6 +155,14 @@ pub enum Action {
     InsertMilestone,
     InsertSummary,
     Delete,
+    /// Copy the selected tasks (as rows a spreadsheet understands, too).
+    Copy,
+    /// Copy the selected tasks, then delete them.
+    Cut,
+    /// Paste the tasks copied in PlanDeck above the selected task.
+    Paste,
+    /// Paste text from the clipboard as tasks: tasks copied here, rows of a spreadsheet or a list.
+    PasteText(String),
     Indent,
     Outdent,
     Link,
@@ -587,6 +602,8 @@ pub struct PlanApp {
     pub sel: Vec<usize>,
     pub anchor: Option<usize>,
     pub res_sel: Option<usize>,
+    /// Tasks copied with ⌘C or ⌘X, so pasting them keeps links, people and notes.
+    pub clip: Option<crate::clipboard::Clip>,
     pub edit: Option<CellEdit>,
     pub zoom: usize,
     pub table_w: f32,
@@ -719,6 +736,7 @@ impl PlanApp {
             sel: vec![],
             anchor: None,
             res_sel: None,
+            clip: None,
             edit: None,
             zoom: 5,
             table_w: 760.0,
@@ -1528,6 +1546,31 @@ impl PlanApp {
                 self.sel = if self.proj.tasks.is_empty() { vec![] } else { vec![first.min(self.proj.tasks.len() - 1)] };
                 self.notify_undoable(format!("Deleted {} task{}", cnt, if cnt == 1 { "" } else { "s" }));
             }
+            Action::Copy | Action::Cut => {
+                if self.sel.is_empty() {
+                    self.status = "Select the tasks to copy first.".into();
+                    return;
+                }
+                let clip = crate::clipboard::copy_rows(&self.proj, &self.sel);
+                let cnt = clip.tasks.len();
+                ctx.copy_text(clip.text.clone());
+                self.clip = Some(clip);
+                let tasks = if cnt == 1 { "1 task".to_string() } else { format!("{cnt} tasks") };
+                if a == Action::Cut {
+                    self.apply(Action::Delete, ctx);
+                    self.notify_undoable(format!("Cut {tasks}. Select a task and paste to put them above it."));
+                } else {
+                    self.status = format!("Copied {tasks}. Paste them here, or into a spreadsheet as a table.");
+                }
+            }
+            Action::Paste => match self.clip.clone() {
+                Some(clip) => self.paste(Paste::Clip(&clip)),
+                None => self.status = crate::modern::keys("Copy some tasks first. Rows of a spreadsheet or a list paste with ⌘V too."),
+            },
+            Action::PasteText(text) => match self.clip.clone() {
+                Some(clip) if clip.matches(&text) => self.paste(Paste::Clip(&clip)),
+                _ => self.paste(Paste::Text(&text)),
+            },
             Action::Indent | Action::Outdent => {
                 let mut rows = self.sel.clone();
                 rows.sort();
@@ -1975,6 +2018,50 @@ impl PlanApp {
                 }
             }
         }
+    }
+
+    /// Paste tasks above the selected task (or at the end), selecting them.
+    pub fn paste(&mut self, what: Paste) {
+        let n = self.proj.tasks.len();
+        // a list pasted on the blank row goes at the end
+        let on_blank_row = self.edit.as_ref().is_some_and(|e| e.row >= n);
+        let (at, level) = match self.primary().filter(|_| !on_blank_row) {
+            Some(at) => (at, self.proj.tasks[at].level),
+            // on the blank row, where typing goes: at the last task's level, inside it when it's a summary
+            None if on_blank_row => (n, self.proj.tasks.last().map(|l| if l.summary { l.level + 1 } else { l.level }).unwrap_or(1)),
+            // nothing selected: at the end, at the top level
+            None => (n, 1),
+        };
+        let pasted = match what {
+            Paste::Clip(_) => None,
+            Paste::Text(text) => Some(crate::clipboard::parse_pasted(&self.proj, text)),
+        };
+        if pasted.as_ref().is_some_and(|p| p.tasks.is_empty()) {
+            self.status = "There's nothing on the clipboard to paste as tasks.".into();
+            return;
+        }
+        self.checkpoint();
+        self.edit = None;
+        let rows = match (what, &pasted) {
+            (Paste::Clip(clip), _) => crate::clipboard::paste_clip(&mut self.proj, at, level, clip),
+            (_, Some(p)) => crate::clipboard::paste_tasks(&mut self.proj, at, level, p, self.today),
+            _ => return,
+        };
+        self.changed();
+        self.welcome_hidden = true;
+        self.view_tasks();
+        let cnt = rows.len();
+        self.sel = rows.clone().collect();
+        self.anchor = Some(rows.start);
+        self.pending_scroll_to = Some(rows.start);
+        // make sure the new tasks aren't hidden inside a collapsed summary
+        let parents = self.proj.parents();
+        let mut up = parents.get(rows.start).copied().flatten();
+        while let Some(i) = up {
+            self.proj.tasks[i].collapsed = false;
+            up = parents[i];
+        }
+        self.notify_undoable(format!("Pasted {} task{}", cnt, if cnt == 1 { "" } else { "s" }));
     }
 
     fn view_tasks(&mut self) {

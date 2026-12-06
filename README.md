@@ -69,6 +69,10 @@ Dates are computed the way Microsoft Project computes them:
 
 - Command palette (Cmd/Ctrl+K) to find any command or task, keyboard shortcuts that follow Microsoft Project
   (F1 lists them), start typing on a row to rename it, undo and redo
+- Copy, cut and paste tasks (Cmd/Ctrl+C, X, V): copied tasks paste into Excel, Numbers or Google Sheets as a
+  table, and back into PlanDeck with their links, people and notes. Rows from a spreadsheet (the header row says
+  which column is which) or a list from notes, an email or Markdown paste as tasks: indented lines and headings
+  become subtasks, `[x]` marks a task done, and lines are read as sentences ("Test 2 days @Sam")
 - Auto save after every change or every few minutes; an untitled plan with unsaved changes is kept and
   offered again next time, so closing the window or a crash doesn't lose it
 - Light and dark themes that follow the system, adjustable text size

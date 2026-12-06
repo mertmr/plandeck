@@ -1710,6 +1710,7 @@ impl PlanApp {
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
         let has_sel = !self.sel.is_empty();
+        let has_clip = self.clip.is_some();
         // columns of the Grid: (column, title, shown)
         let col_list: Vec<(crate::grid::GCol, String, bool)> =
             self.grid_movable_order().into_iter().map(|c| (c, self.gcol_title(c), !self.grid_col_hidden(c))).collect();
@@ -2104,6 +2105,10 @@ impl PlanApp {
                             item(ui, None, "Mark in progress (50%)", "", has_sel, Action::Percent(50));
                             item(ui, None, "Mark not started", "", has_sel, Action::Percent(0));
                             separator(ui);
+                            item(ui, None, "Cut", "⌘X", has_sel, Action::Cut);
+                            item(ui, None, "Copy", "⌘C", has_sel, Action::Copy);
+                            item(ui, None, "Paste above", "⌘V", has_clip, Action::Paste);
+                            separator(ui);
                             item(ui, Some(Icon::Plus), "Insert task above", "⌘I", true, Action::InsertTask);
                             item(ui, Some(Icon::Milestone), "Insert milestone above", "", true, Action::InsertMilestone);
                             item(ui, Some(Icon::Layers), "Group under a summary task", "", true, Action::InsertSummary);
@@ -2277,6 +2282,9 @@ impl PlanApp {
             ("Link selected tasks", "⌘L", Icon::Link, Action::Link),
             ("Remove links", "", Icon::Unlink, Action::Unlink),
             ("Delete selected tasks", "⌫", Icon::Trash, Action::Delete),
+            ("Copy selected tasks", "⌘C", Icon::File, Action::Copy),
+            ("Cut selected tasks", "⌘X", Icon::File, Action::Cut),
+            ("Paste copied tasks", "⌘V", Icon::File, Action::Paste),
             ("Task details", "⇧F2", Icon::Info, Action::TaskInfo),
             ("Search tasks", "⌘F", Icon::Search, Action::FocusSearch),
             ("Filter tasks…", "", Icon::Filter, Action::OpenMenu(Menu::Filter)),

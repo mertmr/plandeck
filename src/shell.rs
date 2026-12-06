@@ -28,6 +28,29 @@ impl PlanApp {
         let assistant_page = self.view == View::Assistant;
         let mut clear_sel = false;
         let mut acts = vec![];
+        // Copy, cut and paste whole tasks. A text field being edited gets them as text, except a
+        // list of lines pasted on the blank row at the end, which becomes tasks.
+        if task_view && menu_closed {
+            let n = self.proj.tasks.len();
+            let blank_row = self.edit.as_ref().is_some_and(|e| e.row >= n && e.col == Col::Name && e.text.trim().is_empty());
+            ctx.input_mut(|i| {
+                i.events.retain(|e| match e {
+                    Event::Copy if !editing => {
+                        acts.push(Action::Copy);
+                        false
+                    }
+                    Event::Cut if !editing => {
+                        acts.push(Action::Cut);
+                        false
+                    }
+                    Event::Paste(text) if !editing || (blank_row && text.lines().filter(|l| !l.trim().is_empty()).count() > 1) => {
+                        acts.push(Action::PasteText(text.clone()));
+                        false
+                    }
+                    _ => true,
+                })
+            });
+        }
         ctx.input_mut(|i| {
             let cmd = Modifiers::COMMAND;
             if i.consume_key(cmd | Modifiers::SHIFT, Key::S) {
