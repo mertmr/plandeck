@@ -60,6 +60,14 @@ pub enum Icon {
     Stop,
     /// Half-filled circle: follow the system light/dark setting.
     Auto,
+    /// A funnel: narrow the task list.
+    Filter,
+    /// Lines with an arrow: sort the task list.
+    Sort,
+    /// A ribbon: a saved view.
+    Bookmark,
+    /// Indented rows: group the task list.
+    GroupBy,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
@@ -183,6 +191,25 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             p.add(Shape::line(arc(pt(0.0, -2.0), 2.4 * k, PI, TAU + PI * 0.4, 12), st));
             seg((0.8, 0.2), (0.0, 1.5));
             p.circle_filled(pt(0.0, 4.2), 0.95 * k, color);
+        }
+        Icon::Filter => {
+            line(&[(-7.0, -5.5), (7.0, -5.5), (2.0, 0.5), (2.0, 6.5), (-2.0, 3.5), (-2.0, 0.5), (-7.0, -5.5)]);
+        }
+        Icon::Sort => {
+            seg((-7.0, -5.0), (0.0, -5.0));
+            seg((-7.0, 0.0), (-3.0, 0.0));
+            seg((-7.0, 5.0), (-5.0, 5.0));
+            seg((5.0, -6.0), (5.0, 6.0));
+            line(&[(2.0, 3.0), (5.0, 6.0), (8.0, 3.0)]);
+        }
+        Icon::Bookmark => line(&[(-5.0, -6.0), (5.0, -6.0), (5.0, 6.0), (0.0, 2.0), (-5.0, 6.0), (-5.0, -6.0)]),
+        Icon::GroupBy => {
+            seg((-7.0, -6.0), (-4.0, -6.0));
+            seg((-4.0, -6.0), (-4.0, 6.0));
+            seg((-4.0, 6.0), (-7.0, 6.0));
+            seg((0.0, -4.0), (7.0, -4.0));
+            seg((0.0, 0.0), (7.0, 0.0));
+            seg((0.0, 4.0), (7.0, 4.0));
         }
         Icon::ChevronDown => line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]),
         Icon::ChevronRight => line(&[(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]),

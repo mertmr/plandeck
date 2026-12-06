@@ -178,7 +178,24 @@ pub enum Action {
     /// Move a Grid column to a new position among the movable columns.
     MoveColumn(crate::grid::GCol, usize),
     ShowColumn(crate::grid::GCol, bool),
+    /// Make one Grid column wide enough for its header and the values it shows.
+    AutoFitColumn(crate::grid::GCol),
+    /// Make every visible Grid column wide enough for its contents.
+    AutoFitColumns,
     ResetColumns,
+    /// Sort the Grid by a column: descending, and whether to add it to the current sort.
+    SortGrid(crate::grid::GCol, bool, bool),
+    RemoveGridSort(crate::grid::GCol),
+    ReverseGridSort(crate::grid::GCol),
+    ClearGridSort,
+    /// Clear the search box and the Grid's structured filters.
+    ClearGridFilters,
+    /// Clear the Grid's filter, sort and grouping.
+    ResetGridView,
+    /// Ask for a name, then keep the current Grid filters, sort and grouping.
+    SaveGridView,
+    ApplyGridView(usize),
+    DeleteGridView(usize),
     ToggleCritical,
     ToggleBaseline,
     ToggleSummaryCards,
@@ -192,6 +209,8 @@ pub enum Action {
     /// The AutoSave switch: on (saving an untitled project first) or off.
     ToggleAutoSave,
     CommandPalette,
+    /// Open one of the Grid's menus (from the command palette).
+    OpenMenu(Menu),
     SelectAll,
     FocusSearch,
     GoToToday,
@@ -272,6 +291,14 @@ pub enum Menu {
     Column(crate::grid::GCol),
     /// Show or hide Grid columns (the button in the grid's top-left corner).
     Columns,
+    /// The Grid's status, due, person and "show only" filters.
+    Filter,
+    /// The Grid's sort columns.
+    Sort,
+    /// How the Grid groups tasks.
+    Group,
+    /// Named Grid views.
+    Views,
     /// Things that need attention, with fixes.
     Attention,
     /// Whose cards the Board shows.
@@ -289,6 +316,133 @@ pub enum BoardPeople {
     Nobody,
 }
 
+/// How the Grid groups its tasks.
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum GridGroup {
+    #[default]
+    None,
+    Phase,
+    Person,
+    Status,
+}
+
+impl GridGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            GridGroup::None => "None",
+            GridGroup::Phase => "Phase",
+            GridGroup::Person => "Person",
+            GridGroup::Status => "Status",
+        }
+    }
+}
+
+/// A task's progress bucket, used by the Grid's filter and grouping.
+#[derive(Clone, Copy, PartialEq, Debug, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TaskProgress {
+    NotStarted,
+    InProgress,
+    Done,
+}
+
+impl TaskProgress {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskProgress::NotStarted => "Not started",
+            TaskProgress::InProgress => "In progress",
+            TaskProgress::Done => "Done",
+        }
+    }
+}
+
+/// A due-date range for the Grid's filter.
+#[derive(Clone, Copy, PartialEq, Debug, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DueRange {
+    Overdue,
+    Today,
+    Week,
+    Month,
+}
+
+impl DueRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            DueRange::Overdue => "Overdue",
+            DueRange::Today => "Due today",
+            DueRange::Week => "Due this week",
+            DueRange::Month => "Due in 30 days",
+        }
+    }
+}
+
+/// Who a task is assigned to, for the Grid's person filter.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum PersonPick {
+    /// Tasks nobody is assigned to.
+    Nobody,
+    /// Tasks assigned to this person (by name, so a view travels between plans).
+    Person(String),
+}
+
+impl PersonPick {
+    pub fn label(&self) -> String {
+        match self {
+            PersonPick::Nobody => "No one assigned".into(),
+            PersonPick::Person(name) => name.clone(),
+        }
+    }
+}
+
+/// Conditions that narrow the Grid without changing the plan.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct GridFilter {
+    #[serde(default)]
+    pub status: Option<TaskProgress>,
+    #[serde(default)]
+    pub due: Option<DueRange>,
+    #[serde(default)]
+    pub person: Option<PersonPick>,
+    /// Only tasks on the critical path.
+    #[serde(default)]
+    pub critical: bool,
+    /// Only milestones.
+    #[serde(default)]
+    pub milestone: bool,
+    /// Only tasks with notes.
+    #[serde(default)]
+    pub notes: bool,
+}
+
+impl GridFilter {
+    pub fn is_empty(&self) -> bool {
+        self.status.is_none() && self.due.is_none() && self.person.is_none() && !self.critical && !self.milestone && !self.notes
+    }
+}
+
+/// One column of the Grid's sort order.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GridSort {
+    /// A column key, e.g. "finish" or "custom:Cost code" (see `GCol::key`).
+    pub col: String,
+    #[serde(default)]
+    pub desc: bool,
+}
+
+/// A named Grid view: the filters, sort and grouping to come back to.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SavedView {
+    pub name: String,
+    /// The search box text.
+    #[serde(default)]
+    pub filter: String,
+    #[serde(default)]
+    pub grid_filter: GridFilter,
+    #[serde(default)]
+    pub sort: Vec<GridSort>,
+    #[serde(default)]
+    pub group: GridGroup,
+}
+
 /// Settings kept between sessions (column layout).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Prefs {
@@ -296,6 +450,9 @@ pub struct Prefs {
     pub grid_order: Vec<String>,
     #[serde(default)]
     pub grid_hidden: Vec<String>,
+    /// Widths the person set for Grid columns, by column key (`GCol::key`).
+    #[serde(default)]
+    pub grid_widths: std::collections::HashMap<String, f32>,
     #[serde(default)]
     pub table_order: Vec<Col>,
     /// Recently opened or saved project files, newest first.
@@ -310,6 +467,15 @@ pub struct Prefs {
     /// Hide tasks that are 100% complete in the task views (a view filter, not saved in the project).
     #[serde(default)]
     pub hide_done: bool,
+    /// The Grid's columns to sort by, in order (first is the main sort).
+    #[serde(default)]
+    pub grid_sort: Vec<GridSort>,
+    /// How the Grid groups tasks.
+    #[serde(default)]
+    pub grid_group: GridGroup,
+    /// Named Grid views the person saved.
+    #[serde(default)]
+    pub saved_views: Vec<SavedView>,
     /// Save the open project automatically while it has unsaved changes.
     #[serde(default = "yes")]
     pub autosave: bool,
@@ -351,12 +517,16 @@ impl Default for Prefs {
         Prefs {
             grid_order: vec![],
             grid_hidden: vec![],
+            grid_widths: Default::default(),
             table_order: vec![],
             recent: vec![],
             theme: Default::default(),
             sidebar_collapsed: false,
             hide_summary: false,
             hide_done: false,
+            grid_sort: vec![],
+            grid_group: GridGroup::None,
+            saved_views: vec![],
             autosave: true,
             autosave_seconds: 0,
             simple: true,
@@ -476,6 +646,11 @@ pub struct PlanApp {
     pub offer_undo: bool,
     /// Text typed in the search box; only matching tasks (and their outline parents) are shown.
     pub filter: String,
+    /// The Grid's status, due, person and other filters. Kept for this session; saved views keep
+    /// them for next time, so opening another plan never arrives already filtered.
+    pub grid_filter: GridFilter,
+    /// Grid groups the person folded shut (keys from `grid_rows`).
+    pub grid_groups_closed: std::collections::HashSet<String>,
     pub focus_search: bool,
     pub palette: Option<crate::modern::Palette>,
     /// Whether the dark theme is currently applied (None before the first frame).
@@ -590,6 +765,8 @@ impl PlanApp {
             toast_undo: false,
             offer_undo: false,
             filter: String::new(),
+            grid_filter: GridFilter::default(),
+            grid_groups_closed: Default::default(),
             focus_search: false,
             palette: None,
             dark_applied: None,
@@ -746,6 +923,8 @@ impl PlanApp {
         self.drag = None;
         self.res_sel = None;
         self.board_people = BoardPeople::Everyone;
+        self.grid_groups_closed.clear();
+        self.grid_scroll_y = 0.0;
         if self.sel.iter().any(|&i| i >= self.proj.tasks.len()) {
             self.sel.clear();
         }
@@ -775,32 +954,12 @@ impl PlanApp {
 
     /// Whether task `i` matches the search box (name, people or notes).
     pub fn task_matches(&self, i: usize) -> bool {
-        let q = self.filter.trim().to_lowercase();
-        if q.is_empty() {
-            return true;
-        }
-        let t = &self.proj.tasks[i];
-        t.name.to_lowercase().contains(&q) || self.proj.resource_names(t).to_lowercase().contains(&q) || t.notes.to_lowercase().contains(&q)
+        crate::grid::task_matches_text(&self.proj, i, &self.filter)
     }
 
     /// Colour of each task's top-level group, so a phase reads as one colour everywhere.
     pub fn phase_colors(&self) -> Vec<Color32> {
-        let mut k = 0usize;
-        let mut started = false;
-        let top = self.proj.tasks.iter().map(|t| t.level).min().unwrap_or(1);
-        self.proj
-            .tasks
-            .iter()
-            .map(|t| {
-                if t.level == top {
-                    if started {
-                        k += 1;
-                    }
-                    started = true;
-                }
-                phase(k)
-            })
-            .collect()
+        crate::grid::phase_colors_for(&self.proj)
     }
 
     pub fn filtering(&self) -> bool {
@@ -839,59 +998,7 @@ impl PlanApp {
     }
 
     pub fn visible_rows(&self) -> Vec<usize> {
-        if self.filtering() || self.prefs.hide_done {
-            // shown tasks plus the summary tasks above them, so the outline still reads
-            let n = self.proj.tasks.len();
-            let parents = self.proj.parents();
-            let mut keep = vec![false; n];
-            for i in 0..n {
-                if self.task_matches(i) && !self.done_hidden(i) {
-                    keep[i] = true;
-                    let mut j = parents[i];
-                    while let Some(k) = j {
-                        keep[k] = true;
-                        j = parents[k];
-                    }
-                }
-            }
-            if self.filtering() {
-                return (0..n).filter(|&i| keep[i]).collect();
-            }
-            // only hiding completed tasks: collapsed summaries still fold their children
-            let mut out = vec![];
-            let mut hide_below: Option<u32> = None;
-            for (i, t) in self.proj.tasks.iter().enumerate() {
-                if let Some(l) = hide_below {
-                    if t.level > l {
-                        continue;
-                    }
-                    hide_below = None;
-                }
-                if !keep[i] {
-                    continue;
-                }
-                out.push(i);
-                if t.collapsed && i + 1 < n && self.proj.tasks[i + 1].level > t.level {
-                    hide_below = Some(t.level);
-                }
-            }
-            return out;
-        }
-        let mut out = vec![];
-        let mut hide_below: Option<u32> = None;
-        for (i, t) in self.proj.tasks.iter().enumerate() {
-            if let Some(l) = hide_below {
-                if t.level > l {
-                    continue;
-                }
-                hide_below = None;
-            }
-            out.push(i);
-            if t.collapsed && i + 1 < self.proj.tasks.len() && self.proj.tasks[i + 1].level > t.level {
-                hide_below = Some(t.level);
-            }
-        }
-        out
+        crate::grid::visible_task_rows(&self.proj, &self.filter, &self.grid_filter, self.prefs.hide_done, self.today)
     }
 
     pub fn primary(&self) -> Option<usize> {
@@ -1642,6 +1749,35 @@ impl PlanApp {
             }
             Action::ExpandAll | Action::CollapseAll => {
                 let c = a == Action::CollapseAll;
+                if self.view == View::Grid && self.prefs.grid_group != GridGroup::None {
+                    // grouped Grid: the Expand/Collapse buttons fold the group headings
+                    if c {
+                        let open = std::collections::HashSet::new();
+                        let rows = crate::grid::build_grid_rows(
+                            &self.proj,
+                            &self.filter,
+                            &self.grid_filter,
+                            self.prefs.hide_done,
+                            self.today,
+                            self.prefs.grid_group,
+                            &self.prefs.grid_sort,
+                            &open,
+                        );
+                        self.grid_groups_closed = rows
+                            .iter()
+                            .filter_map(|r| match r {
+                                crate::grid::GridRow::Group { key, .. } => Some(key.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                    } else {
+                        self.grid_groups_closed.clear();
+                    }
+                    if c {
+                        self.sel.clear();
+                    }
+                    return;
+                }
                 for t in self.proj.tasks.iter_mut() {
                     t.collapsed = c && t.summary;
                 }
@@ -1686,6 +1822,23 @@ impl PlanApp {
             }
             Action::MoveColumn(c, to) => self.move_grid_column(c, to),
             Action::ShowColumn(c, show) => self.show_grid_column(c, show),
+            Action::AutoFitColumn(c) => self.auto_fit_grid_column(c, ctx),
+            Action::AutoFitColumns => self.auto_fit_grid_columns(ctx),
+            Action::SortGrid(c, desc, add) => self.sort_grid_column(c, desc, add),
+            Action::RemoveGridSort(c) => self.remove_grid_sort(c),
+            Action::ReverseGridSort(c) => self.reverse_grid_sort(c),
+            Action::ClearGridSort => self.clear_grid_sort(),
+            Action::ClearGridFilters => self.clear_grid_filters(),
+            Action::ResetGridView => self.reset_grid_view(),
+            Action::SaveGridView => {
+                let mut n = self.prefs.saved_views.len() + 1;
+                while self.prefs.saved_views.iter().any(|v| v.name.eq_ignore_ascii_case(&format!("View {n}"))) {
+                    n += 1;
+                }
+                self.dialog = Some(Dialog::SaveView { name: format!("View {n}"), error: String::new() });
+            }
+            Action::ApplyGridView(k) => self.apply_saved_view(k),
+            Action::DeleteGridView(k) => self.delete_saved_view(k),
             Action::ResetColumns => {
                 self.table_order.clear();
                 self.proj.grid_order.clear();
@@ -1752,6 +1905,15 @@ impl PlanApp {
                 self.menu = None;
                 self.palette = if self.palette.is_some() { None } else { Some(crate::modern::Palette::default()) };
             }
+            Action::OpenMenu(m) => {
+                let filter_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet);
+                if matches!(m, Menu::Sort | Menu::Group | Menu::Views) || !filter_view {
+                    self.view = View::Grid;
+                }
+                let r = ctx.content_rect();
+                self.palette = None;
+                self.menu = Some((m, pos2((r.right() - 300.0).max(r.left() + 12.0), r.top() + 120.0)));
+            }
             Action::FocusSearch => self.focus_search = true,
             Action::GoToToday => match self.view {
                 View::Calendar => self.cal_month = self.today,
@@ -1774,9 +1936,22 @@ impl PlanApp {
                     if !self.task_matches(i) {
                         self.filter.clear();
                     }
+                    if !crate::grid::filter_matches(&self.proj, &self.grid_filter, i, self.today) {
+                        self.grid_filter = GridFilter::default();
+                    }
                     if self.done_hidden(i) {
                         self.prefs.hide_done = false;
                         self.save_prefs();
+                    }
+                    // make sure the group (or a summary task's outline) isn't folded shut
+                    if self.prefs.grid_group != GridGroup::None {
+                        if self.proj.tasks[i].summary {
+                            // grouped views show the work, not summary rows
+                            self.prefs.grid_group = GridGroup::None;
+                            self.save_prefs();
+                        } else if let Some(key) = self.grid_group_key(i) {
+                            self.grid_groups_closed.remove(&key);
+                        }
                     }
                     self.sel = vec![i];
                     self.anchor = Some(i);
@@ -1795,7 +1970,7 @@ impl PlanApp {
             }
             Action::SelectAll => {
                 if self.view != View::Resources {
-                    self.sel = self.visible_rows();
+                    self.sel = if self.view == View::Grid { self.grid_task_rows() } else { self.visible_rows() };
                     self.anchor = self.sel.first().copied();
                 }
             }
