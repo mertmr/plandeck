@@ -21,6 +21,8 @@ pub enum Dialog {
     /// "Save as" in the browser: a file name and a format, then the file downloads.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     SaveAs { name: String, ext: &'static str },
+    /// Name the current Grid filters, sort and grouping so they can be applied again.
+    SaveView { name: String, error: String },
 }
 
 #[derive(Clone)]
@@ -725,6 +727,7 @@ impl PlanApp {
                             bullet(ui, &crate::modern::keys("Press ⌘K to find any command or task by typing; ⌘F searches the task list."));
                             bullet(ui, "Select a row and just start typing to rename it; Enter edits, Tab moves to the next cell.");
                             bullet(ui, "Click the circle in front of a task to mark it complete. Right-click a task for more.");
+                            bullet(ui, "In the Grid, Filter, Sort and Group narrow and rearrange the list; save the combination as a view to come back to it.");
                             bullet(ui, "Type a whole sentence as a new task: \"Bake cake 2 days after Buy flour @Sam\".");
                             bullet(ui, "Simple mode (in the sidebar) shows just the basics in everyday words; turn it off for every Microsoft Project tool.");
                             section(ui, "Keyboard shortcuts", None);
@@ -751,6 +754,38 @@ impl PlanApp {
                     })
                 });
                 if r.inner || r.closed {
+                    keep = false;
+                }
+            }
+            Dialog::SaveView { name, error } => {
+                let mut save = false;
+                let r = dialog(ctx, "saveview", 480.0, "Save view", Some("Keep this filter, sort and grouping so you can come back to it."), |ui| {
+                    body(ui, |ui| {
+                        field(ui, "Name", |ui| {
+                            let resp = ui.add(input(name).desired_width(300.0));
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                save = true;
+                            }
+                        });
+                        if !error.is_empty() {
+                            para(ui, error);
+                        }
+                    });
+                    footer(ui, |ui| {
+                        if btn(ui, "Save view", Btn::Primary).clicked() {
+                            save = true;
+                        }
+                        btn(ui, "Cancel", Btn::Secondary).clicked()
+                    })
+                });
+                if save {
+                    if name.trim().is_empty() {
+                        *error = "Give the view a name.".into();
+                    } else {
+                        self.save_grid_view(name);
+                        keep = false;
+                    }
+                } else if r.inner || r.closed {
                     keep = false;
                 }
             }

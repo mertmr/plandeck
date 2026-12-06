@@ -1124,7 +1124,7 @@ impl PlanApp {
             .id(id)
             .frame(Frame::NONE)
             .font(rg(13.5))
-            .hint_text(RichText::new("Search tasks, people, notes").color(t.ink3))
+            .hint_text(RichText::new("Search tasks, people, notes or fields").color(t.ink3))
             .margin(vec2(2.0, 0.0))
             .vertical_align(Align::Center)
             .desired_width(er.width());
@@ -1281,7 +1281,7 @@ impl PlanApp {
         let left_full = if task_view {
             let mut w = bw(Some(Icon::Plus), "Task") + bw(Some(Icon::Milestone), "Milestone") + 22.0;
             if self.view != View::Board && !self.simple() {
-                w += bw(Some(Icon::Layers), "Group") + 22.0 + 4.0 * bw(Some(Icon::Link), "");
+                w += bw(Some(Icon::Layers), "Summary") + 22.0 + 4.0 * bw(Some(Icon::Link), "");
             }
             w + bw(Some(Icon::Check), done_label) + bw(Some(Icon::Info), "Details") + bw(Some(Icon::Trash), "")
         } else {
@@ -1300,9 +1300,18 @@ impl PlanApp {
             if self.view != View::Board {
                 right_full += bw(Some(Icon::ChevronDown), "Expand") + bw(Some(Icon::ChevronRight), "Collapse") + bw(Some(Icon::Check), &self.done_toggle_label());
             }
+            if self.view == View::Grid {
+                right_full += bw(Some(Icon::Bookmark), "Views")
+                    + bw(Some(Icon::GroupBy), "Group")
+                    + bw(Some(Icon::Sort), "Sort")
+                    + bw(Some(Icon::Filter), "Filter")
+                    + 22.0;
+            } else if self.view == View::TaskSheet {
+                right_full += bw(Some(Icon::Filter), "Filter") + 22.0;
+            }
             compact = phone || row.r - row.l - 8.0 - right_full < left_full;
         } else if matches!(self.view, View::Gantt | View::Tracking) {
-            let mut right_full = bw(Some(Icon::Fit), "All") + bw(None, "Months") + bw(None, "Weeks") + bw(None, "Days") + bw(None, "Today") + 22.0;
+            let mut right_full = bw(Some(Icon::Fit), "All") + bw(None, "Months") + bw(None, "Weeks") + bw(None, "Days") + bw(None, "Today") + bw(Some(Icon::Filter), "Filter") + 44.0;
             if !self.simple() {
                 right_full += bw(Some(Icon::Sparkle), "Overview") + bw(Some(Icon::Flag), "Baseline") + bw(Some(Icon::Target), "Critical");
             }
@@ -1322,6 +1331,11 @@ impl PlanApp {
         // view-specific tools on the right
         match self.view {
             View::Gantt | View::Tracking => {
+                let filter = row.right(ui, "timeline_filter", Btn::Ghost, Some(Icon::Filter), lbl("Filter"), true, self.grid_filter_active()).on_hover_text("Show only tasks that match a status, due date, person or flag");
+                if filter.clicked() {
+                    self.toggle_menu(Menu::Filter, pos2(filter.rect.left(), filter.rect.bottom() + 6.0));
+                }
+                row.divider_right(ui);
                 // zoom: named steps instead of magnifying glasses (⌘+ / ⌘− still work)
                 let zooms: [(&str, &str, Option<usize>, &str); 4] = [
                     ("z_all", "All", None, "Fit the whole project in the window"),
@@ -1405,11 +1419,37 @@ impl PlanApp {
             View::Grid | View::TaskSheet => {
                 self.done_toggle(ui, &mut row, compact && !self.prefs.hide_done || very_compact);
                 if !very_compact {
-                    if row.right(ui, "collapse_all", Btn::Ghost, Some(Icon::ChevronRight), lbl("Collapse"), true, false).on_hover_text("Collapse all summary tasks").clicked() {
+                    let grouped = self.view == View::Grid && self.prefs.grid_group != GridGroup::None;
+                    if row.right(ui, "collapse_all", Btn::Ghost, Some(Icon::ChevronRight), lbl("Collapse"), true, false).on_hover_text(if grouped { "Fold every group" } else { "Collapse all summary tasks" }).clicked() {
                         self.actions.push(Action::CollapseAll);
                     }
-                    if row.right(ui, "expand_all", Btn::Ghost, Some(Icon::ChevronDown), lbl("Expand"), true, false).on_hover_text("Expand all summary tasks").clicked() {
+                    if row.right(ui, "expand_all", Btn::Ghost, Some(Icon::ChevronDown), lbl("Expand"), true, false).on_hover_text(if grouped { "Open every group" } else { "Expand all summary tasks" }).clicked() {
                         self.actions.push(Action::ExpandAll);
+                    }
+                }
+                if self.view == View::Grid {
+                    row.divider_right(ui);
+                    let views = row.right(ui, "grid_views", Btn::Ghost, Some(Icon::Bookmark), lbl("Views"), true, matches!(self.menu, Some((Menu::Views, _)))).on_hover_text("Saved views: filters, sort and grouping");
+                    if views.clicked() {
+                        self.toggle_menu(Menu::Views, pos2(views.rect.left(), views.rect.bottom() + 6.0));
+                    }
+                    let group = row.right(ui, "grid_group", Btn::Ghost, Some(Icon::GroupBy), lbl("Group"), true, self.prefs.grid_group != GridGroup::None).on_hover_text("Group the task list by phase, person or status");
+                    if group.clicked() {
+                        self.toggle_menu(Menu::Group, pos2(group.rect.left(), group.rect.bottom() + 6.0));
+                    }
+                    let sort = row.right(ui, "grid_sort", Btn::Ghost, Some(Icon::Sort), lbl("Sort"), true, !self.grid_sort_specs().is_empty()).on_hover_text("Sort by a column, or add another column to the sort");
+                    if sort.clicked() {
+                        self.toggle_menu(Menu::Sort, pos2(sort.rect.left(), sort.rect.bottom() + 6.0));
+                    }
+                    let filter = row.right(ui, "grid_filter", Btn::Ghost, Some(Icon::Filter), lbl("Filter"), true, self.grid_filter_active()).on_hover_text("Show only tasks that match a status, due date, person or flag");
+                    if filter.clicked() {
+                        self.toggle_menu(Menu::Filter, pos2(filter.rect.left(), filter.rect.bottom() + 6.0));
+                    }
+                } else if self.view == View::TaskSheet {
+                    row.divider_right(ui);
+                    let filter = row.right(ui, "sheet_filter", Btn::Ghost, Some(Icon::Filter), lbl("Filter"), true, self.grid_filter_active()).on_hover_text("Show only tasks that match a status, due date, person or flag");
+                    if filter.clicked() {
+                        self.toggle_menu(Menu::Filter, pos2(filter.rect.left(), filter.rect.bottom() + 6.0));
                     }
                 }
             }
@@ -1440,7 +1480,7 @@ impl PlanApp {
                 self.actions.push(Action::InsertMilestone);
             }
             if self.view != View::Board && !self.simple() {
-                if row.left(ui, "sum", Btn::Ghost, Some(Icon::Layers), lbl("Group"), true, false).on_hover_text("Group the selected tasks under a new summary task").clicked() {
+                if row.left(ui, "sum", Btn::Ghost, Some(Icon::Layers), lbl("Summary"), true, false).on_hover_text("Put the selected tasks under a new summary task").clicked() {
                     self.actions.push(Action::InsertSummary);
                 }
                 row.divider_left(ui);
@@ -1680,9 +1720,52 @@ impl PlanApp {
         let mut autosave_pick: Option<u32> = None;
         let mut autosave_toggle = false;
         let mut delete = false;
+        let mut view_apply: Option<usize> = None;
+        let mut view_delete: Option<usize> = None;
+        // Grid view state lives here while the menu is open; it is written back after it closes.
+        let mut grid_filter = self.grid_filter.clone();
+        let mut grid_group = self.prefs.grid_group;
+        let grid_sort = self.prefs.grid_sort.clone();
+        let grid_group_before = grid_group;
+        let column_sort = match m {
+            Menu::Column(c) => self.grid_sort_pos(c),
+            _ => None,
+        };
+        let sort_rows: Vec<(String, crate::grid::GCol)> = self
+            .grid_sort_specs()
+            .iter()
+            .map(|(c, desc)| (format!("{} {}", self.gcol_title(*c), if *desc { "↓" } else { "↑" }), *c))
+            .collect();
+        let sort_any = !self.prefs.grid_sort.is_empty();
+        // people and counts for the filter menu
+        let (filter_total, filter_nobody, filter_people): (usize, usize, Vec<(String, String, usize)>) = if m == Menu::Filter {
+            let base: Vec<usize> = (0..self.proj.tasks.len())
+                .filter(|&i| !self.proj.tasks[i].summary && self.task_matches(i) && !self.done_hidden(i))
+                .collect();
+            let people = self
+                .proj
+                .resources
+                .iter()
+                .map(|r| {
+                    let n = base.iter().filter(|&&i| self.proj.tasks[i].assignments.iter().any(|a| a.res == r.uid)).count();
+                    (r.name.clone(), r.name.clone(), n)
+                })
+                .collect();
+            let nobody = base.iter().filter(|&&i| self.proj.tasks[i].assignments.is_empty()).count();
+            (base.len(), nobody, people)
+        } else {
+            (0, 0, vec![])
+        };
+        let saved_views: Vec<String> = if m == Menu::Views { self.prefs.saved_views.iter().map(|v| v.name.clone()).collect() } else { vec![] };
         let screen = ctx.content_rect();
         let from_below = at.y > screen.center().y;
         let max_h = if from_below { at.y - screen.top() - 16.0 } else { screen.bottom() - at.y - 16.0 };
+        // Menus can change height (a view is saved, a list is filtered); a fresh scroll area for
+        // each shape stops the previous opening's height being reused.
+        let menu_salt = match m {
+            Menu::Views => format!("views:{}", saved_views.len()),
+            _ => format!("{m:?}"),
+        };
         let area = Area::new(Id::new("chrome_menu"))
             .order(Order::Foreground)
             .fixed_pos(at)
@@ -1697,7 +1780,7 @@ impl PlanApp {
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_width(258.0);
-                    ScrollArea::vertical().max_height(max_h.max(200.0) - 12.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ScrollArea::vertical().id_salt(menu_salt).max_height(max_h.max(200.0) - 12.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(258.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut item = |ui: &mut Ui, ic: Option<Icon>, label: &str, key: &str, enabled: bool, act: Action| {
@@ -1811,7 +1894,148 @@ impl PlanApp {
                                 }
                             }
                         }
+                        Menu::Filter => {
+                            ui.set_width(280.0);
+                            heading(ui, "Quick filters");
+                            if menu_item(ui, Some(Icon::Alert), "Overdue", "", true, grid_filter.due == Some(DueRange::Overdue)) {
+                                grid_filter.due = Some(DueRange::Overdue);
+                            }
+                            if menu_item(ui, Some(Icon::Calendar), "Due this week", "", true, grid_filter.due == Some(DueRange::Week)) {
+                                grid_filter.due = Some(DueRange::Week);
+                            }
+                            if menu_item(ui, Some(Icon::People), "No one assigned", "", true, grid_filter.person == Some(PersonPick::Nobody)) {
+                                grid_filter.person = Some(PersonPick::Nobody);
+                            }
+                            if menu_item(ui, Some(Icon::Target), "Not started", "", true, grid_filter.status == Some(TaskProgress::NotStarted)) {
+                                grid_filter.status = Some(TaskProgress::NotStarted);
+                            }
+                            if menu_item(ui, Some(Icon::Clock), "In progress", "", true, grid_filter.status == Some(TaskProgress::InProgress)) {
+                                grid_filter.status = Some(TaskProgress::InProgress);
+                            }
+                            separator(ui);
+                            heading(ui, "Status");
+                            for (v, label) in [(None, "Any status"), (Some(TaskProgress::NotStarted), "Not started"), (Some(TaskProgress::InProgress), "In progress"), (Some(TaskProgress::Done), "Done")] {
+                                if menu_item(ui, None, label, "", true, grid_filter.status == v) {
+                                    grid_filter.status = v;
+                                }
+                            }
+                            separator(ui);
+                            heading(ui, "Due");
+                            for (v, label) in [(None, "Any due date"), (Some(DueRange::Overdue), "Overdue"), (Some(DueRange::Today), "Due today"), (Some(DueRange::Week), "Due this week"), (Some(DueRange::Month), "Due in 30 days")] {
+                                if menu_item(ui, None, label, "", true, grid_filter.due == v) {
+                                    grid_filter.due = v;
+                                }
+                            }
+                            separator(ui);
+                            heading(ui, "Assigned to");
+                            if person_item(ui, None, "Anyone", filter_total, grid_filter.person.is_none()) {
+                                grid_filter.person = None;
+                            }
+                            if person_item(ui, None, "No one assigned", filter_nobody, grid_filter.person == Some(PersonPick::Nobody)) {
+                                grid_filter.person = Some(PersonPick::Nobody);
+                            }
+                            for (name, label, n) in &filter_people {
+                                let pick = PersonPick::Person(name.clone());
+                                if person_item(ui, Some(name), label, *n, grid_filter.person.as_ref() == Some(&pick)) {
+                                    grid_filter.person = Some(pick);
+                                }
+                            }
+                            separator(ui);
+                            heading(ui, "Show only");
+                            let mut crit = grid_filter.critical;
+                            check_item(ui, "Critical path", &mut crit);
+                            grid_filter.critical = crit;
+                            let mut milestone = grid_filter.milestone;
+                            check_item(ui, "Milestones", &mut milestone);
+                            grid_filter.milestone = milestone;
+                            let mut notes = grid_filter.notes;
+                            check_item(ui, "Tasks with notes", &mut notes);
+                            grid_filter.notes = notes;
+                            separator(ui);
+                            check_item(ui, "Completed tasks", &mut done_on);
+                            separator(ui);
+                            item(ui, Some(Icon::Close), "Clear filters", "", true, Action::ClearGridFilters);
+                            item(ui, Some(Icon::Bookmark), "Save this view…", "", true, Action::SaveGridView);
+                        }
+                        Menu::Sort => {
+                            heading(ui, "Sorted by");
+                            if sort_rows.is_empty() {
+                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                                ui.painter().text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, "Outline order", rg(12.5), t.ink3);
+                            }
+                            for (k, (title, col)) in sort_rows.iter().enumerate() {
+                                let label = format!("{}. {title}", k + 1);
+                                item(ui, Some(Icon::Close), &label, "Remove", true, Action::RemoveGridSort(*col));
+                            }
+                            if sort_any {
+                                separator(ui);
+                                item(ui, Some(Icon::Close), "Clear the sort", "", true, Action::ClearGridSort);
+                            }
+                            separator(ui);
+                            heading(ui, "Quick sort");
+                            for (label, col) in [
+                                ("Name (A–Z)", crate::grid::GCol::Name),
+                                ("Start (earliest)", crate::grid::GCol::Start),
+                                ("Finish (earliest)", crate::grid::GCol::Finish),
+                                ("Duration (shortest)", crate::grid::GCol::Duration),
+                                ("Person (A–Z)", crate::grid::GCol::Assigned),
+                                ("Done (least first)", crate::grid::GCol::Pct),
+                            ] {
+                                item(ui, Some(Icon::Sort), label, "", true, Action::SortGrid(col, false, false));
+                            }
+                            for (label, col) in [
+                                ("Finish (latest)", crate::grid::GCol::Finish),
+                                ("Duration (longest)", crate::grid::GCol::Duration),
+                            ] {
+                                item(ui, Some(Icon::Sort), label, "", true, Action::SortGrid(col, true, false));
+                            }
+                            separator(ui);
+                            if sort_any {
+                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+                                ui.painter().text(pos2(r.left() + 12.0, r.top() + 13.0), Align2::LEFT_CENTER, "Add more columns from a column's menu.", rg(12.0), t.ink3);
+                                ui.painter().text(pos2(r.left() + 12.0, r.top() + 32.0), Align2::LEFT_CENTER, "Sorting flattens the outline.", rg(12.0), t.ink3);
+                            }
+                        }
+                        Menu::Group => {
+                            heading(ui, "Group tasks by");
+                            for (g, label, key) in [
+                                (GridGroup::None, "None", "Outline"),
+                                (GridGroup::Phase, "Phase", "Summaries"),
+                                (GridGroup::Person, "Person", "First assigned"),
+                                (GridGroup::Status, "Status", "Progress"),
+                            ] {
+                                if menu_item(ui, Some(if g == GridGroup::None { Icon::Grid } else { Icon::GroupBy }), label, key, true, grid_group == g) {
+                                    grid_group = g;
+                                }
+                            }
+                            separator(ui);
+                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+                            ui.painter().text(pos2(r.left() + 12.0, r.top() + 14.0), Align2::LEFT_CENTER, "Work tasks only; summaries are left out.", rg(12.0), t.ink3);
+                            ui.painter().text(pos2(r.left() + 12.0, r.top() + 33.0), Align2::LEFT_CENTER, "Multi-person tasks use their first person.", rg(12.0), t.ink3);
+                        }
+                        Menu::Views => {
+                            heading(ui, "Saved views");
+                            item(ui, Some(Icon::Plus), "Save this view…", "", true, Action::SaveGridView);
+                            if saved_views.is_empty() {
+                                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+                                ui.painter().text(pos2(r.left() + 12.0, r.top() + 14.0), Align2::LEFT_CENTER, "No saved views yet.", rg(12.5), t.ink3);
+                                ui.painter().text(pos2(r.left() + 12.0, r.top() + 33.0), Align2::LEFT_CENTER, "Set filters, sort or grouping, then save.", rg(12.0), t.ink3);
+                            } else {
+                                separator(ui);
+                                for (k, name) in saved_views.iter().enumerate() {
+                                    match view_item(ui, name, k) {
+                                        Some(ViewChoice::Apply(k)) => view_apply = Some(k),
+                                        Some(ViewChoice::Delete(k)) => view_delete = Some(k),
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
                         Menu::Columns => {
+                            heading(ui, "Sort by name");
+                            item(ui, Some(Icon::Sort), "Name (A–Z)", "", true, Action::SortGrid(crate::grid::GCol::Name, false, false));
+                            item(ui, None, "Name (Z–A)", "", true, Action::SortGrid(crate::grid::GCol::Name, true, false));
+                            separator(ui);
                             heading(ui, "Show columns");
                             for (c, title, shown) in &col_list {
                                 let mut on = *shown;
@@ -1824,6 +2048,19 @@ impl PlanApp {
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
                         }
                         Menu::Column(c) => {
+                            if let Some((_, desc)) = column_sort {
+                                item(ui, Some(Icon::Sort), if desc { "Sorted, reverse" } else { "Sorted" }, "", false, Action::ClearGridSort);
+                                item(ui, None, "Turn the sort around", "", true, Action::ReverseGridSort(c));
+                                item(ui, Some(Icon::Close), "Remove this sort", "", true, Action::RemoveGridSort(c));
+                            } else {
+                                item(ui, Some(Icon::Sort), "Sort ascending", "", true, Action::SortGrid(c, false, false));
+                                item(ui, None, "Sort descending", "", true, Action::SortGrid(c, true, false));
+                                if !sort_rows.is_empty() {
+                                    item(ui, None, "Add to the sort", "", true, Action::SortGrid(c, false, true));
+                                    item(ui, None, "Add to the sort, largest first", "", true, Action::SortGrid(c, true, true));
+                                }
+                            }
+                            separator(ui);
                             let pos = visible_cols.iter().position(|x| *x == c).unwrap_or(0);
                             let last = visible_cols.len().saturating_sub(1);
                             item(ui, Some(Icon::ChevronLeft), "Move left", "", pos > 0, Action::MoveColumn(c, pos.saturating_sub(1)));
@@ -1922,6 +2159,14 @@ impl PlanApp {
                     });
                 });
         });
+        if let Some(k) = view_apply {
+            acts.push(Action::ApplyGridView(k));
+            close = true;
+        }
+        if let Some(k) = view_delete {
+            acts.push(Action::DeleteGridView(k));
+            close = true;
+        }
         if let Some(m) = theme_pick {
             acts.push(Action::SetTheme(m));
         }
@@ -1959,6 +2204,19 @@ impl PlanApp {
         }
         for (c, on) in col_toggles {
             acts.push(Action::ShowColumn(c, on));
+        }
+        let grid_changed = grid_filter != self.grid_filter || grid_group != self.prefs.grid_group || grid_sort != self.prefs.grid_sort;
+        if grid_changed {
+            self.grid_filter = grid_filter;
+            self.prefs.grid_group = grid_group;
+            self.prefs.grid_sort = grid_sort;
+            if grid_group != grid_group_before {
+                self.grid_groups_closed.clear();
+            }
+            let shown = self.grid_task_rows();
+            self.sel.retain(|i| shown.contains(i));
+            self.grid_scroll_y = 0.0;
+            self.save_prefs();
         }
         let rect = area.response.rect;
         let (pressed, pos, esc) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.key_pressed(Key::Escape)));
@@ -2010,6 +2268,10 @@ impl PlanApp {
             ("Delete selected tasks", "⌫", Icon::Trash, Action::Delete),
             ("Task details", "⇧F2", Icon::Info, Action::TaskInfo),
             ("Search tasks", "⌘F", Icon::Search, Action::FocusSearch),
+            ("Filter tasks…", "", Icon::Filter, Action::OpenMenu(Menu::Filter)),
+            ("Sort tasks…", "", Icon::Sort, Action::OpenMenu(Menu::Sort)),
+            ("Group tasks…", "", Icon::GroupBy, Action::OpenMenu(Menu::Group)),
+            ("Saved views…", "", Icon::Bookmark, Action::OpenMenu(Menu::Views)),
             ("Toggle critical path", "", Icon::Target, Action::ToggleCritical),
             ("Toggle baseline bars", "", Icon::Flag, Action::ToggleBaseline),
             ("Toggle summary cards", "", Icon::Sparkle, Action::ToggleSummaryCards),
@@ -2053,6 +2315,11 @@ impl PlanApp {
         for (label, key, ic, a) in acts {
             add("Actions", label, key, ic, PalKind::Act(a), 0);
         }
+        for (k, view) in self.prefs.saved_views.iter().enumerate() {
+            add("Views", &format!("View: {}", view.name), "", Icon::Bookmark, PalKind::Act(Action::ApplyGridView(k)), 10);
+        }
+        add("Views", "Save this Grid view…", "", Icon::Bookmark, PalKind::Act(Action::SaveGridView), 0);
+        add("Views", "Clear Grid filters, sort and grouping", "", Icon::Close, PalKind::Act(Action::ResetGridView), 0);
         if !q.is_empty() {
             for path in self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()) {
                 let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -2420,6 +2687,38 @@ fn menu_item(ui: &mut Ui, ic: Option<Icon>, label: &str, key: &str, enabled: boo
 
 /// A menu row for a person (with their avatar) or a group of people (with the people icon),
 /// and how many cards it would show.
+/// What a saved-view row wants to do.
+enum ViewChoice {
+    Apply(usize),
+    Delete(usize),
+}
+
+/// A saved-view row: click the name to apply it, or the bin to delete it.
+fn view_item(ui: &mut Ui, name: &str, k: usize) -> Option<ViewChoice> {
+    let t = th();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, 7.0, t.hover);
+    }
+    icon(p, Icon::Bookmark, pos2(r.left() + 18.0, r.center().y), 14.0, t.ink2);
+    let g = trunc(p, name, rg(13.5), t.ink, r.width() - 74.0);
+    p.galley(pos2(r.left() + 36.0, r.center().y - g.size().y / 2.0), g, t.ink);
+    let tr = Rect::from_center_size(pos2(r.right() - 17.0, r.center().y), vec2(28.0, 28.0));
+    let del = ui.interact(tr, Id::new(("delete_view", k)), Sense::click());
+    if del.hovered() {
+        p.rect_filled(tr, 6.0, t.danger_soft);
+    }
+    icon(p, Icon::Trash, tr.center(), 13.0, if del.hovered() { t.danger } else { t.ink3 });
+    if del.clicked() {
+        Some(ViewChoice::Delete(k))
+    } else if resp.clicked() {
+        Some(ViewChoice::Apply(k))
+    } else {
+        None
+    }
+}
+
 fn person_item(ui: &mut Ui, who: Option<&str>, label: &str, count: usize, checked: bool) -> bool {
     let t = th();
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
