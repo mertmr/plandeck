@@ -1284,24 +1284,35 @@ mod tests {
     fn auth_status() {
         let c = PathBuf::from("claude");
         assert_eq!(setup_from_status(c.clone(), r#"{"loggedIn": false}"#), Setup::SignedOut(c.clone()));
-        let dir = std::env::temp_dir().join("plandeck-no-settings");
-        let st = |j: &str| setup_from_status(c.clone(), &j.replace("DIR", &dir.display().to_string()));
+        let dir = std::env::temp_dir().join("plandeck-no-settings").display().to_string();
+        let status = |auth: &str, provider: &str, config: &str| {
+            serde_json::json!({
+                "loggedIn": true,
+                "authMethod": auth,
+                "apiProvider": provider,
+                "configDirectory": config,
+            })
+        };
+        let st = |j: &serde_json::Value| setup_from_status(c.clone(), &j.to_string());
         let gateway = std::env::var_os("ANTHROPIC_BASE_URL").is_some();
         if !gateway {
-            assert!(matches!(st(r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "configDirectory": "DIR"}"#),
+            assert!(matches!(st(&status("claude.ai", "firstParty", &dir)),
                 Setup::Ready { how, own_login: true, custom: false, .. } if how == "your Claude account"));
-            assert!(matches!(st(r#"{"loggedIn": true, "authMethod": "api_key", "apiProvider": "firstParty", "configDirectory": "DIR"}"#),
+            assert!(matches!(st(&status("api_key", "firstParty", &dir)),
                 Setup::Ready { how, own_login: false, .. } if how == "an API key"));
         }
-        assert!(matches!(st(r#"{"loggedIn": true, "authMethod": "third_party", "apiProvider": "foundry", "configDirectory": "DIR"}"#),
+        assert!(matches!(st(&status("third_party", "foundry", &dir)),
             Setup::Ready { how, own_login: false, custom: true, .. } if how == "Microsoft Foundry"));
         // A gateway set in Claude Code's own settings file.
         let gw = std::env::temp_dir().join("plandeck-gw-settings");
         std::fs::create_dir_all(&gw).unwrap();
         std::fs::write(gw.join("settings.json"), r#"{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com"}}"#).unwrap();
-        let j = r#"{"loggedIn": true, "authMethod": "api_key", "apiProvider": "firstParty", "configDirectory": "GW"}"#.replace("GW", &gw.display().to_string());
-        assert!(matches!(setup_from_status(c.clone(), &j), Setup::Ready { how, custom: true, .. } if how == "your API gateway"));
-        assert_eq!(parse_path("motd\n__M__/a/bin:/b/bin\n", "__M__"), vec![PathBuf::from("/a/bin"), PathBuf::from("/b/bin")]);
+        let gw = gw.display().to_string();
+        assert!(matches!(setup_from_status(c.clone(), &status("api_key", "firstParty", &gw).to_string()),
+            Setup::Ready { how, custom: true, .. } if how == "your API gateway"));
+        let paths = [PathBuf::from("a"), PathBuf::from("b")];
+        let joined = std::env::join_paths(&paths).unwrap();
+        assert_eq!(parse_path(&format!("motd\n__M__{}\n", joined.to_string_lossy()), "__M__"), paths);
         assert!(matches!(setup_from_status(c, "error: unknown command"), Setup::Ready { .. }));
     }
 
