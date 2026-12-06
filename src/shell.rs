@@ -412,6 +412,7 @@ impl eframe::App for PlanApp {
                 View::Board => self.board_view(&mut cui),
                 View::Gantt | View::Tracking | View::TaskSheet => self.task_view(&mut cui),
                 View::Resources => self.resource_sheet(&mut cui),
+                View::Workload => self.workload_view(&mut cui),
                 View::Network => self.network(&mut cui),
                 View::Calendar => self.calendar_view(&mut cui),
                 View::Assistant => self.assistant_view(&mut cui),

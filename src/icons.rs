@@ -74,6 +74,8 @@ pub enum Icon {
     Cut,
     /// A clipboard: paste.
     Paste,
+    /// Rising bars: how much work each person has.
+    Chart,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
@@ -230,6 +232,12 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
         Icon::Paste => {
             rrect(p, rect(-6.0, -5.5, 6.0, 7.0), 2.0 * k, st);
             rrect(p, rect(-2.5, -7.5, 2.5, -3.5), 1.2 * k, st);
+        }
+        Icon::Chart => {
+            seg((-6.0, 6.0), (-6.0, 0.0));
+            seg((-1.0, 6.0), (-1.0, -4.0));
+            seg((4.0, 6.0), (4.0, -1.0));
+            seg((-7.0, 7.0), (7.0, 7.0));
         }
         Icon::ChevronDown => line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]),
         Icon::ChevronRight => line(&[(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]),

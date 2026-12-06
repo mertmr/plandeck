@@ -556,6 +556,7 @@ pub fn view_in_simple(v: View) -> bool {
 pub fn view_title(v: View) -> (&'static str, Icon) {
     match v {
         View::Resources => ("People", Icon::People),
+        View::Workload => ("Workload", Icon::Chart),
         View::Assistant => ("Assistant", Icon::Chat),
         _ => NAV.iter().find(|n| n.0 == v).map(|n| (n.1, n.2)).unwrap_or(("Grid", Icon::Grid)),
     }
@@ -750,6 +751,9 @@ impl PlanApp {
         let people = self.proj.resources.len();
         if nav_item(ui, &mut y, "people", Icon::People, "People", self.view == View::Resources, Some(people.to_string()), if over { Some(t.danger) } else { None }, "People  (⌘8)") {
             self.actions.push(Action::SetView(View::Resources));
+        }
+        if nav_item(ui, &mut y, "workload", Icon::Chart, "Workload", self.view == View::Workload, None, if over { Some(t.danger) } else { None }, "Workload  ·  Who is busy when") {
+            self.actions.push(Action::SetView(View::Workload));
         }
         y += 10.0;
         if !collapsed {
@@ -1414,6 +1418,23 @@ impl PlanApp {
                 }
                 if row.right(ui, "res_add", Btn::Soft, Some(Icon::Plus), "Person", true, false).on_hover_text("Add a person or resource").clicked() {
                     self.actions.push(Action::AddResource);
+                }
+            }
+            View::Workload => {
+                if row.right(ui, "workload_today", Btn::Ghost, Some(Icon::Today), if very_compact { "" } else { "Today" }, true, false).on_hover_text("Scroll to this week").clicked() {
+                    self.work_scroll_x = self.work_today_scroll;
+                }
+                if !very_compact {
+                    row.divider_right(ui);
+                    let legend = [(t.success, "Planned"), (t.warn, "Full"), (t.danger, "Overbooked")];
+                    for (c, l) in legend.iter().rev() {
+                        let g = p.layout_no_wrap(l.to_string(), rg(12.5), t.ink2);
+                        let w = g.size().x + 18.0;
+                        let x = row.r - w;
+                        p.circle_filled(pos2(x + 5.0, rect.center().y), 4.0, *c);
+                        p.galley(pos2(x + 14.0, rect.center().y - g.size().y / 2.0), g, t.ink2);
+                        row.r -= w + 12.0;
+                    }
                 }
             }
             View::Grid | View::TaskSheet => {
@@ -2274,6 +2295,7 @@ impl PlanApp {
             add("Go to", &format!("{label} view"), &format!("⌘{}", k + 1), *ic, PalKind::Act(Action::SetView(*v)), 20);
         }
         add("Go to", "People view", "⌘8", Icon::People, PalKind::Act(Action::SetView(View::Resources)), 20);
+        add("Go to", "Workload view", "", Icon::Chart, PalKind::Act(Action::SetView(View::Workload)), 20);
         if !ON_WEB {
             add("Go to", "Assistant", "⌘9", Icon::Chat, PalKind::Act(Action::SetView(View::Assistant)), 20);
         }

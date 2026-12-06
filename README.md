@@ -9,7 +9,8 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
 
 ### Microsoft Project files
 
-- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx` and Project XML (MSPDI) files, and saves
+- Opens `.mpp` (Project 2000 to the current version), `.mpt`, `.mpx` and Project XML (MSPDI) files, plus CSV
+  or TSV task lists from a spreadsheet, and saves
   `.mpp` (Project 2010 format, which every current version opens), `.mpt`, `.mpx`, Project XML, CSV and its own
   `.plandeck` format
 - Exports tasks and milestones as a calendar (`.ics`) for Apple Calendar, Outlook, Google Calendar and other
@@ -47,6 +48,8 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
   show only one person's cards
 - **Gantt** with a timeline strip, **Tracking Gantt** (against the baseline), **Task Sheet**, **Calendar**,
   **Network Diagram** and **Resource Sheet**
+- **Workload**: what each person is booked for, week by week, against the hours they are available,
+  with weeks when someone is overbooked in red
 - In the Gantt chart, drag a bar to move a task, drag its end to change its length, and drag from one bar
   to another to link them; zoom the timescale and jump to today
 - Search tasks by name, people, notes or custom fields; hide completed tasks; project summary cards

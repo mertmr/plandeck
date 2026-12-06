@@ -1061,7 +1061,7 @@ impl PlanApp {
 
         // open a file
         let or = Rect::from_min_size(pos2(full.center().x - 110.0, y), vec2(220.0, 38.0));
-        if draw_button(ui, or, Id::new("welcome_open"), Btn::Outline, Some(Icon::Folder), "Open a project file…", true, false).on_hover_text("Microsoft Project (.mpp, .mpt, .xml, .mpx) or PlanDeck files").clicked() {
+        if draw_button(ui, or, Id::new("welcome_open"), Btn::Outline, Some(Icon::Folder), "Open a project file…", true, false).on_hover_text("Microsoft Project (.mpp, .mpt, .xml, .mpx), a task list (.csv, .tsv) or PlanDeck files").clicked() {
             self.actions.push(Action::Open);
         }
         y = or.bottom() + 14.0;

@@ -9,6 +9,7 @@ mod assistant;
 mod calendar;
 mod chart;
 mod cli;
+mod csv;
 mod dialogs;
 mod diff;
 mod easy;
@@ -38,6 +39,7 @@ mod theme;
 #[cfg_attr(target_arch = "wasm32", path = "update_web.rs")]
 mod update;
 mod views;
+mod workload;
 mod xmlio;
 
 #[cfg(not(target_arch = "wasm32"))]
