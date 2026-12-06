@@ -38,6 +38,7 @@ mod theme;
 #[cfg_attr(target_arch = "wasm32", path = "update_web.rs")]
 mod update;
 mod views;
+mod workload;
 mod xmlio;
 
 #[cfg(not(target_arch = "wasm32"))]

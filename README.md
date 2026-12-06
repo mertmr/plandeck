@@ -47,6 +47,8 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
   show only one person's cards
 - **Gantt** with a timeline strip, **Tracking Gantt** (against the baseline), **Task Sheet**, **Calendar**,
   **Network Diagram** and **Resource Sheet**
+- **Workload**: what each person is booked for, week by week, against the hours they are available,
+  with weeks when someone is overbooked in red
 - In the Gantt chart, drag a bar to move a task, drag its end to change its length, and drag from one bar
   to another to link them; zoom the timescale and jump to today
 - Search tasks by name, people, notes or custom fields; hide completed tasks; project summary cards

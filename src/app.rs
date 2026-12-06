@@ -18,6 +18,7 @@ pub enum View {
     Tracking,
     TaskSheet,
     Resources,
+    Workload,
     Network,
     Calendar,
     Assistant,
@@ -32,6 +33,7 @@ impl View {
             View::Tracking => "TRACKING GANTT",
             View::TaskSheet => "TASK SHEET",
             View::Resources => "RESOURCE SHEET",
+            View::Workload => "WORKLOAD",
             View::Network => "NETWORK DIAGRAM",
             View::Calendar => "CALENDAR",
             View::Assistant => "ASSISTANT",
@@ -593,6 +595,11 @@ pub struct PlanApp {
     pub scroll_y: f32,
     pub scroll_x: f32,
     pub res_scroll_y: f32,
+    /// Where the Workload view is scrolled to (weeks sideways, people up and down).
+    pub work_scroll_x: f32,
+    pub work_scroll_y: f32,
+    /// Horizontal scroll that brings this week into view (set while drawing Workload).
+    pub work_today_scroll: f32,
     pub show_timeline: bool,
     pub show_critical: bool,
     pub show_wbs: bool,
@@ -725,6 +732,9 @@ impl PlanApp {
             scroll_y: 0.0,
             scroll_x: 0.0,
             res_scroll_y: 0.0,
+            work_scroll_x: 0.0,
+            work_scroll_y: 0.0,
+            work_today_scroll: 0.0,
             show_timeline: false,
             show_critical: false,
             show_wbs: false,
@@ -807,6 +817,7 @@ impl PlanApp {
                 "tracking" => (View::Tracking, Tab::View),
                 "sheet" => (View::TaskSheet, Tab::View),
                 "resources" => (View::Resources, Tab::Resource),
+                "workload" => (View::Workload, Tab::Resource),
                 "network" => (View::Network, Tab::View),
                 "calendar" => (View::Calendar, Tab::View),
                 "project" => (View::Gantt, Tab::Project),
@@ -1917,6 +1928,7 @@ impl PlanApp {
             Action::FocusSearch => self.focus_search = true,
             Action::GoToToday => match self.view {
                 View::Calendar => self.cal_month = self.today,
+                View::Workload => self.work_scroll_x = self.work_today_scroll,
                 _ => {
                     if !matches!(self.view, View::Gantt | View::Tracking) {
                         self.view = View::Gantt;
