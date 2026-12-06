@@ -1719,6 +1719,7 @@ impl PlanApp {
                             item(ui, None, "Save as…", "⇧⌘S", true, Action::SaveAs);
                             item(ui, Some(Icon::Download), "Export to Project XML…", "", true, Action::ExportXml);
                             item(ui, None, "Export to spreadsheet (CSV)…", "", true, Action::ExportCsv);
+                            item(ui, Some(Icon::Calendar), "Export to calendar (.ics)…", "", true, Action::ExportIcs);
                             item(ui, Some(Icon::Sparkle), "Open the sample project", "", true, Action::LoadSample);
                             separator(ui);
                             heading(ui, "Edit");
@@ -2031,6 +2032,7 @@ impl PlanApp {
             ("New project", "⌘N", Icon::File, Action::New),
             ("Export to Project XML…", "", Icon::Download, Action::ExportXml),
             ("Export to CSV…", "", Icon::Download, Action::ExportCsv),
+            ("Export to calendar (.ics)…", "", Icon::Calendar, Action::ExportIcs),
             ("Undo", "⌘Z", Icon::Undo, Action::Undo),
             ("Redo", "⇧⌘Z", Icon::Redo, Action::Redo),
             ("Project details", "", Icon::Info, Action::ProjectInfo),

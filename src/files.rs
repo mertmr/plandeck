@@ -113,8 +113,8 @@ pub fn save_mpp(
     }
 }
 
-/// Save in the format the file name asks for (.mpp, .mpt, .xml, .mpx, .csv or .plandeck).
-/// `base` is as for `save_mpp`.
+/// Save in the format the file name asks for (.mpp, .mpt, .xml, .mpx, .csv, .ics or
+/// .plandeck). `base` is as for `save_mpp`.
 pub fn save_any(
     p: &Project,
     path: &Path,
@@ -129,6 +129,7 @@ pub fn save_any(
         "xml" => save_xml(p, path).map(|_| "Project XML".into()),
         "mpx" => save_mpx(p, path).map(|_| "MPX".into()),
         "csv" => save_csv(p, path).map(|_| "CSV".into()),
+        "ics" => save_ics(p, path).map(|_| "iCalendar".into()),
         _ => save_native(p, path).map(|_| "PlanDeck file".into()),
     }
 }
@@ -145,6 +146,12 @@ pub fn save_mpx(p: &Project, path: &Path) -> Result<(), String> {
 
 pub fn save_csv(p: &Project, path: &Path) -> Result<(), String> {
     crate::storage::write(path, crate::xmlio::write_csv(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
+}
+
+/// Export the tasks and milestones as a calendar file that Apple Calendar, Outlook and Google
+/// Calendar can import.
+pub fn save_ics(p: &Project, path: &Path) -> Result<(), String> {
+    crate::storage::write(path, crate::ical::export(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// Text dump used for checking imports from the command line.
@@ -284,6 +291,18 @@ mod project_file_tests {
         assert_eq!(q.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>(), p.tasks.iter().map(|t| (t.start, t.finish)).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn saving_by_extension_writes_a_calendar() {
+        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+        let path = tmp("plan.ics");
+        assert_eq!(save_any(&p, &path, None).unwrap(), "iCalendar");
+        let ics = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(ics.starts_with("BEGIN:VCALENDAR\r\n"));
+        assert!(ics.contains("END:VCALENDAR\r\n"));
+        assert!(ics.contains("SUMMARY:Define requirements"));
+    }
+
     /// Exports of the sample plan, byte for byte. A change that alters them for a plan that doesn't
     /// use it (a new CSV column, a reordered element) shows up here; when that's intended, run
     /// `PLANDECK_UPDATE_GOLDEN=1 cargo test` and commit the files.
@@ -294,10 +313,12 @@ mod project_file_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden");
         let update = std::env::var_os("PLANDECK_UPDATE_GOLDEN").is_some();
         let mut changed = vec![];
+        let stamp = chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap();
         for (name, bytes) in [
             ("sample.csv", crate::xmlio::write_csv(&p).into_bytes()),
             ("sample.xml", crate::xmlio::write_mspdi(&p).into_bytes()),
             ("sample.mpx", crate::mpx::write_mpx_bytes(&p)),
+            ("sample.ics", crate::ical::export_at(&p, stamp).into_bytes()),
         ] {
             let path = dir.join(name);
             if update {
