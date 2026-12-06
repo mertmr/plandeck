@@ -577,6 +577,113 @@ impl PlanApp {
         self.remember_columns();
     }
 
+    /// Width the Grid gives column `c`: the person's choice, or its natural width.
+    pub fn grid_col_width(&self, c: GCol) -> f32 {
+        self.grid_col_width_override(c).unwrap_or_else(|| c.width())
+    }
+
+    /// The width the person set for column `c`, if they changed it.
+    pub fn grid_col_width_override(&self, c: GCol) -> Option<f32> {
+        self.prefs.grid_widths.get(&self.col_key(c)).copied()
+    }
+
+    /// Set a Grid column's width. The caller saves the settings when a drag ends.
+    pub fn set_grid_col_width(&mut self, c: GCol, w: f32) {
+        self.prefs.grid_widths.insert(self.col_key(c), w.clamp(44.0, 900.0));
+    }
+
+    fn text_width(ctx: &Context, text: &str, font: FontId) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::BLACK).size().x)
+    }
+
+    /// How wide `c` must be to show its header and every value in the rows on screen.
+    fn grid_auto_width(&self, c: GCol, ctx: &Context) -> f32 {
+        let m = |text: &str, font: FontId| PlanApp::text_width(ctx, text, font);
+        let simple = self.simple();
+        // Leave room for the header's sort arrow and the menu chevron.
+        let mut w = m(&self.gcol_title(c), rg(14.0)) + if c == GCol::Name { 60.0 } else { 44.0 };
+        let roll = match c {
+            GCol::Effort | GCol::Remaining => self.proj.rollup_cost_work(),
+            _ => vec![],
+        };
+        for i in self.grid_task_rows() {
+            let t = &self.proj.tasks[i];
+            let font = if t.summary { sb(15.0) } else { rg(15.0) };
+            let need = match c {
+                GCol::Num | GCol::Check => 34.0,
+                GCol::Name => {
+                    let indent = (t.level as f32 - 1.0) * 22.0;
+                    // room for the outline chevron, milestone diamond or notes icon
+                    30.0 + indent + m(&t.name, font) + 36.0
+                }
+                GCol::Assigned => {
+                    let names: Vec<&str> =
+                        t.resource_uids().filter_map(|u| self.proj.res_by_uid(u)).map(|r| r.name.as_str()).collect();
+                    match names.len() {
+                        0 => 0.0,
+                        1 => 42.0 + m(names[0], font) + 10.0,
+                        // several people are stacked as avatars, so only their count matters
+                        n => 32.0 * n as f32 + 18.0,
+                    }
+                }
+                GCol::Depends => {
+                    let preds: Vec<usize> = t.preds.iter().filter_map(|l| self.proj.index_of_uid(l.pred)).map(|r| r + 1).collect();
+                    let mut need = 14.0;
+                    for id in &preds {
+                        let label = if simple && preds.len() == 1 {
+                            crate::easy::short_name(&self.proj.tasks[id - 1].name)
+                        } else {
+                            id.to_string()
+                        };
+                        need += (m(&label, rg(14.0)) + 16.0).max(28.0) + 6.0;
+                    }
+                    if preds.is_empty() { 0.0 } else { need }
+                }
+                GCol::Duration => m(&self.proj.fmt_dur(t.duration), font) + 24.0,
+                GCol::Effort => m(&hours(roll.get(i).map(|r| r.1).unwrap_or(0.0)), font) + 32.0,
+                GCol::Remaining => m(&hours(roll.get(i).map(|r| r.1 * (100.0 - t.percent as f64) / 100.0).unwrap_or(0.0)), font) + 32.0,
+                GCol::Start => {
+                    let label = if simple { crate::easy::friendly_date(t.start.date(), self.today) } else { us_date(t.start) };
+                    m(&label, font) + 24.0
+                }
+                GCol::Finish => {
+                    let label = if simple { crate::easy::friendly_date(t.finish.date(), self.today) } else { us_date(t.finish) };
+                    m(&label, font) + 32.0
+                }
+                GCol::Pct => m(&format!("{}%", t.percent), font) + 32.0,
+                GCol::Custom(k) => m(&self.proj.custom_value(i, k as usize), font) + 32.0,
+            };
+            w = w.max(need);
+        }
+        w.clamp(if c == GCol::Name { 140.0 } else { 60.0 }, 900.0)
+    }
+
+    /// Widen one Grid column just enough for everything it shows.
+    pub fn auto_fit_grid_column(&mut self, c: GCol, ctx: &Context) {
+        let w = self.grid_auto_width(c, ctx);
+        self.set_grid_col_width(c, w);
+        self.save_prefs();
+        self.status = format!("Auto-fit the \"{}\" column.", self.gcol_title(c));
+    }
+
+    /// Widen every visible Grid column just enough for everything it shows.
+    pub fn auto_fit_grid_columns(&mut self, ctx: &Context) {
+        let widths: Vec<(GCol, f32)> = self
+            .grid_columns()
+            .into_iter()
+            .filter(|c| *c == GCol::Name || c.movable())
+            .map(|c| (c, self.grid_auto_width(c, ctx)))
+            .collect();
+        for (c, w) in widths {
+            self.set_grid_col_width(c, w);
+        }
+        self.save_prefs();
+        self.status = "Auto-fit all columns.".into();
+    }
+
     pub fn gcol_title(&self, c: GCol) -> String {
         if self.simple() {
             match c {
@@ -850,11 +957,15 @@ impl PlanApp {
         let n = self.proj.tasks.len();
 
         // column geometry: number, check and name stay put; the rest scroll sideways
-        let frozen_fixed = GCol::Num.width() + GCol::Check.width();
-        let rest: f32 = cols.iter().filter(|c| !matches!(c, GCol::Num | GCol::Check | GCol::Name)).map(|c| c.width()).sum();
+        let frozen_fixed = self.grid_col_width(GCol::Num) + self.grid_col_width(GCol::Check);
+        let rest: f32 = cols.iter().filter(|c| !matches!(c, GCol::Num | GCol::Check | GCol::Name)).map(|c| self.grid_col_width(*c)).sum();
         // on a phone the name column gives up room so the other columns can scroll into view
         let min_name = if self.compact { (area.width() - frozen_fixed - 110.0).clamp(130.0, 300.0) } else { 300.0 };
-        let name_w = (area.width() - frozen_fixed - rest).clamp(min_name, 460.0);
+        // a width the person chose (drag or auto-fit) wins; otherwise the name column shares the room
+        let name_w = match self.grid_col_width_override(GCol::Name) {
+            Some(w) => w.clamp(140.0, (area.width() - frozen_fixed - 100.0).max(140.0)),
+            None => (area.width() - frozen_fixed - rest).clamp(min_name, 460.0),
+        };
         let frozen_right = area.left() + frozen_fixed + name_w;
         let scroll_view = (area.right() - frozen_right).max(50.0);
         let max_sx = (rest - scroll_view).max(0.0);
@@ -901,16 +1012,18 @@ impl PlanApp {
         for &c in &cols {
             match c {
                 GCol::Num | GCol::Check => {
-                    col_x.push((c, x, c.width()));
-                    x += c.width();
+                    let w = self.grid_col_width(c);
+                    col_x.push((c, x, w));
+                    x += w;
                 }
                 GCol::Name => {
                     col_x.push((c, x, name_w));
                     x += name_w;
                 }
                 _ => {
-                    col_x.push((c, sx, c.width()));
-                    sx += c.width();
+                    let w = self.grid_col_width(c);
+                    col_x.push((c, sx, w));
+                    sx += w;
                 }
             }
         }
@@ -1003,7 +1116,8 @@ impl PlanApp {
             if !c.movable() {
                 continue;
             }
-            let hr = Rect::from_min_max(pos2(cx, head_top), pos2(cx + cw, head_top + G_HEAD_H)).intersect(scroll_clip);
+            // leave the right edge to the resize handle, and the left to the previous one
+            let hr = Rect::from_min_max(pos2(cx + 4.0, head_top), pos2(cx + cw - 5.0, head_top + G_HEAD_H)).intersect(scroll_clip);
             if hr.width() < 4.0 {
                 continue;
             }
@@ -1029,7 +1143,10 @@ impl PlanApp {
         // "Columns" button in the empty top-left corner, and the Name header: show or hide columns
         {
             let corner = Rect::from_min_size(pos2(area.left(), head_top), vec2(frozen_fixed, G_HEAD_H));
-            let name_head = col_x.iter().find(|x| x.0 == GCol::Name).map(|&(_, cx, cw)| Rect::from_min_size(pos2(cx, head_top), vec2(cw, G_HEAD_H)));
+            let name_head = col_x
+                .iter()
+                .find(|x| x.0 == GCol::Name)
+                .map(|&(_, cx, cw)| Rect::from_min_size(pos2(cx, head_top), vec2((cw - 5.0).max(1.0), G_HEAD_H)));
             let open = matches!(self.menu, Some((Menu::Columns, _)));
             let r = ui.interact(corner, Id::new("grid_columns_btn"), Sense::click()).on_hover_text("Show or hide columns");
             let btn = Rect::from_center_size(corner.center(), vec2(48.0, 30.0));
@@ -1077,6 +1194,33 @@ impl PlanApp {
                 hp.galley(pos2(ax, cy - sg.size().y / 2.0), sg, th().accent);
             } else {
                 chevron_down(&hp, pos2(tx + gw + 10.0, cy + 1.0), 4.0, th().ink2);
+            }
+        }
+        // ---- resizing columns: drag an edge, or double-click it to fit the contents ----
+        for &(c, cx, cw) in &col_x {
+            if c != GCol::Name && !c.movable() {
+                continue;
+            }
+            let edge = cx + cw;
+            let hr = Rect::from_min_max(pos2(edge - 5.0, head_top), pos2(edge + 5.0, head_top + G_HEAD_H));
+            let hr = hr.intersect(clip_for(c));
+            if hr.width() < 2.0 {
+                continue;
+            }
+            let r = ui
+                .interact(hr, Id::new(("grid_resize", c.key())), Sense::click_and_drag())
+                .on_hover_text("Drag to resize · double-click to auto-fit");
+            if r.hovered() || r.dragged() {
+                ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                painter.line_segment([pos2(edge, head_top + 8.0), pos2(edge, head_top + G_HEAD_H - 8.0)], Stroke::new(1.5, th().accent));
+            }
+            if r.double_clicked() {
+                self.auto_fit_grid_column(c, &ctx);
+            } else if r.dragged() {
+                self.set_grid_col_width(c, cw + r.drag_delta().x);
+            }
+            if r.drag_stopped() {
+                self.save_prefs();
             }
         }
         if let Some(dc) = self.col_drag {
@@ -1953,6 +2097,7 @@ mod tests {
         let mut prefs = Prefs::default();
         prefs.grid_sort.push(GridSort { col: "finish".into(), desc: true });
         prefs.grid_group = GridGroup::Person;
+        prefs.grid_widths.insert("assigned".into(), 240.0);
         prefs.saved_views.push(SavedView {
             name: "This week".into(),
             filter: "lease".into(),
@@ -1965,6 +2110,7 @@ mod tests {
         assert_eq!(back.grid_sort.len(), 1);
         assert!(back.grid_sort[0].desc);
         assert_eq!(back.grid_group, GridGroup::Person);
+        assert_eq!(back.grid_widths.get("assigned"), Some(&240.0));
         assert_eq!(back.saved_views.len(), 1);
         assert_eq!(back.saved_views[0].grid_filter, filter);
         assert_eq!(back.saved_views[0].group, GridGroup::Phase);
@@ -1972,6 +2118,7 @@ mod tests {
         let old: Prefs = serde_json::from_str("{}").unwrap();
         assert!(old.grid_sort.is_empty());
         assert_eq!(old.grid_group, GridGroup::None);
+        assert!(old.grid_widths.is_empty());
         assert!(old.saved_views.is_empty());
     }
 }

@@ -169,6 +169,10 @@ pub enum Action {
     /// Move a Grid column to a new position among the movable columns.
     MoveColumn(crate::grid::GCol, usize),
     ShowColumn(crate::grid::GCol, bool),
+    /// Make one Grid column wide enough for its header and the values it shows.
+    AutoFitColumn(crate::grid::GCol),
+    /// Make every visible Grid column wide enough for its contents.
+    AutoFitColumns,
     ResetColumns,
     /// Sort the Grid by a column: descending, and whether to add it to the current sort.
     SortGrid(crate::grid::GCol, bool, bool),
@@ -437,6 +441,9 @@ pub struct Prefs {
     pub grid_order: Vec<String>,
     #[serde(default)]
     pub grid_hidden: Vec<String>,
+    /// Widths the person set for Grid columns, by column key (`GCol::key`).
+    #[serde(default)]
+    pub grid_widths: std::collections::HashMap<String, f32>,
     #[serde(default)]
     pub table_order: Vec<Col>,
     /// Recently opened or saved project files, newest first.
@@ -501,6 +508,7 @@ impl Default for Prefs {
         Prefs {
             grid_order: vec![],
             grid_hidden: vec![],
+            grid_widths: Default::default(),
             table_order: vec![],
             recent: vec![],
             theme: Default::default(),
@@ -1790,6 +1798,8 @@ impl PlanApp {
             }
             Action::MoveColumn(c, to) => self.move_grid_column(c, to),
             Action::ShowColumn(c, show) => self.show_grid_column(c, show),
+            Action::AutoFitColumn(c) => self.auto_fit_grid_column(c, ctx),
+            Action::AutoFitColumns => self.auto_fit_grid_columns(ctx),
             Action::SortGrid(c, desc, add) => self.sort_grid_column(c, desc, add),
             Action::RemoveGridSort(c) => self.remove_grid_sort(c),
             Action::ReverseGridSort(c) => self.reverse_grid_sort(c),
