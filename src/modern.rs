@@ -1883,6 +1883,7 @@ impl PlanApp {
                                     col_toggles.push((*c, on));
                                 }
                             }
+                            item(ui, None, "Auto-fit all columns", "", true, Action::AutoFitColumns);
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
                             // the browser always runs the newest version
                             if !cfg!(target_arch = "wasm32") {
@@ -2036,6 +2037,8 @@ impl PlanApp {
                             item(ui, Some(Icon::Sort), "Name (A–Z)", "", true, Action::SortGrid(crate::grid::GCol::Name, false, false));
                             item(ui, None, "Name (Z–A)", "", true, Action::SortGrid(crate::grid::GCol::Name, true, false));
                             separator(ui);
+                            item(ui, None, "Auto-fit all columns", "", true, Action::AutoFitColumns);
+                            separator(ui);
                             heading(ui, "Show columns");
                             for (c, title, shown) in &col_list {
                                 let mut on = *shown;
@@ -2068,6 +2071,7 @@ impl PlanApp {
                             item(ui, None, "Move to the start", "", pos > 0, Action::MoveColumn(c, 0));
                             item(ui, None, "Move to the end", "", pos < last, Action::MoveColumn(c, last));
                             separator(ui);
+                            item(ui, None, "Auto-fit width", "", true, Action::AutoFitColumn(c));
                             item(ui, Some(Icon::Close), "Hide this column", "", true, Action::ShowColumn(c, false));
                             item(ui, None, "Reset column order", "", true, Action::ResetColumns);
                             separator(ui);
@@ -2081,7 +2085,13 @@ impl PlanApp {
                             }
                             separator(ui);
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                            ui.painter().text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, "Tip: drag a column header to move it", rg(12.0), t.ink3);
+                            ui.painter().text(
+                                pos2(r.left() + 12.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                "Tip: drag a header to move it, drag its edge to resize it",
+                                rg(12.0),
+                                t.ink3,
+                            );
                         }
                         Menu::Row(_) => {
                             item(ui, Some(Icon::Info), "Open details", "⇧F2", true, Action::TaskInfo);
@@ -2320,6 +2330,7 @@ impl PlanApp {
         }
         add("Views", "Save this Grid view…", "", Icon::Bookmark, PalKind::Act(Action::SaveGridView), 0);
         add("Views", "Clear Grid filters, sort and grouping", "", Icon::Close, PalKind::Act(Action::ResetGridView), 0);
+        add("Views", "Auto-fit all Grid columns", "", Icon::Fit, PalKind::Act(Action::AutoFitColumns), 0);
         if !q.is_empty() {
             for path in self.recent_files().into_iter().filter(|p| Some(p) != self.path.as_ref()) {
                 let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();

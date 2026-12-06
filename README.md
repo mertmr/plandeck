@@ -37,9 +37,10 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
 ### Views
 
 - **Grid**: a clean task list with people, links and due dates (late in red, due soon in yellow); drag
-  columns to reorder them and show or hide any column, including custom fields; sort by one or more
-  columns, filter by status, due date, person or flag, group by phase, person or status, and save the
-  combination as a named view
+  columns to reorder them, drag a column's edge to resize it, or double-click the edge to fit its
+  contents; show or hide any column, including custom fields; sort by one or more columns, filter by
+  status, due date, person or flag, group by phase, person or status, and save the combination as a
+  named view
 - **Board**: cards in Not started / In progress / Completed; drag a card to change its progress, and
   show only one person's cards
 - **Gantt** with a timeline strip, **Tracking Gantt** (against the baseline), **Task Sheet**, **Calendar**,
