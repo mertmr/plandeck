@@ -1592,6 +1592,220 @@ impl Project {
     }
 }
 
+/// Tasks copied (or cut) from a plan, ready to paste into this plan or another one.
+///
+/// The tasks keep their outline relative to each other: every copied top-level task is level 1
+/// and its subtasks are below it. Pasting shifts them to the row it is pasted after.
+#[derive(Clone, Debug)]
+pub struct TaskClip {
+    /// The copied tasks, in document order.
+    pub tasks: Vec<Task>,
+    /// The people used by the copies, so their assignments survive a paste into another plan.
+    pub resources: Vec<Resource>,
+    /// Tasks outside the copy that the copies link to, by uid and name. A paste keeps such a
+    /// link only when the plan still has a task with that uid and name, so copying a task that
+    /// depends on another task keeps the link, while pasting into another plan doesn't link to
+    /// an unrelated task that happens to have the same uid.
+    pub linked: HashMap<u32, String>,
+    /// Custom fields of the plan the tasks came from, matched by field (or name) on paste.
+    pub custom_fields: Vec<CustomField>,
+    /// Names of the task calendars the copies use, by uid, so a calendar is kept on paste only
+    /// when this plan has one with the same name.
+    pub calendars: HashMap<u32, String>,
+}
+
+impl TaskClip {
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    /// Rows of the copied tasks that aren't inside another copied task.
+    pub fn roots(&self) -> Vec<usize> {
+        let mut out = vec![];
+        let mut i = 0;
+        while i < self.tasks.len() {
+            out.push(i);
+            i = clip_subtree_end(&self.tasks, i);
+        }
+        out
+    }
+}
+
+fn clip_subtree_end(tasks: &[Task], i: usize) -> usize {
+    let level = tasks[i].level;
+    let mut j = i + 1;
+    while j < tasks.len() && tasks[j].level > level {
+        j += 1;
+    }
+    j
+}
+
+impl Project {
+    /// Copy the selected rows, and everything under them, for pasting later. Selecting both a
+    /// summary task and one of its subtasks copies it once.
+    pub fn copy_rows(&self, rows: &[usize]) -> TaskClip {
+        let mut roots: Vec<usize> = rows.iter().copied().filter(|&r| r < self.tasks.len()).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        // A selected subtask whose parent is also selected is already part of the copy.
+        let mut picked: Vec<usize> = vec![];
+        let mut covered = 0;
+        for r in roots {
+            if r < covered {
+                continue;
+            }
+            covered = self.subtree_end(r);
+            picked.push(r);
+        }
+        let mut tasks: Vec<Task> = vec![];
+        let mut used: HashSet<u32> = HashSet::new();
+        for &r in &picked {
+            let end = self.subtree_end(r);
+            let base = self.tasks[r].level;
+            for t in &self.tasks[r..end] {
+                let mut t = t.clone();
+                // Every selected task starts a level-1 block, whatever level it had.
+                t.level = t.level - base + 1;
+                for a in &t.assignments {
+                    used.insert(a.res);
+                }
+                tasks.push(t);
+            }
+        }
+        let resources = self.resources.iter().filter(|r| used.contains(&r.uid)).cloned().collect();
+        let copied: HashSet<u32> = tasks.iter().map(|t| t.uid).collect();
+        let mut linked: HashMap<u32, String> = HashMap::new();
+        for t in &tasks {
+            for l in &t.preds {
+                if !copied.contains(&l.pred) {
+                    if let Some(p) = self.index_of_uid(l.pred) {
+                        linked.entry(l.pred).or_insert_with(|| self.tasks[p].name.clone());
+                    }
+                }
+            }
+        }
+        let mut calendars: HashMap<u32, String> = HashMap::new();
+        for t in &tasks {
+            if let Some(c) = t.calendar {
+                if let Some(cal) = self.calendar_by_uid(c) {
+                    calendars.insert(c, cal.name.clone());
+                }
+            }
+        }
+        TaskClip { tasks, resources, linked, custom_fields: self.custom_fields.clone(), calendars }
+    }
+
+    /// Paste a copy of the clipboard after row `at` (or at the end), putting its top-level tasks
+    /// at `level`. Every pasted task gets a new uid; links between the copies point at the copies,
+    /// and links to tasks still in this plan stay. Returns the rows of the pasted top-level tasks.
+    pub fn paste_rows(&mut self, clip: &TaskClip, at: usize, level: u32) -> Vec<usize> {
+        if clip.is_empty() {
+            return vec![];
+        }
+        let at = at.min(self.tasks.len());
+        let shift = level.max(1) as i64 - 1;
+
+        let mut new_uids: HashMap<u32, u32> = HashMap::new();
+        for t in &clip.tasks {
+            let uid = self.alloc_uid();
+            new_uids.insert(t.uid, uid);
+        }
+
+        // People are matched by name; someone missing from this plan is added so work and costs
+        // aren't lost. Their own calendar from the other plan isn't carried over.
+        let mut res_uids: HashMap<u32, u32> = HashMap::new();
+        for r in &clip.resources {
+            let found = self.resources.iter().find(|x| x.name.eq_ignore_ascii_case(&r.name)).map(|x| x.uid);
+            let uid = match found {
+                Some(uid) => uid,
+                None => {
+                    let uid = self.alloc_res_uid();
+                    let mut new = r.clone();
+                    new.uid = uid;
+                    new.calendar = None;
+                    new.overallocated = false;
+                    self.resources.push(new);
+                    uid
+                }
+            };
+            res_uids.insert(r.uid, uid);
+        }
+
+        let field_map: Vec<Option<usize>> = clip
+            .custom_fields
+            .iter()
+            .map(|f| {
+                self.custom_fields
+                    .iter()
+                    .position(|d| d.name.eq_ignore_ascii_case(&f.name))
+                    .or_else(|| self.custom_fields.iter().position(|d| d.field.eq_ignore_ascii_case(&f.field)))
+            })
+            .collect();
+
+        let mut pasted: Vec<Task> = Vec::with_capacity(clip.tasks.len());
+        for t in &clip.tasks {
+            let mut t = t.clone();
+            t.uid = new_uids[&t.uid];
+            t.level = (t.level as i64 + shift).max(1) as u32;
+            let assignments: Vec<Assignment> = t
+                .assignments
+                .iter()
+                .filter_map(|a| {
+                    let res = *res_uids.get(&a.res)?;
+                    Some(Assignment { res, units: a.units, work: a.work })
+                })
+                .collect();
+            t.assignments = assignments;
+            let mut custom = vec![String::new(); self.custom_fields.len()];
+            for (k, v) in t.custom.iter().enumerate() {
+                if v.is_empty() {
+                    continue;
+                }
+                if let Some(Some(d)) = field_map.get(k) {
+                    custom[*d] = v.clone();
+                }
+            }
+            t.custom = custom;
+            // A task calendar is kept only when this plan has one with the same name.
+            t.calendar = t.calendar.and_then(|c| {
+                let name = clip.calendars.get(&c)?;
+                self.calendars.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.uid)
+            });
+            pasted.push(t);
+        }
+
+        for t in pasted.iter_mut() {
+            let mut preds = Vec::with_capacity(t.preds.len());
+            for l in &t.preds {
+                let mut l = l.clone();
+                if let Some(&p) = new_uids.get(&l.pred) {
+                    if p == t.uid {
+                        continue;
+                    }
+                    l.pred = p;
+                } else {
+                    // Keep a link to a task that is still here, but only if it is the same task
+                    // the copy came from (same uid and name), never a coincidence in another plan.
+                    let same = clip.linked.get(&l.pred).is_some_and(|name| {
+                        self.index_of_uid(l.pred).is_some_and(|j| &self.tasks[j].name == name)
+                    });
+                    if !same {
+                        continue;
+                    }
+                }
+                preds.push(l);
+            }
+            t.preds = preds;
+        }
+
+        for (k, t) in pasted.into_iter().enumerate() {
+            self.tasks.insert(at + k, t);
+        }
+        self.normalize_levels();
+        clip.roots().into_iter().map(|k| at + k).collect()
+    }
+}
+
 pub fn week_start(d: NaiveDate) -> NaiveDate {
     d - Duration::days(d.weekday().num_days_from_sunday() as i64)
 }
@@ -2119,5 +2333,159 @@ mod tests {
         assert_eq!(p.tasks[0].actual_start, Some(dt(2026, 12, 8, 8)));
         assert_eq!(p.tasks[0].finish, dt(2026, 12, 10, 17)); // skips the holiday
         assert!(p.holidays.is_empty());
+    }
+
+    #[test]
+    fn copying_keeps_the_outline_once() {
+        let mut p = Project::new_blank(d(2026, 12, 7));
+        let a = p.alloc_uid();
+        p.tasks.push(Task::new(a, "A", DAY_MIN));
+        let b = p.alloc_uid();
+        let mut child = Task::new(b, "A.1", DAY_MIN);
+        child.level = 2;
+        p.tasks.push(child);
+        let c = p.alloc_uid();
+        p.tasks.push(Task::new(c, "B", DAY_MIN));
+        p.normalize_levels();
+
+        // selecting a summary and its subtask copies the block once
+        let clip = p.copy_rows(&[0, 1]);
+        assert_eq!(clip.tasks.len(), 2);
+        assert_eq!(clip.tasks.iter().map(|t| t.level).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(clip.roots(), vec![0]);
+        assert_eq!(clip.tasks[1].uid, b);
+
+        // a subtask on its own starts a block of its own
+        let sub = p.copy_rows(&[1]);
+        assert_eq!((sub.tasks.len(), sub.tasks[0].level), (1, 1));
+
+        // non-adjacent rows keep their order and all start at level 1
+        let both = p.copy_rows(&[2, 0]);
+        assert_eq!(both.tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["A", "A.1", "B"]);
+        assert_eq!(both.tasks.iter().map(|t| t.level).collect::<Vec<_>>(), vec![1, 2, 1]);
+        assert_eq!(both.roots(), vec![0, 2]);
+    }
+
+    #[test]
+    fn pasting_a_block_links_the_copies_to_each_other() {
+        let mut p = chain();
+        let clip = p.copy_rows(&[0, 1]); // A -> B
+        let roots = p.paste_rows(&clip, 2, 1);
+        assert_eq!(roots, vec![2, 3]);
+        assert_eq!(p.tasks.len(), 4);
+        let (a2, b2) = (p.tasks[2].uid, p.tasks[3].uid);
+        assert!(a2 != 1 && b2 != 2);
+        assert_eq!(p.tasks[3].preds, vec![Link { pred: a2, kind: LinkType::FS, lag: 0 }]);
+    }
+
+    #[test]
+    fn pasting_keeps_links_to_tasks_left_in_the_plan() {
+        let mut p = chain();
+        // Copy B on its own: its link to A is outside the copy but A is still here.
+        let clip = p.copy_rows(&[1]);
+        p.paste_rows(&clip, 2, 1);
+        assert_eq!(p.tasks[2].name, "B");
+        assert_eq!(p.tasks[2].preds, vec![Link { pred: 1, kind: LinkType::FS, lag: 0 }]);
+    }
+
+    #[test]
+    fn pasting_into_another_plan_drops_links_to_its_tasks() {
+        let src = chain();
+        let clip = src.copy_rows(&[1]); // B depends on A in the source plan
+        let mut dest = Project::new_blank(d(2026, 12, 7));
+        let u = dest.alloc_uid();
+        dest.tasks.push(Task::new(u, "Unrelated", DAY_MIN)); // same uid as A, other task
+        dest.paste_rows(&clip, 1, 1);
+        assert_eq!(dest.tasks.len(), 2);
+        assert!(dest.tasks[1].preds.is_empty());
+    }
+
+    #[test]
+    fn pasting_matches_people_by_name_and_adds_missing_ones() {
+        let mut src = Project::new_blank(d(2026, 12, 7));
+        let r = src.alloc_res_uid();
+        let mut sam = Resource::new(r, "Sam");
+        sam.rate = 60.0;
+        src.resources.push(sam);
+        let u = src.alloc_uid();
+        let mut t = Task::new(u, "Write", DAY_MIN);
+        t.assignments.push(Assignment::new(r, 0.5, DAY_MIN));
+        src.tasks.push(t);
+        let clip = src.copy_rows(&[0]);
+
+        // The same person is matched by name, whatever the capitals.
+        let mut dest = Project::new_blank(d(2026, 12, 7));
+        let dr = dest.alloc_res_uid();
+        dest.resources.push(Resource::new(dr, "sam"));
+        dest.paste_rows(&clip, 0, 1);
+        assert_eq!(dest.resources.len(), 1);
+        assert_eq!(dest.tasks[0].assignments, vec![Assignment::new(dr, 0.5, DAY_MIN)]);
+
+        // A missing person is added, with their rate, so the work and cost aren't lost.
+        let mut other = Project::new_blank(d(2026, 12, 7));
+        other.paste_rows(&clip, 0, 1);
+        assert_eq!(other.resources.len(), 1);
+        assert_eq!((other.resources[0].name.as_str(), other.resources[0].rate), ("Sam", 60.0));
+        assert_eq!(other.tasks[0].assignments[0].res, other.resources[0].uid);
+    }
+
+    #[test]
+    fn pasting_matches_custom_fields_by_name() {
+        let mut src = Project::new_blank(d(2026, 12, 7));
+        src.custom_fields.push(CustomField { name: "Risk".into(), field: "Text1".into(), field_id: 0, numeric: false });
+        let u = src.alloc_uid();
+        let mut t = Task::new(u, "A", DAY_MIN);
+        t.custom = vec!["high".into()];
+        src.tasks.push(t);
+        let clip = src.copy_rows(&[0]);
+
+        let mut dest = Project::new_blank(d(2026, 12, 7));
+        dest.custom_fields.push(CustomField { name: "Other".into(), field: "Text2".into(), field_id: 0, numeric: false });
+        dest.custom_fields.push(CustomField { name: "Risk".into(), field: "Text9".into(), field_id: 0, numeric: false });
+        dest.paste_rows(&clip, 0, 1);
+        assert_eq!(dest.tasks[0].custom, vec![String::new(), "high".to_string()]);
+    }
+
+    #[test]
+    fn pasting_puts_the_block_at_the_level_asked_for() {
+        let mut p = chain();
+        let clip = p.copy_rows(&[1]); // a single task
+        p.paste_rows(&clip, 2, 2);
+        assert_eq!(p.tasks[2].level, 2);
+        p.normalize_levels();
+        assert_eq!(p.tasks[2].level, 2);
+    }
+
+    #[test]
+    fn pasting_keeps_a_task_calendar_with_the_same_name() {
+        let mut src = Project::new_blank(d(2026, 12, 7));
+        let uid = src.alloc_cal_uid();
+        let mut cal = WorkCalendar::standard(uid);
+        cal.name = "Night shift".into();
+        src.calendars.push(cal);
+        let u = src.alloc_uid();
+        let mut t = Task::new(u, "Work", DAY_MIN);
+        t.calendar = Some(uid);
+        src.tasks.push(t);
+        let clip = src.copy_rows(&[0]);
+
+        // the same plan (duplicate) keeps its calendar
+        let mut same = src.clone();
+        same.paste_rows(&clip, 1, 1);
+        assert_eq!(same.tasks[1].calendar, Some(uid));
+
+        // another plan with a calendar of that name uses its own
+        let mut other = Project::new_blank(d(2026, 12, 7));
+        let other_uid = other.alloc_cal_uid();
+        let mut other_cal = WorkCalendar::standard(other_uid);
+        other_cal.name = "Night shift".into();
+        other.calendars.push(other_cal);
+        other.paste_rows(&clip, 0, 1);
+        assert_eq!(other.tasks[0].calendar, Some(other_uid));
+
+        // and one without it falls back to the project calendar
+        let mut plain = Project::new_blank(d(2026, 12, 7));
+        plain.paste_rows(&clip, 0, 1);
+        assert_eq!(plain.tasks[0].calendar, None);
     }
 }

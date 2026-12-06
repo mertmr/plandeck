@@ -146,6 +146,14 @@ pub enum Action {
     ExportIcs,
     Undo,
     Redo,
+    /// Copy the selected tasks (and what is under them) into the app's clipboard.
+    Copy,
+    /// Copy the selected tasks, then remove them.
+    Cut,
+    /// Paste the copied tasks after the selection (or at the end).
+    Paste,
+    /// Copy the selected tasks and put the copies right after them.
+    Duplicate,
     InsertTask,
     InsertMilestone,
     InsertSummary,
@@ -588,6 +596,8 @@ pub struct PlanApp {
     pub tab: Tab,
     pub sel: Vec<usize>,
     pub anchor: Option<usize>,
+    /// Tasks copied or cut in this plan or another, waiting to be pasted.
+    pub task_clip: Option<crate::model::TaskClip>,
     pub res_sel: Option<usize>,
     pub edit: Option<CellEdit>,
     pub zoom: usize,
@@ -725,6 +735,7 @@ impl PlanApp {
             tab: Tab::Task,
             sel: vec![],
             anchor: None,
+            task_clip: None,
             res_sel: None,
             edit: None,
             zoom: 5,
@@ -1483,6 +1494,20 @@ impl PlanApp {
                     self.status = "Redo".into();
                 }
             }
+            Action::Copy => {
+                self.copy_selection();
+            }
+            Action::Cut => {
+                if self.copy_selection() > 0 {
+                    let copied = self.task_clip.as_ref().map(|c| c.tasks.len()).unwrap_or(0);
+                    self.apply(Action::Delete, ctx);
+                    if copied > 0 {
+                        self.notify_undoable(format!("Cut {}", task_count(copied)));
+                    }
+                }
+            }
+            Action::Paste => self.paste_selection(),
+            Action::Duplicate => self.duplicate_selection(),
             Action::InsertTask | Action::InsertMilestone => {
                 self.checkpoint();
                 let at = self.primary().unwrap_or(n);
@@ -2021,6 +2046,112 @@ impl PlanApp {
         }
     }
 
+    /// Views where the task selection is visible and copying, pasting and duplicating apply.
+    fn in_task_view(&self) -> bool {
+        matches!(self.view, View::Grid | View::Board | View::Gantt | View::Tracking | View::TaskSheet)
+    }
+
+    /// Rows that start a copy of the selection: selected rows that aren't inside another
+    /// selected row, in document order.
+    fn selection_roots(&self) -> Vec<usize> {
+        let mut roots: Vec<usize> = self.sel.iter().copied().filter(|&r| r < self.proj.tasks.len()).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let mut out = vec![];
+        let mut covered = 0;
+        for r in roots {
+            if r < covered {
+                continue;
+            }
+            covered = self.proj.subtree_end(r);
+            out.push(r);
+        }
+        out
+    }
+
+    /// Remember the selected tasks for pasting. Returns how many tasks were copied.
+    fn copy_selection(&mut self) -> usize {
+        if !self.in_task_view() {
+            self.status = "Open the Grid, Gantt or Board to copy tasks.".into();
+            return 0;
+        }
+        if self.sel.is_empty() {
+            self.status = "Select the tasks to copy first.".into();
+            return 0;
+        }
+        let clip = self.proj.copy_rows(&self.sel);
+        if clip.is_empty() {
+            self.status = "Select the tasks to copy first.".into();
+            return 0;
+        }
+        let n = clip.tasks.len();
+        self.task_clip = Some(clip);
+        self.status = format!("Copied {}", task_count(n));
+        n
+    }
+
+    /// Where a paste or duplicate goes and at which outline level: after the last selected
+    /// task's subtree, as its sibling.
+    fn paste_spot(&self) -> (usize, u32) {
+        match self.selection_roots().last() {
+            Some(&last) => (self.proj.subtree_end(last), self.proj.tasks[last].level),
+            None => (self.proj.tasks.len(), 1),
+        }
+    }
+
+    fn paste_selection(&mut self) {
+        if !self.in_task_view() {
+            self.status = "Open the Grid, Gantt or Board to paste tasks.".into();
+            return;
+        }
+        let Some(clip) = self.task_clip.clone() else {
+            self.status = "Nothing to paste – copy or cut tasks first.".into();
+            return;
+        };
+        let (at, level) = self.paste_spot();
+        let new_people = clip
+            .resources
+            .iter()
+            .filter(|r| !self.proj.resources.iter().any(|x| x.name.eq_ignore_ascii_case(&r.name)))
+            .count();
+        self.checkpoint();
+        let roots = self.proj.paste_rows(&clip, at, level);
+        self.changed();
+        self.select_pasted(roots);
+        let mut message = format!("Pasted {}", task_count(clip.tasks.len()));
+        if new_people > 0 {
+            message.push_str(&format!(" and added {}", people_count(new_people)));
+        }
+        self.notify_undoable(message);
+    }
+
+    fn duplicate_selection(&mut self) {
+        if !self.in_task_view() {
+            self.status = "Open the Grid, Gantt or Board to duplicate tasks.".into();
+            return;
+        }
+        let roots = self.selection_roots();
+        if roots.is_empty() {
+            self.status = "Select the tasks to duplicate first.".into();
+            return;
+        }
+        let last = *roots.last().unwrap();
+        let clip = self.proj.copy_rows(&roots);
+        let (at, level) = (self.proj.subtree_end(last), self.proj.tasks[last].level);
+        self.checkpoint();
+        let rows = self.proj.paste_rows(&clip, at, level);
+        self.changed();
+        self.select_pasted(rows);
+        self.notify_undoable(format!("Duplicated {}", task_count(clip.tasks.len())));
+    }
+
+    fn select_pasted(&mut self, roots: Vec<usize>) {
+        self.anchor = roots.first().copied();
+        self.pending_scroll_to = self.anchor;
+        self.sel = roots;
+        self.view_tasks();
+    }
+
     fn move_block(&mut self, up: bool) {
         let Some(i) = self.primary() else { return };
         let lvl = self.proj.tasks[i].level;
@@ -2242,4 +2373,14 @@ pub fn sanitize(s: &str) -> String {
     } else {
         s.trim().to_string()
     }
+}
+
+/// "1 task" or "3 tasks".
+fn task_count(n: usize) -> String {
+    format!("{n} task{}", if n == 1 { "" } else { "s" })
+}
+
+/// "1 person" or "3 people".
+fn people_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "person" } else { "people" })
 }

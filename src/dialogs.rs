@@ -678,6 +678,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⇧⌘F2", "Remove links"),
     ("⇧F2 / double-click", "Task details"),
     ("Delete", "Delete the selected tasks"),
+    ("⌘C / ⌘X / ⌘V", "Copy / cut / paste tasks"),
+    ("⌘D", "Duplicate the selected tasks"),
     ("⌘A", "Select all tasks"),
     ("Esc", "Clear the selection"),
     ("⌃⇧F5", "Scroll to the selected task"),

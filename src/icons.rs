@@ -68,6 +68,12 @@ pub enum Icon {
     Bookmark,
     /// Indented rows: group the task list.
     GroupBy,
+    /// Two overlapping pages: copy.
+    Copy,
+    /// Scissors: cut.
+    Cut,
+    /// A clipboard: paste.
+    Paste,
     /// Rising bars: how much work each person has.
     Chart,
 }
@@ -212,6 +218,20 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
             seg((0.0, -4.0), (7.0, -4.0));
             seg((0.0, 0.0), (7.0, 0.0));
             seg((0.0, 4.0), (7.0, 4.0));
+        }
+        Icon::Copy => {
+            rrect(p, rect(-6.5, -6.5, 3.5, 3.5), 2.0 * k, st);
+            rrect(p, rect(-3.5, -3.5, 6.5, 6.5), 2.0 * k, st);
+        }
+        Icon::Cut => {
+            p.circle_stroke(pt(-4.0, 4.5), 2.6 * k, st);
+            p.circle_stroke(pt(4.0, 4.5), 2.6 * k, st);
+            line(&[(-2.6, 2.6), (2.8, -6.5)]);
+            line(&[(2.6, 2.6), (-2.8, -6.5)]);
+        }
+        Icon::Paste => {
+            rrect(p, rect(-6.0, -5.5, 6.0, 7.0), 2.0 * k, st);
+            rrect(p, rect(-2.5, -7.5, 2.5, -3.5), 1.2 * k, st);
         }
         Icon::Chart => {
             seg((-6.0, 6.0), (-6.0, 0.0));
