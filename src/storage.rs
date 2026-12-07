@@ -77,11 +77,41 @@ mod imp {
         static UNLOAD_HOOKED: Cell<bool> = const { Cell::new(false) };
         /// For drawing the next frame once a picked file has been read.
         static CTX: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
+        /// A share link pasted into the address bar of the open page, waiting to be opened.
+        static SHARED: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// Called once at start-up.
     pub fn init(ctx: &egui::Context) {
         CTX.set(Some(ctx.clone()));
+        // Pasting a share link into the address bar of the open page only changes its `#`
+        // part: the page isn't loaded again, so it has to notice.
+        if let Some(window) = web_sys::window() {
+            let on_hash = Closure::<dyn Fn()>::new(|| {
+                if let Some(h) = page_hash().filter(|h| crate::share::is_share_link(h)) {
+                    SHARED.set(Some(h));
+                    CTX.with_borrow(|c| c.as_ref().map(|c| c.request_repaint()));
+                }
+            });
+            let _ = window.add_event_listener_with_callback("hashchange", on_hash.as_ref().unchecked_ref());
+            on_hash.forget();
+        }
+    }
+
+    /// The `#` part of the page's address, with the `#`.
+    pub fn page_hash() -> Option<String> {
+        web_sys::window()?.location().hash().ok().filter(|h| !h.is_empty())
+    }
+
+    /// The page's address without its `#` part.
+    pub fn page_address() -> Option<String> {
+        let href = web_sys::window()?.location().href().ok()?;
+        Some(href.split('#').next().unwrap_or(&href).to_string())
+    }
+
+    /// A share link that arrived in the address bar since the last call.
+    pub fn take_shared_link() -> Option<String> {
+        SHARED.take()
     }
 
     fn js_err(e: JsValue) -> io::Error {

@@ -24,6 +24,8 @@ pub enum Dialog {
     SaveAs { name: String, ext: &'static str },
     /// Name the current Grid filters, sort and grouping so they can be applied again.
     SaveView { name: String, error: String },
+    /// A link that opens a copy of the plan in the browser, ready to copy.
+    ShareLink { link: String, copied: bool },
 }
 
 #[derive(Clone)]
@@ -705,6 +707,46 @@ impl PlanApp {
                     body(ui, |ui| para(ui, text));
                     footer(ui, |ui| btn(ui, "OK", Btn::Primary).clicked())
                 });
+                if r.inner || r.closed {
+                    keep = false;
+                }
+            }
+            Dialog::ShareLink { link, copied } => {
+                let long = link.len() > crate::share::LONG_LINK;
+                let r = dialog(ctx, "share", 520.0, "Share a link", Some("Anyone who opens it sees a copy of this plan in their browser, with nothing to install."), |ui| {
+                    body(ui, |ui| {
+                        let mut shown = link.as_str();
+                        let w = ui.available_width();
+                        let field = ui.add(TextEdit::singleline(&mut shown).font(rg(13.0)).margin(Margin::symmetric(10, 0)).min_size(vec2(w, ROW_H)).vertical_align(Align::Center));
+                        // clicking the link selects it, for copying by hand
+                        if field.gained_focus() {
+                            if let Some(mut st) = TextEdit::load_state(ui.ctx(), field.id) {
+                                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(link.chars().count()))));
+                                st.store(ui.ctx(), field.id);
+                            }
+                        }
+                        ui.add_space(12.0);
+                        let mut lines = vec![
+                            "The plan travels inside the link itself: nothing is uploaded or kept online.".to_string(),
+                            "Anyone with the link can see everything in the plan, including notes and people.".to_string(),
+                            "It's a snapshot: changes made after now need a new link.".to_string(),
+                        ];
+                        if long {
+                            lines.push(format!("This link is long ({} characters). Some chat and email apps cut long links off; if it doesn't open, send the .plandeck file instead.", link.len()));
+                        }
+                        note_box(ui, if long { Icon::Alert } else { Icon::Info }, "How the link works", &lines);
+                    });
+                    footer(ui, |ui| {
+                        if btn(ui, if *copied { "Copied" } else { "Copy link" }, Btn::Primary).clicked() {
+                            ui.ctx().copy_text(link.clone());
+                            *copied = true;
+                        }
+                        btn(ui, "Close", Btn::Secondary).clicked()
+                    })
+                });
+                if *copied && !self.status.starts_with("Link copied") {
+                    self.status = "Link copied – paste it into a message or email".into();
+                }
                 if r.inner || r.closed {
                     keep = false;
                 }

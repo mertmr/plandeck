@@ -70,6 +70,8 @@ Dates are computed the way Microsoft Project computes them:
 
 ### Everyday use
 
+- **Share link**: the plan packed into a link to the browser version, so anyone can open it with nothing
+  to install. The plan is inside the link itself; nothing is uploaded
 - Command palette (Cmd/Ctrl+K) to find any command or task, keyboard shortcuts that follow Microsoft Project
   (F1 lists them), start typing on a row to rename it, undo and redo
 - Select tasks with Shift or Cmd/Ctrl-click, then copy, cut, paste or duplicate them (⌘C / ⌘X / ⌘V / ⌘D);
