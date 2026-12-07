@@ -1,12 +1,12 @@
 {
-    "version": "0.4.0",
+    "version": "0.5.0",
     "description": "A fast desktop project planner that opens and saves Microsoft Project files",
     "homepage": "https://github.com/mertmr/plandeck",
     "license": "Freeware",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/mertmr/plandeck/releases/download/v0.4.0/PlanDeck-v0.4.0-windows-x64.zip",
-            "hash": "8692a8b1fc8da4389ced97e886c719eda1c200b9f365bddc47663b1664490940"
+            "url": "https://github.com/mertmr/plandeck/releases/download/v0.5.0/PlanDeck-v0.5.0-windows-x64.zip",
+            "hash": "1649a69d8f1a283f51c1c58f8bfc512cf78ce595fa53557aba28ee374b73c924"
         }
     },
     "extract_dir": "PlanDeck",
