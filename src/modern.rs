@@ -1861,6 +1861,9 @@ impl PlanApp {
                             separator(ui);
                             item(ui, Some(Icon::Command), "Command palette", "⌘K", true, Action::CommandPalette);
                             item(ui, Some(Icon::Help), "Help and shortcuts", "F1", true, Action::About);
+                            if ON_WEB {
+                                item(ui, Some(Icon::Download), "Get the desktop app…", "", true, Action::GetDesktop);
+                            }
                         }
                         Menu::Settings => {
                             heading(ui, "Appearance");
@@ -2369,6 +2372,7 @@ impl PlanApp {
         ];
         if ON_WEB {
             acts.retain(|a| !matches!(a.3, Action::ShowHistory));
+            acts.push(("Get the desktop app", "", Icon::Download, Action::GetDesktop));
         }
         for (label, key, ic, a) in acts {
             add("Actions", label, key, ic, PalKind::Act(a), 0);

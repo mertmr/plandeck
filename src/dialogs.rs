@@ -13,6 +13,8 @@ pub enum Dialog {
     Message { title: String, text: String },
     ConfirmDiscard { then: Action },
     About,
+    /// The browser version suggests the desktop app (on its first launch, or from the menu).
+    GetDesktop,
     Forecast(crate::power::ForecastState),
     History(crate::power::HistoryState),
     Compare(crate::power::CompareState),
@@ -751,6 +753,45 @@ impl PlanApp {
                     keep = false;
                 }
             }
+            Dialog::GetDesktop => {
+                let os = crate::storage::desktop_os();
+                let r = dialog(ctx, "desktop", 520.0, "Get PlanDeck for your desktop", Some("You're using PlanDeck in the browser. The desktop app is the same planner, with a few things a web page can't do."), |ui| {
+                    body(ui, |ui| {
+                        let t = th();
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        for (ic, title, text) in [
+                            (Icon::Save, "Saves right into your files", "Save writes the .mpp or .plandeck file you opened, instead of downloading a new copy each time."),
+                            (Icon::Clock, "Auto save and a time machine", "Changes are saved as you work, and earlier versions of a plan are kept to go back to."),
+                            (Icon::Chat, "The Assistant", "Ask Claude to build or change your plan in plain words."),
+                            (Icon::Folder, "Its own window, offline", "Opens from your Dock, Start menu or a double-click on a project file, with or without the internet."),
+                        ] {
+                            ui.horizontal_top(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 17.0, t.accent_soft);
+                                icon(ui.painter(), ic, r.center(), 16.0, t.accent);
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(RichText::new(title).font(sb(14.0)).color(t.ink));
+                                    ui.add(Label::new(RichText::new(text).font(rg(13.5)).color(t.ink2)).wrap());
+                                });
+                            });
+                        }
+                        hint(ui, "You can come back to this any time from Help (the ? button).");
+                    });
+                    footer(ui, |ui| {
+                        let label = os.map_or("Download PlanDeck".to_string(), |os| format!("Download for {os}"));
+                        if btn(ui, &label, Btn::Primary).clicked() {
+                            crate::update::open_page(crate::update::RELEASES_PAGE);
+                            return true;
+                        }
+                        btn(ui, "Keep using the browser", Btn::Secondary).clicked()
+                    })
+                });
+                if r.inner || r.closed {
+                    keep = false;
+                }
+            }
             Dialog::About => {
                 let r = dialog(ctx, "about", 560.0, "PlanDeck", Some("Plan tasks, link them, assign people and follow progress on a Gantt chart."), |ui| {
                     body(ui, |ui| {
@@ -793,6 +834,10 @@ impl PlanApp {
                         let close = btn(ui, "Close", Btn::Primary).clicked();
                         if btn(ui, "Show the tips again", Btn::Secondary).clicked() {
                             self.actions.push(Action::ShowTips);
+                            return true;
+                        }
+                        if ON_WEB && btn(ui, "Get the desktop app", Btn::Ghost).clicked() {
+                            self.actions.push(Action::GetDesktop);
                             return true;
                         }
                         close
