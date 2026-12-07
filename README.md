@@ -182,12 +182,12 @@ mise run release      # build everything and publish the release
 ```
 
 `mise run release` publishes the version in `Cargo.toml`: bump it, commit and push to `main`, then run it. It
-builds the three platforms in parallel (Windows and Linux are cross-compiled), signs, notarizes and staples the
-macOS app and disk image, and writes `SHA256SUMS.txt`. It then uploads everything as a draft release and starts
-the [Verify release](.github/workflows/verify-release.yml) workflow, which downloads those exact files and runs
-them on GitHub's Windows, Linux (current Ubuntu, Debian 10, and with a window on a virtual display) and macOS
-machines ([`packaging/smoke-test.sh`](packaging/smoke-test.sh)). Only when that passes is the release published
-and tagged; otherwise it stays a draft. After publishing it rewrites the Scoop manifest
+runs the tests, builds the three platforms in parallel (Windows and Linux are cross-compiled), signs, notarizes
+and staples the macOS app and disk image, and writes `SHA256SUMS.txt`. It then uploads everything as a draft
+release and starts the [Verify release](.github/workflows/verify-release.yml) workflow, which downloads those
+exact files and runs them on GitHub's Windows, Linux (current Ubuntu, Debian 10, and with a window on a virtual
+display) and macOS machines ([`packaging/smoke-test.sh`](packaging/smoke-test.sh)). Only when that passes is the
+release published and tagged; otherwise it stays a draft. After publishing it rewrites the Scoop manifest
 ([`bucket/plandeck.json`](bucket/plandeck.json)) for the new version and pushes it to `main`. Building the
 Windows version downloads Microsoft's C runtime and Windows SDK libraries through cargo-xwin, under Microsoft's
 license.
@@ -197,18 +197,6 @@ One-time setup on the Mac that makes releases:
 - A **Developer ID Application** certificate in the login keychain.
 - A notarytool profile named `plandeck-notary`:
   `xcrun notarytool store-credentials plandeck-notary --key AuthKey_XXXX.p8 --key-id XXXX --issuer <issuer-id>`
-
-The [Release workflow](.github/workflows/release.yml) runs the same `mise run release` on a GitHub macOS runner
-as a fallback (`gh workflow run release.yml --ref vX.Y.Z` after pushing the tag). Its signing certificate and
-notarization key are secrets in the repository's `release` environment, which only `v*` tags can use:
-
-| Secret | Contents |
-|---|---|
-| `MACOS_CERT_P12_BASE64` | Developer ID Application certificate and private key, as a base64-encoded `.p12` |
-| `MACOS_CERT_PASSWORD` | Password of that `.p12` |
-| `APPLE_API_KEY_P8` | App Store Connect API key (`.p8` contents) |
-| `APPLE_API_KEY_ID` | Its key ID |
-| `APPLE_API_ISSUER_ID` | Its issuer ID |
 
 ### Microsoft Store
 
