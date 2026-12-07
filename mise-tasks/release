@@ -22,6 +22,7 @@ if state="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; t
   gh release delete "$tag" --yes
 fi
 
+mise run test
 mise run dist
 
 sed "s/__VERSION__/$tag/g" packaging/release-notes.md > dist/release-notes.md

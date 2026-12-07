@@ -9,7 +9,7 @@
 #   SIGN_KEYCHAIN          keychain that holds the identity
 #   NOTARY_PROFILE         notarytool keychain profile (default: plandeck-notary), see `xcrun notarytool store-credentials`
 #   APPLE_API_KEY_PATH, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
-#                          App Store Connect API key to notarize with instead of the keychain profile (used in CI)
+#                          App Store Connect API key to notarize with instead of the keychain profile
 #   SKIP_NOTARIZE=1        sign only (for a quick local check)
 set -euo pipefail
 
