@@ -260,6 +260,8 @@ pub enum Action {
     ToggleAutoUpdate,
     /// The odds of finishing on time.
     ShowForecast,
+    /// Ways to get a late plan back on track.
+    Rescue,
     /// Earlier versions of the plan.
     ShowHistory,
     CompareFile,
@@ -858,6 +860,7 @@ impl PlanApp {
                 "about" => app.dialog = Some(crate::dialogs::Dialog::About),
                 "confirm" => app.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::New }),
                 "forecast" => app.open_forecast(&cc.egui_ctx),
+                "rescue" => app.open_rescue(&cc.egui_ctx),
                 "report" => app.open_report(),
                 "history" => app.open_history(),
                 "compare" => app.compare_with(PathBuf::from(parts[1..].join(":"))),
@@ -1825,6 +1828,7 @@ impl PlanApp {
             Action::MoveUp | Action::MoveDown => self.move_block(a == Action::MoveUp),
             Action::About => self.dialog = Some(Dialog::About),
             Action::ShowForecast => self.open_forecast(ctx),
+            Action::Rescue => self.open_rescue(ctx),
             Action::ShowHistory => self.open_history(),
             Action::CompareFile => self.open_compare(),
             Action::MergeFile => self.open_merge(None),

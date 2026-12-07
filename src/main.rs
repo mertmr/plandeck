@@ -26,6 +26,7 @@ mod mppbuild;
 mod mppwrite;
 mod mpx;
 mod pdf;
+mod recovery;
 mod power;
 mod report;
 mod grid;

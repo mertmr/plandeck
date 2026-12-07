@@ -7,6 +7,7 @@ use crate::dialogs::{
 };
 use crate::diff::{self, Comparison, ItemKind, MergePlan, TaskChangeKind};
 use crate::forecast::{self, Forecast, Spread};
+use crate::recovery::{self, Goal, Rescue};
 use crate::history::Version;
 use crate::icons::{draw as icon, Icon};
 use crate::model::*;
@@ -35,6 +36,25 @@ pub struct ForecastState {
     pub result: Option<Forecast>,
     /// "Chance to be done by" date, as typed.
     pub target: String,
+}
+
+/// Ways to get back on track, being worked out in the background.
+pub struct RescueJob {
+    /// Share done, in thousandths.
+    pub done: Arc<AtomicUsize>,
+    pub result: Arc<Mutex<Option<Rescue>>>,
+}
+
+pub struct RescueState {
+    /// The task to get done (None = the whole project).
+    pub task: Option<u32>,
+    /// The date it's needed by, as typed.
+    pub by: String,
+    pub job: Option<RescueJob>,
+    pub result: Option<Rescue>,
+    /// The option picked (index into the result's fixes).
+    pub sel: usize,
+    pub error: String,
 }
 
 pub struct HistoryState {
@@ -106,7 +126,46 @@ fn start_forecast(p: &Project, spread: Spread, ctx: &Context) -> Job {
     Job { done, runs, result }
 }
 
+fn start_rescue(p: &Project, goal: Goal, ctx: &Context) -> RescueJob {
+    let done = Arc::new(AtomicUsize::new(0));
+    let result = Arc::new(Mutex::new(None));
+    let (d2, r2, ctx2) = (done.clone(), result.clone(), ctx.clone());
+    let plan = p.clone();
+    let work = move || {
+        let mut r = recovery::find(&plan, &goal);
+        d2.store(150, Ordering::Relaxed);
+        ctx2.request_repaint();
+        recovery::add_odds(&plan, &mut r, recovery::ODDS_RUNS, |share| {
+            d2.store(150 + (share * 850.0) as usize, Ordering::Relaxed);
+            ctx2.request_repaint();
+        });
+        if let Ok(mut slot) = r2.lock() {
+            *slot = Some(r);
+        }
+        ctx2.request_repaint();
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(work);
+    #[cfg(target_arch = "wasm32")]
+    work();
+    RescueJob { done, result }
+}
+
 impl PlanApp {
+    /// "Get back on track": ways to meet the first missed deadline (or the baseline finish).
+    pub fn open_rescue(&mut self, ctx: &Context) {
+        let goal = recovery::default_goal(&self.proj);
+        let st = RescueState {
+            task: goal.task,
+            by: fmt_date_short(goal.by.date()),
+            job: Some(start_rescue(&self.proj, goal, ctx)),
+            result: None,
+            sel: 0,
+            error: String::new(),
+        };
+        self.dialog = Some(Dialog::Rescue(st));
+    }
+
     pub fn open_forecast(&mut self, ctx: &Context) {
         let spread = Spread::default();
         let job = start_forecast(&self.proj, spread, ctx);
@@ -334,6 +393,7 @@ impl PlanApp {
             Dialog::Compare(st) => self.compare_dialog(ctx, st),
             Dialog::Merge(st) => self.merge_dialog(ctx, st),
             Dialog::Report(st) => self.report_dialog(ctx, st),
+            Dialog::Rescue(st) => self.rescue_dialog(ctx, st),
             _ => true,
         }
     }
@@ -451,6 +511,158 @@ impl PlanApp {
         if let Some(uid) = reveal {
             if let Some(i) = self.proj.index_of_uid(uid) {
                 self.actions.push(Action::RevealTask(i));
+                return false;
+            }
+        }
+        !(r.inner || r.closed)
+    }
+
+    fn rescue_dialog(&mut self, ctx: &Context, st: &mut RescueState) -> bool {
+        if let Some(job) = &st.job {
+            if let Some(r) = job.result.lock().ok().and_then(|mut s| s.take()) {
+                st.result = Some(r);
+                st.job = None;
+                st.sel = 0;
+            }
+        }
+        let t = th();
+        let today = self.today;
+        let mut rerun = false;
+        let mut apply = false;
+        let mut forecast = false;
+        let mut reveal: Option<u32> = None;
+        // what can be picked: the project, or a task with a deadline (and the one picked)
+        let mut goals: Vec<(Option<u32>, String)> = vec![(None, "The whole project".into())];
+        for tk in self.proj.tasks.iter().filter(|x| x.deadline.is_some() || Some(x.uid) == st.task) {
+            goals.push((Some(tk.uid), tk.name.clone()));
+        }
+        let r = dialog(ctx, "rescue", 720.0, "Get back on track", Some("PlanDeck follows the tasks that decide the date, tries the changes a project manager would try, and checks each one's odds."), |ui| {
+            body(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Get").font(rg(14.0)).color(t.ink2));
+                    let cur = goals.iter().find(|g| g.0 == st.task).map(|g| g.1.clone()).unwrap_or_default();
+                    let before = st.task;
+                    ComboBox::from_id_salt("rescue_goal").selected_text(cur).width(240.0).show_ui(ui, |ui| {
+                        for (u, name) in &goals {
+                            ui.selectable_value(&mut st.task, *u, name);
+                        }
+                    });
+                    if st.task != before {
+                        // a task's own deadline is the natural date
+                        if let Some(dl) = st.task.and_then(|u| self.proj.index_of_uid(u)).and_then(|i| self.proj.tasks[i].deadline) {
+                            st.by = fmt_date_short(dl.date());
+                        }
+                    }
+                    ui.label(RichText::new("done by").font(rg(14.0)).color(t.ink2));
+                    crate::dialogs::date_field(ui, &mut st.by, "rescue_by", today);
+                    if btn(ui, "Find ways", Btn::Secondary).clicked() {
+                        rerun = true;
+                    }
+                });
+                if !st.error.is_empty() {
+                    crate::dialogs::error_banner(ui, &st.error);
+                }
+                ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 320.0).clamp(240.0, 600.0)).auto_shrink([false, true]).show(ui, |ui| {
+                    match (&st.result, &st.job) {
+                        (_, Some(job)) => {
+                            let share = job.done.load(Ordering::Relaxed) as f32 / 1000.0;
+                            ui.add_space(30.0);
+                            let what = if share < 0.15 { "Trying changes…" } else { "Working out the odds of each option…" };
+                            ui.add(ProgressBar::new(share).desired_width(ui.available_width()).text(what));
+                            ui.add_space(30.0);
+                        }
+                        (Some(r), None) => {
+                            let odds = r.odds.map(|c| format!(" · {}", forecast::odds_words(c))).unwrap_or_default();
+                            if r.on_track() {
+                                let spare = crate::diff::work_days(&self.proj, r.finish, r.goal.by);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(" On track ").font(sb(13.0)).color(t.success).background_color(t.success_soft));
+                                    ui.label(RichText::new(format!("{} is done {}, with {} to spare{odds}", cap(&r.goal_name), fmt_day(r.finish), recovery::days_words(spare))).font(sb(15.0)).color(t.ink));
+                                });
+                                if r.odds.is_some_and(|c| c < 0.8) {
+                                    hint(ui, "The date is in the plan, but the odds are low. Pick an earlier date to find ways to make more room.");
+                                    if btn(ui, "See what drives the risk", Btn::Ghost).clicked() {
+                                        forecast = true;
+                                    }
+                                }
+                                return;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!(" {} late ", recovery::days_words(r.late_days))).font(sb(13.0)).color(t.danger).background_color(t.danger_soft));
+                                ui.label(RichText::new(format!("{} is done {}, needed by {}{odds}", cap(&r.goal_name), fmt_day(r.finish), fmt_day(r.goal.by))).font(sb(15.0)).color(t.ink));
+                            });
+                            if r.fixes.is_empty() {
+                                ui.add_space(8.0);
+                                para(ui, "None of the changes PlanDeck can try brings it in. Shorten or take out tasks on the critical path, or agree on a later date.");
+                                return;
+                            }
+                            ui.add_space(4.0);
+                            for (k, f) in r.fixes.iter().enumerate() {
+                                if let Some(uid) = fix_card(ui, k, f, k == st.sel, &self.proj.currency) {
+                                    if uid == u32::MAX {
+                                        st.sel = k;
+                                    } else {
+                                        reveal = Some(uid);
+                                    }
+                                }
+                                ui.add_space(2.0);
+                            }
+                            if let Some(f) = r.fixes.get(st.sel) {
+                                section(ui, &format!("What moves with option {}", letter(st.sel)), Some("Grey is the plan now, colour is with the changes. The red line is the date."));
+                                before_after(ui, &self.proj, &f.plan, r.goal.by);
+                            }
+                            hint(ui, &format!("Tried {} changes. Odds come from running each option {} times with tasks taking a little more or less time.", r.tried, recovery::ODDS_RUNS));
+                        }
+                        _ => {}
+                    }
+                });
+            });
+            footer(ui, |ui| {
+                let can = st.result.as_ref().is_some_and(|r| r.fixes.get(st.sel).is_some());
+                if can && btn(ui, &format!("Make option {}'s changes", letter(st.sel)), Btn::Primary).clicked() {
+                    apply = true;
+                }
+                btn(ui, "Close", if can { Btn::Secondary } else { Btn::Primary }).clicked()
+            })
+        });
+        if rerun {
+            match parse_date(&st.by) {
+                Some(d) => {
+                    st.error.clear();
+                    let goal = match st.task.and_then(|u| self.proj.index_of_uid(u)) {
+                        Some(i) => Goal { task: st.task, by: self.proj.task_calendar(&self.proj.tasks[i]).day_end(d) },
+                        None => Goal::project_by(&self.proj, d),
+                    };
+                    st.result = None;
+                    st.job = Some(start_rescue(&self.proj, goal, ctx));
+                }
+                None => st.error = format!("I can't read the date \"{}\".", st.by),
+            }
+        }
+        if forecast {
+            self.actions.push(Action::ShowForecast);
+            return false;
+        }
+        if let Some(uid) = reveal {
+            if let Some(i) = self.proj.index_of_uid(uid) {
+                self.actions.push(Action::RevealTask(i));
+                return false;
+            }
+        }
+        if apply {
+            if let Some((r, f)) = st.result.as_ref().and_then(|r| r.fixes.get(st.sel).map(|f| (r, f))) {
+                let was = r.finish;
+                self.checkpoint();
+                recovery::apply_all(&mut self.proj, &f.moves());
+                self.changed();
+                let now = r.goal.finish_in(&self.proj);
+                self.notify_undoable(format!(
+                    "Made option {}'s changes: {} is now done {} (was {})",
+                    letter(st.sel),
+                    r.goal_name,
+                    fmt_day(now),
+                    fmt_day(was)
+                ));
                 return false;
             }
         }
@@ -861,6 +1073,131 @@ fn pick_plan(title: &str) -> Option<PathBuf> {
         .add_filter("Project XML (.xml)", &["xml"])
         .add_filter("PlanDeck (.plandeck)", &[crate::files::NATIVE_EXT])
         .pick_file()
+}
+
+fn letter(k: usize) -> char {
+    (b'A' + k.min(25) as u8) as char
+}
+
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// One option as a card. Returns `u32::MAX` when the card was clicked, or a task's UID when
+/// its name was.
+fn fix_card(ui: &mut Ui, k: usize, f: &recovery::Fix, selected: bool, currency: &str) -> Option<u32> {
+    let t = th();
+    let mut out = None;
+    let frame = Frame::NONE
+        .fill(if selected { mix(t.accent_soft, t.raised, 0.4) } else { t.raised })
+        .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { t.accent } else { t.line }))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(12, 10));
+    let r = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            let (badge, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+            ui.painter().circle_filled(badge.center(), 12.0, if selected { t.accent } else { t.chip });
+            ui.painter().text(badge.center(), Align2::CENTER_CENTER, letter(k), sb(13.0), if selected { t.on_accent } else { t.ink2 });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Done {}", fmt_day(f.finish))).font(sb(15.0)).color(t.ink));
+                    if f.meets() {
+                        ui.label(RichText::new(" On time ").font(md(12.0)).color(t.success).background_color(t.success_soft));
+                    } else {
+                        ui.label(RichText::new(format!(" Still {} late ", recovery::days_words(f.late_days))).font(md(12.0)).color(t.warn).background_color(t.warn_soft));
+                    }
+                    if let Some(c) = f.odds {
+                        let col = if c >= 0.7 { t.success } else if c >= 0.4 { t.warn } else { t.danger };
+                        ui.label(RichText::new(forecast::odds_words(c)).font(md(13.0)).color(col));
+                    }
+                    if f.extra_cost.abs() >= 0.5 {
+                        let sign = if f.extra_cost > 0.0 { "+" } else { "" };
+                        ui.label(RichText::new(format!("{sign}{}", money(f.extra_cost, currency))).font(md(13.0)).color(t.ink2));
+                    }
+                    if !f.title.is_empty() {
+                        ui.label(RichText::new(format!(" {} ", f.title)).font(md(12.0)).color(t.accent_ink).background_color(t.accent_soft));
+                    }
+                });
+                for s in &f.steps {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("•").font(rg(13.5)).color(t.ink3));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(Label::new(RichText::new(format!("{}  ({} sooner)", s.what, recovery::days_words(s.gain_days))).font(rg(13.5)).color(t.ink)).wrap());
+                            ui.add(Label::new(RichText::new(&s.watch).font(rg(12.5)).color(t.ink3)).wrap());
+                        });
+                    });
+                }
+            });
+        });
+    });
+    let resp = ui.interact(r.response.rect, Id::new(("fix_card", k)), Sense::click());
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        out = Some(u32::MAX);
+    }
+    out
+}
+
+/// Bars of the tasks whose dates move: before (grey) and after (colour), with the date the
+/// goal is needed by.
+fn before_after(ui: &mut Ui, now: &Project, after: &Project, by: NaiveDateTime) {
+    let t = th();
+    type Span = (NaiveDateTime, NaiveDateTime);
+    let mut rows: Vec<(String, Span, Span)> = now
+        .tasks
+        .iter()
+        .filter(|x| !x.summary)
+        .filter_map(|a| {
+            let b = after.tasks.iter().find(|b| b.uid == a.uid)?;
+            (a.start != b.start || a.finish != b.finish).then(|| (a.name.clone(), (a.start, a.finish), (b.start, b.finish)))
+        })
+        .collect();
+    rows.sort_by_key(|r| r.2 .0);
+    let more = rows.len().saturating_sub(10);
+    rows.truncate(10);
+    if rows.is_empty() {
+        hint(ui, "No dates move.");
+        return;
+    }
+    let lo = rows.iter().map(|r| r.1 .0.min(r.2 .0)).min().unwrap_or(by).min(by);
+    let hi = rows.iter().map(|r| r.1 .1.max(r.2 .1)).max().unwrap_or(by).max(by);
+    let span = (hi - lo).num_minutes().max(1) as f32;
+    let w = ui.available_width();
+    let name_w = (w * 0.32).min(220.0);
+    let row_h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, row_h * rows.len() as f32 + 18.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let x0 = rect.left() + name_w + 8.0;
+    let x1 = rect.right() - 8.0;
+    let x_of = |d: NaiveDateTime| x0 + (x1 - x0) * ((d - lo).num_minutes() as f32 / span);
+    for (k, (name, b, a)) in rows.iter().enumerate() {
+        let y = rect.top() + 18.0 + k as f32 * row_h;
+        let g = crate::modern::trunc(&p, name, rg(13.0), t.ink, name_w);
+        p.galley(pos2(rect.left(), y + row_h / 2.0 - g.size().y / 2.0), g, t.ink);
+        let bar = |s: NaiveDateTime, f: NaiveDateTime, top: f32, h: f32, col: Color32| {
+            let l = x_of(s);
+            let r = x_of(f).max(l + 3.0);
+            p.rect_filled(Rect::from_min_max(pos2(l, top), pos2(r, top + h)), 3.0, col);
+        };
+        bar(b.0, b.1, y + 5.0, 6.0, mix(t.ink3, t.raised, 0.45));
+        let late = a.1 > by;
+        bar(a.0, a.1, y + 13.0, 8.0, if late { t.warn } else { t.accent });
+    }
+    let xb = x_of(by);
+    p.vline(xb, rect.top() + 14.0..=rect.bottom(), Stroke::new(1.5, t.danger));
+    // keep the label inside the chart when the line is near an edge
+    let align = if xb > rect.right() - 70.0 { Align2::RIGHT_TOP } else if xb < x0 + 70.0 { Align2::LEFT_TOP } else { Align2::CENTER_TOP };
+    p.text(pos2(xb, rect.top()), align, format!("needed by {}", by.format("%-d %b")), md(11.5), t.danger);
+    if more > 0 {
+        hint(ui, &format!("and {more} more tasks"));
+    }
 }
 
 fn fmt_day(d: NaiveDateTime) -> String {
