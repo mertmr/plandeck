@@ -303,6 +303,11 @@ impl PlanApp {
             if let Some(p) = dropped.into_iter().next() {
                 self.actions.push(Action::OpenPath(p));
             }
+            // Opened from Finder or the Dock (see macos_open.rs)
+            #[cfg(target_os = "macos")]
+            if let Some(p) = crate::macos_open::take().into_iter().next() {
+                self.actions.push(Action::OpenPath(p));
+            }
         }
         // In the browser a dropped file (like one picked in "Open") has to be read first; it
         // opens on a later frame.

@@ -726,6 +726,8 @@ impl PlanApp {
         #[cfg(target_arch = "wasm32")]
         crate::storage::init(ctx);
         crate::modern::install_fonts(ctx);
+        #[cfg(target_os = "macos")]
+        crate::macos_open::set_context(ctx);
         crate::theme::apply(ctx, false);
         let today = chrono::Local::now().date_naive();
         // Start on a blank project, like Microsoft Project. The screenshot and dialog-check

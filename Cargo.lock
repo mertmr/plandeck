@@ -2615,6 +2615,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 name = "plandeck"
 version = "0.6.1"
 dependencies = [
+ "block2 0.6.2",
  "cfb",
  "chrono",
  "eframe",
@@ -2623,6 +2624,9 @@ dependencies = [
  "js-sys",
  "log",
  "miniz_oxide 0.8.9",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rfd",
  "serde",
  "serde_json",

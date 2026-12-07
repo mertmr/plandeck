@@ -20,6 +20,8 @@ mod history;
 mod ical;
 mod mcp;
 mod model;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod modern;
 mod mpp;
 mod mppbuild;
@@ -320,6 +322,8 @@ fn main() -> eframe::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let _ = &mut options;
     options.run_and_return = false;
+    #[cfg(target_os = "macos")]
+    macos_open::install();
 
     eframe::run_native("PlanDeck", options, Box::new(move |cc| Ok(Box::new(app::PlanApp::new(cc, open, shot)))))
 }
