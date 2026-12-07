@@ -673,7 +673,8 @@ fn effort_choices(models: &[ai::Model], model: &str) -> Vec<Choice> {
 }
 
 /// One row of a choice menu: the name, a grey explanation under it, a check on the current one.
-fn choice_row(ui: &mut Ui, c: &Choice, cur: &str) -> bool {
+/// Returns whether it was clicked, and where it is.
+fn choice_row(ui: &mut Ui, c: &Choice, cur: &str) -> (bool, Rect) {
     let t = th();
     let sel = c.value == cur;
     let h = if c.tip.is_empty() { 30.0 } else { 42.0 };
@@ -688,7 +689,7 @@ fn choice_row(ui: &mut Ui, c: &Choice, cur: &str) -> bool {
     if sel {
         icon(ui.painter(), Icon::Check, pos2(r.right() - 14.0, r.center().y), 13.0, t.accent_ink);
     }
-    row.clicked()
+    (row.clicked(), r)
 }
 
 /// A quiet button showing the current choice; clicking it opens a menu of the choices, each
@@ -717,39 +718,51 @@ fn choice_chip(ui: &mut Ui, id: &str, choices: &[Choice], cur: &str) -> Option<S
         let cur_is_older = choices.iter().any(|c| c.older && c.value == cur);
         ui.ctx().data_mut(|d| d.insert_temp(fold, cur_is_older));
     }
+    // A long menu (Claude Code can list many models) scrolls instead of filling the window;
+    // on opening, it scrolls to the current choice.
+    let reveal = Id::new(("choice_chip_reveal", id));
+    if resp.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(reveal, true));
+    }
+    let max_h = (ui.ctx().content_rect().height() * 0.5).clamp(200.0, 420.0);
     Popup::menu(&resp).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(260.0);
-        for c in choices.iter().filter(|c| !c.older) {
-            if choice_row(ui, c, cur) {
-                picked = Some(c.value.clone());
-                ui.close();
+        let reveal_now = ui.ctx().data_mut(|d| d.remove_temp::<bool>(reveal)).unwrap_or(false);
+        ScrollArea::vertical().id_salt(("choice_chip_list", id)).max_height(max_h).show(ui, |ui| {
+            let mut row = |ui: &mut Ui, c: &Choice| {
+                let (clicked, r) = choice_row(ui, c, cur);
+                if reveal_now && c.value == cur {
+                    ui.scroll_to_rect(r, Some(Align::Center));
+                }
+                if clicked {
+                    picked = Some(c.value.clone());
+                    ui.close();
+                }
+            };
+            for c in choices.iter().filter(|c| !c.older) {
+                row(ui, c);
             }
-        }
-        let older: Vec<&Choice> = choices.iter().filter(|c| c.older).collect();
-        if !older.is_empty() {
-            ui.separator();
-            let open = ui.ctx().data(|d| d.get_temp::<bool>(fold)).unwrap_or(false);
-            let (r, row) = ui.allocate_exact_size(vec2(ui.available_width().max(250.0), 30.0), Sense::click());
-            if row.hovered() {
-                ui.painter().rect_filled(r, 6.0, t.hover);
-            }
-            let col = if row.hovered() { t.ink } else { t.ink2 };
-            icon(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pos2(r.left() + 14.0, r.center().y), 12.0, col);
-            ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, format!("Older models ({})", older.len()), md(13.0), col);
-            if row.clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp(fold, !open));
-            }
-            if open {
-                ScrollArea::vertical().id_salt(("choice_chip_older_list", id)).max_height(240.0).show(ui, |ui| {
+            let older: Vec<&Choice> = choices.iter().filter(|c| c.older).collect();
+            if !older.is_empty() {
+                ui.separator();
+                let open = ui.ctx().data(|d| d.get_temp::<bool>(fold)).unwrap_or(false);
+                let (r, fold_row) = ui.allocate_exact_size(vec2(ui.available_width().max(250.0), 30.0), Sense::click());
+                if fold_row.hovered() {
+                    ui.painter().rect_filled(r, 6.0, t.hover);
+                }
+                let col = if fold_row.hovered() { t.ink } else { t.ink2 };
+                icon(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, pos2(r.left() + 14.0, r.center().y), 12.0, col);
+                ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, format!("Older models ({})", older.len()), md(13.0), col);
+                if fold_row.clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(fold, !open));
+                }
+                if open {
                     for c in older {
-                        if choice_row(ui, c, cur) {
-                            picked = Some(c.value.clone());
-                            ui.close();
-                        }
+                        row(ui, c);
                     }
-                });
+                }
             }
-        }
+        });
     });
     picked.filter(|v| v != cur)
 }
