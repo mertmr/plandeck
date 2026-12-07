@@ -1850,6 +1850,7 @@ impl PlanApp {
                             separator(ui);
                             heading(ui, "Insights");
                             item(ui, Some(Icon::Target), "Odds of finishing on time…", "", true, Action::ShowForecast);
+                            item(ui, Some(Icon::Flag), "Get back on track…", "", true, Action::Rescue);
                             item(ui, Some(Icon::Note), "Status report…", "", true, Action::StatusReport);
                             if !ON_WEB {
                                 item(ui, Some(Icon::Clock), "Time machine…", "", true, Action::ShowHistory);
@@ -2301,6 +2302,7 @@ impl PlanApp {
         }
         let mut acts: Vec<(&str, &str, Icon, Action)> = vec![
             ("Odds of finishing on time (forecast)", "", Icon::Target, Action::ShowForecast),
+            ("Get back on track (ways to meet a date)", "", Icon::Flag, Action::Rescue),
             ("Status report (copy or PDF)", "", Icon::Note, Action::StatusReport),
             ("Time machine: earlier versions", "", Icon::Clock, Action::ShowHistory),
             ("Compare with another file", "", Icon::Layers, Action::CompareFile),

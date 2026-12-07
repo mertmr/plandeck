@@ -18,6 +18,7 @@ pub enum Dialog {
     Compare(crate::power::CompareState),
     Merge(crate::power::MergeState),
     Report(crate::power::ReportState),
+    Rescue(crate::power::RescueState),
     /// "Save as" in the browser: a file name and a format, then the file downloads.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     SaveAs { name: String, ext: &'static str },
@@ -694,11 +695,11 @@ impl PlanApp {
     pub fn show_dialogs(&mut self, ctx: &Context) {
         let Some(mut d) = self.dialog.take() else { return };
         let mut keep = true;
-        if matches!(d, Dialog::Forecast(_) | Dialog::History(_) | Dialog::Compare(_) | Dialog::Merge(_) | Dialog::Report(_)) {
+        if matches!(d, Dialog::Forecast(_) | Dialog::History(_) | Dialog::Compare(_) | Dialog::Merge(_) | Dialog::Report(_) | Dialog::Rescue(_)) {
             keep = self.show_power_dialog(ctx, &mut d);
         }
         match &mut d {
-            Dialog::Forecast(_) | Dialog::History(_) | Dialog::Compare(_) | Dialog::Merge(_) | Dialog::Report(_) => {}
+            Dialog::Forecast(_) | Dialog::History(_) | Dialog::Compare(_) | Dialog::Merge(_) | Dialog::Report(_) | Dialog::Rescue(_) => {}
             Dialog::Message { title: t, text } => {
                 let r = dialog(ctx, "msg", 440.0, t, None, |ui| {
                     body(ui, |ui| para(ui, text));

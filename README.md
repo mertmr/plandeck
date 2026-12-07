@@ -87,6 +87,12 @@ Everything here is stored in fields Microsoft Project already has, so the files 
   more or less time, then gives the chance of making the planned date, the 50/80/95% dates, the tasks that
   drive the risk and the odds for each deadline. Per-task ranges go in "Best case (days)" and
   "Worst case (days)" columns, which are ordinary custom Number fields
+- **Get back on track**: when the plan is late for a deadline or the baseline, PlanDeck follows the tasks
+  that decide the date and tries what a project manager would: start a task before the one it waits for is
+  done, drop a wait, free a pinned date, or add someone who is free then. It offers a few ranked options,
+  each with its new date, its odds of making it, any extra cost and what to watch out for, and a
+  before/after timeline. One click makes the changes (undo takes them back). Also `plandeck rescue` and
+  the MCP tool `get_back_on_track`
 - **Time machine**: a copy is kept each time the plan is saved. See what changed since any version, see how
   the finish date moved, name versions, go back to one, or use its dates as the baseline
 - **Compare and merge**: compare with another copy of the plan task by task, then take their changes. When

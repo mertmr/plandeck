@@ -93,6 +93,12 @@ pub fn tools() -> Value {
             &["path"]
         ),
         tool(
+            "get_back_on_track",
+            "Ways to make a late plan meet a date. PlanDeck follows the tasks that decide when the goal is done and tries overlapping tasks, dropping waits between them, freeing pinned dates and adding people who are free then; it returns ranked options (A, B, ...) with the date each gives, the chance of making it, extra cost and what to watch out for. Without `by`: the first missed deadline, or else the baseline finish. With `apply` (\"A\") that option's changes are made in the open plan; call save_plan to write them.",
+            json!({"path": path_prop(), "by": {"type": "string", "description": "The date it's needed by"}, "task": task_prop(), "apply": {"type": "string", "description": "An option to make the changes of, e.g. \"A\""}}),
+            &["path"]
+        ),
+        tool(
             "status_report",
             "A status report in plain words: health, progress, finish date, what was done and what slipped since an earlier version (`since`, or the version from about a week ago that PlanDeck kept), what needs attention and what's coming up. With `pdf` it's also written as a PDF there.",
             json!({"path": path_prop(), "since": {"type": "string", "description": "An older copy of the plan to compare with"}, "pdf": {"type": "string", "description": "Where to write a PDF of the report"}}),
@@ -117,7 +123,7 @@ impl Server {
                     "protocolVersion": v,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "plandeck", "title": "PlanDeck", "version": crate::update::CURRENT},
-                    "instructions": "Tools for Microsoft Project plans (.mpp and others). Open a plan with open_plan, find tasks with list_tasks, change them with update_task/add_task/delete_task, then save_plan. forecast gives the odds of finishing on time; status_report writes a report; compare_plans shows what changed between two files.",
+                    "instructions": "Tools for Microsoft Project plans (.mpp and others). Open a plan with open_plan, find tasks with list_tasks, change them with update_task/add_task/delete_task, then save_plan. forecast gives the odds of finishing on time; get_back_on_track finds ways to meet a date; status_report writes a report; compare_plans shows what changed between two files.",
                 }))
             }
             "ping" => Ok(json!({})),
@@ -282,6 +288,24 @@ impl Server {
                 let (_, o) = self.plan(args, "path")?;
                 let f = crate::forecast::run(&o.plan, runs, spread, |_| true);
                 Ok(cli::forecast_json(&f))
+            }
+            "get_back_on_track" => {
+                let (_, o) = self.plan(args, "path")?;
+                let goal = cli::rescue_goal(&o.plan, s("task").as_deref(), s("by").as_deref())?;
+                let mut r = crate::recovery::find(&o.plan, &goal);
+                crate::recovery::add_odds(&o.plan, &mut r, crate::recovery::ODDS_RUNS, |_| {});
+                let mut v = cli::rescue_json(&r, &o.plan);
+                if let Some(a) = s("apply") {
+                    let k = cli::option_index(&a, r.fixes.len())?;
+                    let mut p = o.plan.clone();
+                    crate::recovery::apply_all(&mut p, &r.fixes[k].moves());
+                    p.schedule();
+                    v["applied"] = json!(a.to_uppercase());
+                    v["now_done"] = json!(goal.finish_in(&p).format("%Y-%m-%d").to_string());
+                    o.plan = p;
+                    o.changed = true;
+                }
+                Ok(v)
             }
             "status_report" => {
                 let raw = s("path").ok_or("`path` is required")?;

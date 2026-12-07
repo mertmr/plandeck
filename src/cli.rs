@@ -4,6 +4,7 @@
 
 use crate::diff::{compare, Comparison, TaskChangeKind};
 use crate::forecast::{self, Spread};
+use crate::recovery;
 use crate::model::*;
 use crate::report::Report;
 use chrono::{Local, NaiveDate};
@@ -11,7 +12,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const COMMANDS: &[&str] = &[
-    "info", "tasks", "convert", "diff", "merge", "forecast", "report", "set", "add", "mcp", "help",
+    "info", "tasks", "convert", "diff", "merge", "forecast", "rescue", "report", "set", "add", "mcp",
+    "help",
 ];
 
 const HELP: &str = "PlanDeck command line
@@ -27,6 +29,11 @@ const HELP: &str = "PlanDeck command line
                                                 with --theirs). Lists the conflicts.
   plandeck forecast <file> [--runs N] [--spread exact|some|lots] [--json]
                                                 Odds of finishing on time
+  plandeck rescue <file> [--by DATE] [--task T] [--apply A -o out] [--json]
+                                                Ways to get back on track: what to change so
+                                                the project (or task T) is done by DATE. With
+                                                no date: the first missed deadline, or else the
+                                                baseline finish. --apply makes option A's changes
   plandeck report <file> [-o report.pdf|report.txt] [--since <older file>]
                                                 A status report (text on screen, or a PDF)
   plandeck set <file> <task> field=value... [-o out]
@@ -53,6 +60,7 @@ pub fn run(args: &[String]) -> i32 {
         "diff" => diff_cmd(rest),
         "merge" => merge(rest),
         "forecast" => forecast_cmd(rest),
+        "rescue" => rescue_cmd(rest),
         "report" => report_cmd(rest),
         "set" => set_cmd(rest),
         "add" => add_cmd(rest),
@@ -91,7 +99,7 @@ fn opt(args: &[String], names: &[&str]) -> Option<String> {
 
 /// Arguments that aren't options (or option values).
 fn positional(args: &[String]) -> Vec<String> {
-    let with_value = ["-o", "--out", "--runs", "--spread", "--since"];
+    let with_value = ["-o", "--out", "--runs", "--spread", "--since", "--by", "--task", "--apply"];
     let mut out = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -714,6 +722,98 @@ fn forecast_cmd(args: &[String]) -> Result<String, String> {
         return Ok(serde_json::to_string_pretty(&forecast_json(&f)).unwrap_or_default());
     }
     Ok(forecast_text(&f))
+}
+
+/// The goal of a rescue: `task` (a task spec) by `by` (a date); without a date, the task's
+/// deadline, or the plan's default goal.
+pub fn rescue_goal(p: &Project, task: Option<&str>, by: Option<&str>) -> Result<recovery::Goal, String> {
+    let task = match task {
+        Some(t) => Some(find_task(p, t)?),
+        None => None,
+    };
+    let by = match by {
+        Some(b) => Some(parse_date(b).ok_or(format!("I can't read the date \"{b}\""))?),
+        None => None,
+    };
+    Ok(match (task, by) {
+        (Some(i), Some(d)) => recovery::Goal { task: Some(p.tasks[i].uid), by: p.task_calendar(&p.tasks[i]).day_end(d) },
+        (Some(i), None) => {
+            let dl = p.tasks[i].deadline.ok_or(format!("\"{}\" has no deadline; give a date with --by", p.tasks[i].name))?;
+            recovery::Goal { task: Some(p.tasks[i].uid), by: dl }
+        }
+        (None, Some(d)) => recovery::Goal::project_by(p, d),
+        (None, None) => recovery::default_goal(p),
+    })
+}
+
+/// Which option "A", "b" or "2" means.
+pub fn option_index(spec: &str, n: usize) -> Result<usize, String> {
+    let s = spec.trim();
+    let k = match s.parse::<usize>() {
+        Ok(k) if k >= 1 => k - 1,
+        _ => match s.chars().next() {
+            Some(c) if c.is_ascii_alphabetic() && s.len() == 1 => (c.to_ascii_uppercase() as u8 - b'A') as usize,
+            _ => usize::MAX,
+        },
+    };
+    if k < n {
+        Ok(k)
+    } else {
+        Err(format!("There's no option {s} (there {} {n})", if n == 1 { "is" } else { "are" }))
+    }
+}
+
+pub fn rescue_json(r: &recovery::Rescue, p: &Project) -> Value {
+    let d = |x: chrono::NaiveDateTime| x.format("%Y-%m-%d").to_string();
+    let pct = |o: Option<f64>| o.map(|c| (c * 1000.0).round() / 1000.0);
+    json!({
+        "goal": r.goal_name,
+        "needed_by": d(r.goal.by),
+        "done": d(r.finish),
+        "late_working_days": r.late_days,
+        "chance": pct(r.odds),
+        "options": r.fixes.iter().enumerate().map(|(k, f)| json!({
+            "option": ((b'A' + k as u8) as char).to_string(),
+            "title": f.title,
+            "done": d(f.finish),
+            "on_time": f.meets(),
+            "late_working_days": f.late_days,
+            "working_days_sooner": f.gain_days,
+            "chance": pct(f.odds),
+            "extra_cost": (f.extra_cost * 100.0).round() / 100.0,
+            "currency": p.currency,
+            "changes": f.steps.iter().map(|s| json!({"do": s.what, "watch_out": s.watch, "working_days_sooner": s.gain_days})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn rescue_cmd(args: &[String]) -> Result<String, String> {
+    let pos = positional(args);
+    let usage = "rescue <file> [--by DATE] [--task T] [--apply A -o out] [--json]";
+    need(&pos, 1, usage)?;
+    let path = Path::new(&pos[0]);
+    let p = open(path)?;
+    let goal = rescue_goal(&p, opt(args, &["--task"]).as_deref(), opt(args, &["--by"]).as_deref())?;
+    let mut r = recovery::find(&p, &goal);
+    recovery::add_odds(&p, &mut r, recovery::ODDS_RUNS, |_| {});
+    if let Some(a) = opt(args, &["--apply"]) {
+        let k = option_index(&a, r.fixes.len())?;
+        let out = opt(args, &["-o", "--out"]).map(PathBuf::from).unwrap_or_else(|| path.to_path_buf());
+        let mut q = p.clone();
+        recovery::apply_all(&mut q, &r.fixes[k].moves());
+        q.schedule();
+        let note = save(&q, &out, Some((path, &p)))?;
+        return Ok(format!(
+            "Made option {}'s changes: {} is now done {}.\n{note}",
+            (b'A' + k as u8) as char,
+            r.goal_name,
+            r.goal.finish_in(&q).format("%a %-d %b %Y")
+        ));
+    }
+    if flag(args, "--json") {
+        return Ok(serde_json::to_string_pretty(&rescue_json(&r, &p)).unwrap_or_default());
+    }
+    Ok(recovery::text(&r, &p))
 }
 
 /// Build the report for a plan file: since an older file when given, else since the time
