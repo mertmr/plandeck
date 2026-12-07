@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const COMMANDS: &[&str] = &[
-    "info", "tasks", "convert", "diff", "merge", "forecast", "rescue", "report", "set", "add", "mcp",
-    "help",
+    "info", "tasks", "convert", "diff", "merge", "forecast", "rescue", "report", "set", "add", "share",
+    "mcp", "help",
 ];
 
 const HELP: &str = "PlanDeck command line
@@ -43,6 +43,8 @@ const HELP: &str = "PlanDeck command line
                                                 best, worst (best/worst case in days)
   plandeck add <file> \"<sentence>\" [-o out]     Add a task typed as a sentence, e.g.
                                                 \"Bake cake 2 days after Buy flour @Sam\"
+  plandeck share <file>                         A link that opens a copy of the plan in the
+                                                browser version (the plan is inside the link)
   plandeck mcp                                  Serve these tools to AI assistants (MCP, stdio)
 
 A .mpp file is changed in place, keeping what PlanDeck doesn't show; the first time, the
@@ -64,6 +66,7 @@ pub fn run(args: &[String]) -> i32 {
         "report" => report_cmd(rest),
         "set" => set_cmd(rest),
         "add" => add_cmd(rest),
+        "share" => share_cmd(rest),
         "mcp" => crate::mcp::serve().map(|_| String::new()),
         _ => Ok(HELP.to_string()),
     };
@@ -651,6 +654,14 @@ fn convert(args: &[String]) -> Result<String, String> {
     let src = Path::new(&pos[0]);
     let p = open(src)?;
     save(&p, Path::new(&pos[1]), Some((src, &p)))
+}
+
+fn share_cmd(args: &[String]) -> Result<String, String> {
+    let pos = positional(args);
+    need(&pos, 1, "share <file>")?;
+    let mut p = open(Path::new(&pos[0]))?;
+    p.schedule();
+    crate::share::link(&p, crate::share::WEB_APP).map(|l| l + "\n")
 }
 
 fn diff_cmd(args: &[String]) -> Result<String, String> {

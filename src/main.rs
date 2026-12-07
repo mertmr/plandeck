@@ -29,6 +29,7 @@ mod pdf;
 mod recovery;
 mod power;
 mod report;
+mod share;
 mod grid;
 mod icons;
 mod shell;

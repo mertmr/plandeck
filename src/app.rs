@@ -144,6 +144,11 @@ pub enum Action {
     ExportXml,
     ExportCsv,
     ExportIcs,
+    /// Show a link that opens a copy of the plan in the browser version.
+    ShareLink,
+    /// Open the plan in a share link (the `#` part of the page's address).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    OpenSharedLink(String),
     Undo,
     Redo,
     /// Copy the selected tasks (and what is under them) into the app's clipboard.
@@ -822,7 +827,15 @@ impl PlanApp {
         app.apply_column_prefs();
         app.reset_view_for_project();
         if let Some(p) = open {
-            app.open_path(p);
+            match p.to_str().filter(|s| crate::share::is_share_link(s)) {
+                Some(link) => app.open_shared(link),
+                None => app.open_path(p),
+            }
+        }
+        // The page was opened from a share link: show its plan instead of the welcome screen.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(h) = crate::storage::page_hash().filter(|h| crate::share::is_share_link(h)) {
+            app.open_shared(&h);
         }
         // Optional start-up view (used for checking the other views).
         if let Ok(v) = std::env::var("PLANDECK_VIEW") {
@@ -862,6 +875,7 @@ impl PlanApp {
                 "forecast" => app.open_forecast(&cc.egui_ctx),
                 "rescue" => app.open_rescue(&cc.egui_ctx),
                 "report" => app.open_report(),
+                "share" => app.share_link(),
                 "history" => app.open_history(),
                 "compare" => app.compare_with(PathBuf::from(parts[1..].join(":"))),
                 "merge" => app.open_merge(Some(PathBuf::from(parts[1..].join(":")))),
@@ -1288,6 +1302,40 @@ impl PlanApp {
         }
     }
 
+    /// Make a link that opens a copy of the plan in the browser version, and show it.
+    pub fn share_link(&mut self) {
+        match crate::share::link(&self.proj, &crate::share::web_base()) {
+            Ok(link) => self.dialog = Some(Dialog::ShareLink { link, copied: false }),
+            Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't make a link".into(), text: e }),
+        }
+    }
+
+    /// Open the plan in a share link as a new, untitled plan.
+    pub fn open_shared(&mut self, link: &str) {
+        match crate::share::open(link) {
+            Ok(p) => {
+                let n = p.tasks.len();
+                self.proj = p;
+                self.apply_column_prefs();
+                self.path = None;
+                self.mpp_base = None;
+                self.dirty = false;
+                self.undo.clear();
+                self.redo.clear();
+                self.sel = if n > 0 { vec![0] } else { vec![] };
+                self.welcome_hidden = true;
+                if !matches!(self.view, View::Grid | View::Board | View::Gantt | View::Tracking | View::TaskSheet) {
+                    self.view = View::Grid;
+                }
+                self.grid_scroll_x = 0.0;
+                self.board_scroll = 0.0;
+                self.reset_view_for_project();
+                self.status = format!("Opened “{}” from a shared link. Save it to keep your own copy.", self.proj.name);
+            }
+            Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't open the link".into(), text: e }),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_open(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
@@ -1355,6 +1403,7 @@ impl PlanApp {
                 }
             }
             Action::RestoreRecovery => self.restore_recovery(),
+            Action::OpenSharedLink(s) => self.open_shared(&s),
             Action::LoadSample => {
                 self.proj = Project::sample(self.today);
                 self.apply_column_prefs();
@@ -1386,7 +1435,7 @@ impl PlanApp {
     pub fn apply(&mut self, a: Action, ctx: &Context) {
         let n = self.proj.tasks.len();
         match a {
-            Action::New | Action::Open | Action::OpenPath(_) | Action::LoadSample | Action::LoadTemplate(_) | Action::RestoreRecovery => self.guarded(a),
+            Action::New | Action::Open | Action::OpenPath(_) | Action::LoadSample | Action::LoadTemplate(_) | Action::RestoreRecovery | Action::OpenSharedLink(_) => self.guarded(a),
             Action::DiscardRecovery => {
                 self.clear_recovery();
                 self.status = "Thrown away".into();
@@ -1475,6 +1524,7 @@ impl PlanApp {
             Action::ExportXml => self.export(Export::Xml),
             Action::ExportCsv => self.export(Export::Csv),
             Action::ExportIcs => self.export(Export::Ics),
+            Action::ShareLink => self.share_link(),
             Action::Undo => {
                 if let Some(p) = self.undo.pop() {
                     let layout = (self.proj.grid_order.clone(), self.proj.grid_hidden.clone());

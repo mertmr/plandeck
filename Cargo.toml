@@ -40,7 +40,7 @@ eframe = "0.36"
 eframe = { version = "0.36", default-features = false, features = ["glow", "links"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "BlobPropertyBag", "Url", "Storage", "EventTarget", "BeforeUnloadEvent", "Navigator", "PointerEvent"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "BlobPropertyBag", "Url", "Storage", "EventTarget", "BeforeUnloadEvent", "Navigator", "PointerEvent", "Location"] }
 js-sys = "0.3"
 log = "0.4"
 

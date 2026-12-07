@@ -311,6 +311,9 @@ impl PlanApp {
             if let Some(f) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.web_file().cloned())) {
                 crate::storage::read_picked(f, "open");
             }
+            if let Some(link) = crate::storage::take_shared_link() {
+                self.actions.push(Action::OpenSharedLink(link));
+            }
             for (purpose, p) in crate::storage::take_picked() {
                 match purpose {
                     "compare" => self.compare_with(p),
