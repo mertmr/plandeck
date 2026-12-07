@@ -187,6 +187,8 @@ pub enum Action {
     MoveUp,
     MoveDown,
     About,
+    /// The browser version: tell about the desktop app and where to download it.
+    GetDesktop,
     Quit,
     LoadSample,
     AssignResources,
@@ -508,6 +510,9 @@ pub struct Prefs {
     /// The first-run tips have been shown.
     #[serde(default)]
     pub tips_done: bool,
+    /// The browser version has suggested the desktop app once.
+    #[serde(default)]
+    pub desktop_offered: bool,
     /// Only tell about new versions instead of installing them in the background.
     #[serde(default)]
     pub manual_updates: bool,
@@ -549,6 +554,7 @@ impl Default for Prefs {
             simple: true,
             ui_scale: 1.0,
             tips_done: false,
+            desktop_offered: false,
             manual_updates: false,
             skip_version: String::new(),
             ai_model: String::new(),
@@ -837,6 +843,13 @@ impl PlanApp {
         if let Some(h) = crate::storage::page_hash().filter(|h| crate::share::is_share_link(h)) {
             app.open_shared(&h);
         }
+        // The first time the browser version opens on a computer, suggest the desktop app (once).
+        // Not over a plan someone shared: they came to see it.
+        if ON_WEB && !app.prefs.desktop_offered && app.shot.is_none() && app.dialog.is_none() && app.proj.tasks.is_empty() && crate::storage::desktop_os().is_some() {
+            app.prefs.desktop_offered = true;
+            app.save_prefs();
+            app.dialog = Some(Dialog::GetDesktop);
+        }
         // Optional start-up view (used for checking the other views).
         if let Ok(v) = std::env::var("PLANDECK_VIEW") {
             let (view, tab) = match v.as_str() {
@@ -871,6 +884,7 @@ impl PlanApp {
                 "worktime" => app.dialog = Some(crate::dialogs::Dialog::WorkingTime(crate::dialogs::WorkingTimeState::from(&app.proj))),
                 "projinfo" => app.dialog = Some(crate::dialogs::Dialog::ProjectInfo(crate::dialogs::ProjectInfoState::from(&app.proj))),
                 "about" => app.dialog = Some(crate::dialogs::Dialog::About),
+                "desktop" => app.dialog = Some(crate::dialogs::Dialog::GetDesktop),
                 "confirm" => app.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::New }),
                 "forecast" => app.open_forecast(&cc.egui_ctx),
                 "rescue" => app.open_rescue(&cc.egui_ctx),
@@ -1877,6 +1891,7 @@ impl PlanApp {
             }
             Action::MoveUp | Action::MoveDown => self.move_block(a == Action::MoveUp),
             Action::About => self.dialog = Some(Dialog::About),
+            Action::GetDesktop => self.dialog = Some(Dialog::GetDesktop),
             Action::ShowForecast => self.open_forecast(ctx),
             Action::Rescue => self.open_rescue(ctx),
             Action::ShowHistory => self.open_history(),

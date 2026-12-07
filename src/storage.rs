@@ -53,6 +53,11 @@ mod imp {
     pub fn on_mac() -> bool {
         false
     }
+
+    /// The desktop system the browser runs on (the desktop app is already on one).
+    pub fn desktop_os() -> Option<&'static str> {
+        None
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -177,6 +182,26 @@ mod imp {
             static MAC: bool = web_sys::window().and_then(|w| w.navigator().user_agent().ok()).is_some_and(|ua| ua.contains("Mac"));
         }
         MAC.with(|m| *m)
+    }
+
+    /// The desktop system the page is open on, for offering the desktop app: "macOS",
+    /// "Windows" or "Linux". None on phones and tablets, which it doesn't run on.
+    pub fn desktop_os() -> Option<&'static str> {
+        let nav = web_sys::window()?.navigator();
+        let ua = nav.user_agent().ok()?;
+        // iPads say "Macintosh" but have a touch screen
+        let touch = nav.max_touch_points() > 1;
+        if ["iPhone", "iPad", "Android", "Mobile"].iter().any(|m| ua.contains(m)) {
+            None
+        } else if ua.contains("Windows") {
+            Some("Windows")
+        } else if ua.contains("Mac") && !touch {
+            Some("macOS")
+        } else if ua.contains("Linux") && !ua.contains("CrOS") {
+            Some("Linux")
+        } else {
+            None
+        }
     }
 
     /// Keep a file the person opened (picked or dropped on the page); returns its path.
