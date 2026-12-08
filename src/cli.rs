@@ -531,8 +531,9 @@ pub fn set_fields(
                 if let Some(c) = p.custom_fields.iter().position(|c| {
                     c.name.eq_ignore_ascii_case(k) || c.field.eq_ignore_ascii_case(other)
                 }) {
-                    p.set_custom_value(i, c, v.to_string());
-                    said.push(format!("{} = {v}", p.custom_fields[c].name));
+                    let value = p.custom_input(c, v).map_err(|why| format!("{}: {why}", p.custom_fields[c].name))?;
+                    said.push(format!("{} = {value}", p.custom_fields[c].name));
+                    p.set_custom_value(i, c, value);
                 } else {
                     return Err(format!("Unknown field \"{k}\". Fields: name, duration, percent, start, deadline, notes, people, after, best, worst, or a custom column's name"));
                 }

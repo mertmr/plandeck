@@ -29,6 +29,8 @@ const F_START: u16 = 35;
 const F_FINISH: u16 = 36;
 const F_EARLY_START: u16 = 37;
 const F_EARLY_FINISH: u16 = 38;
+/// Where Project 2010 and later keep the start of a manually scheduled task (see mpp.rs).
+const F_MANUAL_START: u16 = 387;
 const F_ACTUAL_START: u16 = 41;
 const F_ACTUAL_FINISH: u16 = 42;
 const F_PRIORITY: u16 = 25;
@@ -124,6 +126,14 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
     }
     if base.custom_fields != cur.custom_fields {
         out.push("custom columns were changed".into());
+    } else if base.tasks.len() == cur.tasks.len() {
+        // flags are bits beside a task's record rather than values; they're written when the
+        // file is rebuilt
+        let flag = |t: &Task, k: usize| t.custom.get(k).is_some_and(|v| flag_is_set(v));
+        let flags: Vec<usize> = cur.custom_fields.iter().enumerate().filter(|(_, c)| c.kind() == CustomKind::Flag).map(|(k, _)| k).collect();
+        if base.tasks.iter().zip(&cur.tasks).any(|(a, b)| flags.iter().any(|&k| flag(a, k) != flag(b, k))) {
+            out.push("custom flags were changed".into());
+        }
     }
     // the start (and a cleared name) are written when the file is rebuilt, not in place
     if base.start != cur.start
@@ -290,6 +300,36 @@ pub fn write_mpp(src: &Path, out: &Path, base: &Project, cur: &Project) -> Resul
 }
 
 /// Write `cur` into a copy of the .mpp file held in `src` (opened as `base`), in memory.
+/// Whether `bytes` is a .mpp file from Project 2010 or later, the files that can be updated in place.
+pub fn is_project_2010_file(bytes: &[u8]) -> bool {
+    cfb::CompoundFile::open(std::io::Cursor::new(bytes)).is_ok_and(|f| f.read_root_storage().any(|e| e.is_storage() && e.name().trim() == "114"))
+}
+
+/// A custom field value as a .mpp file keeps it (none for an empty value or a flag, which is a
+/// bit beside the record), and for a duration the time unit Project shows it in.
+pub(crate) fn custom_to_mpp(p: &Project, kind: CustomKind, v: &str) -> Option<(Vec<u8>, Option<u16>)> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let num = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
+    match kind {
+        CustomKind::Text => Some((utf16_bytes(v), None)),
+        CustomKind::Number => num(&v.trim_end_matches('%').trim().replace(',', ".")).map(|n| (n.to_le_bytes().to_vec(), None)),
+        CustomKind::Cost => {
+            let n = num(&v.trim_start_matches(p.currency.as_str()).trim_start_matches('$').trim().replace(',', ""))?;
+            Some(((n * 100.0).round().to_le_bytes().to_vec(), None))
+        }
+        CustomKind::Date => parse_datetime(v).map(|(d, t)| (timestamp_bytes(Some(d.and_time(t.unwrap_or_default()))).to_vec(), None)),
+        CustomKind::Duration => {
+            let m = p.parse_dur(v)?;
+            let tenths = min_to_tenths(m).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            Some((tenths.to_le_bytes().to_vec(), Some(duration_unit(m, p.minutes_per_day))))
+        }
+        CustomKind::Flag => None,
+    }
+}
+
 /// Returns the new file and how many tasks and people were updated.
 pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(Vec<u8>, usize, usize), String> {
     let problems = unsupported_changes(base, cur);
@@ -370,14 +410,12 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
                     continue;
                 }
                 let field = (cf.field_id & 0xFFFF) as u16;
-                let bytes = if vb.trim().is_empty() {
-                    None
-                } else if cf.numeric {
-                    vb.trim().trim_end_matches('%').replace(',', ".").parse::<f64>().ok().map(|n| n.to_le_bytes().to_vec())
-                } else {
-                    Some(utf16_bytes(&vb))
-                };
-                tvar.set(uid, field, bytes.as_deref());
+                let value = custom_to_mpp(cur, cf.kind(), &vb);
+                tvar.set(uid, field, value.as_ref().map(|(b, _)| b.as_slice()));
+                if let Some(units) = duration_units_field(field) {
+                    let u = value.as_ref().and_then(|(_, u)| *u).map(|u| u.to_le_bytes());
+                    tvar.set(uid, units, u.as_ref().map(|b| b.as_slice()));
+                }
                 touched = true;
             }
             let dur_ch = a.duration != b.duration;
@@ -398,6 +436,9 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
                     if start_ch {
                         c |= put(&mut fdata, rec, F_START, &timestamp_bytes(Some(b.start)));
                         c |= put(&mut fdata, rec, F_EARLY_START, &timestamp_bytes(Some(b.start)));
+                        if b.mode == TaskMode::Manual {
+                            c |= put(&mut fdata, rec, F_MANUAL_START, &timestamp_bytes(Some(b.start)));
+                        }
                     }
                     if fin_ch {
                         c |= put(&mut fdata, rec, F_FINISH, &timestamp_bytes(Some(b.finish)));

@@ -474,6 +474,19 @@ pub struct CustomField {
     pub numeric: bool,
 }
 
+impl CustomField {
+    /// Microsoft Project's name for the field ("Finish3"), or what the file called it.
+    pub fn kind_name(&self) -> String {
+        let by_id = if self.field_id >> 16 == 0x0B40 { task_field_name((self.field_id & 0xFFFF) as u16) } else { None };
+        by_id.unwrap_or_else(|| self.field.clone())
+    }
+
+    /// What the field holds, from its Microsoft Project name (Text or Number when unknown).
+    pub fn kind(&self) -> CustomKind {
+        CustomKind::of_field(&self.kind_name()).unwrap_or(if self.numeric { CustomKind::Number } else { CustomKind::Text })
+    }
+}
+
 impl Project {
     pub fn custom_value(&self, row: usize, k: usize) -> &str {
         self.tasks.get(row).and_then(|t| t.custom.get(k)).map(|s| s.as_str()).unwrap_or("")
@@ -484,6 +497,42 @@ impl Project {
                 t.custom.resize(k + 1, String::new());
             }
             t.custom[k] = v;
+        }
+    }
+
+    /// A value typed into custom column `k`, as the column keeps it, or why the column can't
+    /// hold it. Numbers, costs, dates and durations are read the way their own columns read them.
+    pub fn custom_input(&self, k: usize, text: &str) -> Result<String, &'static str> {
+        let Some(f) = self.custom_fields.get(k) else { return Ok(text.to_string()) };
+        let t = text.trim();
+        if t.is_empty() {
+            return Ok(String::new());
+        }
+        match f.kind() {
+            CustomKind::Text => Ok(text.to_string()),
+            CustomKind::Number => t.trim_end_matches('%').trim().replace(',', ".").parse::<f64>().map(fmt_custom_number).map_err(|_| "This column holds numbers. Enter a number."),
+            CustomKind::Cost => {
+                let t = t.trim_start_matches(self.currency.as_str()).trim_start_matches('$').trim();
+                t.replace(',', "").parse::<f64>().map(fmt_custom_number).map_err(|_| "This column holds amounts of money. Enter a number.")
+            }
+            CustomKind::Date => {
+                let (d, time) = parse_datetime(t).ok_or("This column holds dates. Enter a date like 2026-12-07 or 7 Dec 2026.")?;
+                let cal = self.calendar();
+                // a date alone means the start of the working day (the end of it for a FinishN field)
+                let finish = f.kind_name().starts_with("Finish");
+                let at = time.map(|tm| d.and_time(tm)).unwrap_or_else(|| if finish { cal.day_end(d) } else { cal.day_start(d) });
+                Ok(fmt_custom_date(at))
+            }
+            CustomKind::Duration => self.parse_dur(t).map(|m| fmt_custom_duration(m, self.minutes_per_day)).ok_or("This column holds durations. Enter one like 3 days or 4h."),
+            CustomKind::Flag => {
+                if flag_is_set(t) {
+                    Ok(FLAG_YES.to_string())
+                } else if matches!(t.to_ascii_lowercase().as_str(), "no" | "n" | "0" | "false" | "off") {
+                    Ok(String::new())
+                } else {
+                    Err("This column is Yes or No.")
+                }
+            }
         }
     }
 }
@@ -497,13 +546,119 @@ pub fn task_field_name(id: u16) -> Option<String> {
         317..=336 => Some(format!("Text{}", id - 306)),
         87..=91 => Some(format!("Number{}", id - 86)),
         302..=316 => Some(format!("Number{}", id - 296)),
-        _ => None,
+        _ => typed_field_name(id),
     }
 }
 
 /// The field id (low 16 bits) for a custom task field name such as "Text2".
 pub fn task_field_id(name: &str) -> Option<u16> {
     (0..400u16).find(|&id| task_field_name(id).is_some_and(|n| n.eq_ignore_ascii_case(name.trim())))
+}
+
+/// What a custom task field holds. Microsoft Project's name for the field says it: "Text3",
+/// "Number2", "Cost1", "Date4", "Start2" and "Finish2" (dates), "Duration5" or "Flag7".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CustomKind {
+    Text,
+    Number,
+    Cost,
+    Date,
+    Duration,
+    Flag,
+}
+
+impl CustomKind {
+    /// The kind of a field named like "Text3", "Start2" or "Flag10".
+    pub fn of_field(field: &str) -> Option<CustomKind> {
+        let base = field.trim().trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase();
+        Some(match base.as_str() {
+            "text" => CustomKind::Text,
+            "number" => CustomKind::Number,
+            "cost" => CustomKind::Cost,
+            "date" | "start" | "finish" => CustomKind::Date,
+            "duration" => CustomKind::Duration,
+            "flag" => CustomKind::Flag,
+            _ => return None,
+        })
+    }
+}
+
+/// The custom task fields Microsoft Project has besides Text and Number, by field id (low 16
+/// bits): Cost1-10, Date1-10, Start1-10, Finish1-10, Duration1-10 and Flag1-20.
+fn typed_field_name(id: u16) -> Option<String> {
+    const COST: [u16; 10] = [106, 107, 108, 258, 259, 260, 261, 262, 263, 264];
+    const START: [u16; 10] = [52, 55, 58, 61, 64, 282, 284, 286, 288, 290];
+    const FINISH: [u16; 10] = [53, 56, 59, 62, 65, 283, 285, 287, 289, 291];
+    const DURATION: [u16; 10] = [103, 104, 105, 275, 276, 277, 278, 279, 280, 281];
+    let pos = |list: &[u16]| list.iter().position(|&x| x == id).map(|k| k + 1);
+    if let Some(n) = pos(&COST) {
+        return Some(format!("Cost{n}"));
+    }
+    if let Some(n) = pos(&START) {
+        return Some(format!("Start{n}"));
+    }
+    if let Some(n) = pos(&FINISH) {
+        return Some(format!("Finish{n}"));
+    }
+    if let Some(n) = pos(&DURATION) {
+        return Some(format!("Duration{n}"));
+    }
+    match id {
+        265..=274 => Some(format!("Date{}", id - 264)),
+        72..=81 => Some(format!("Flag{}", id - 71)),
+        292..=301 => Some(format!("Flag{}", id - 281)),
+        _ => None,
+    }
+}
+
+/// The field id (low 16 bits) that keeps the time unit of custom field DurationN, which a .mpp
+/// file stores beside the duration itself.
+pub fn duration_units_field(id: u16) -> Option<u16> {
+    match id {
+        103..=105 => Some(id + 80),
+        275..=281 => Some(id + 62),
+        _ => None,
+    }
+}
+
+/// A custom date as a column keeps it ("2026-12-07 13:30").
+pub fn fmt_custom_date(d: NaiveDateTime) -> String {
+    d.format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// A custom duration as a column keeps it: in days when that is exact, else in hours or minutes,
+/// so that reading it back gives the same number of minutes.
+pub fn fmt_custom_duration(min: i64, mpd: i64) -> String {
+    let mpd = mpd.max(1);
+    let exact = |unit: i64| (min * 100) % unit == 0;
+    if exact(mpd) {
+        fmt_duration_in(min, mpd)
+    } else if exact(60) {
+        let h = min as f64 / 60.0;
+        format!("{} {}", fmt_num(h), if h == 1.0 { "hr" } else { "hrs" })
+    } else {
+        format!("{min} mins")
+    }
+}
+
+/// The unit Microsoft Project shows a custom duration in, as its files code units (7 days,
+/// 5 hours, 3 minutes): the one `fmt_custom_duration` uses.
+pub fn duration_unit(min: i64, mpd: i64) -> u16 {
+    if (min * 100) % mpd.max(1) == 0 {
+        7
+    } else if (min * 100) % 60 == 0 {
+        5
+    } else {
+        3
+    }
+}
+
+/// A custom flag that is set, as a column keeps it (one that isn't set is empty).
+pub const FLAG_YES: &str = "Yes";
+
+/// Whether a flag typed or read as `s` is set ("Yes", "1", "true", "x" ...).
+pub fn flag_is_set(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "yes" | "y" | "1" | "-1" | "true" | "x" | "✓" | "on")
 }
 
 /// Number shown the way a custom number field is shown: up to two decimals.
@@ -757,6 +912,24 @@ impl Project {
             self.days_per_month = 20;
         }
         self.drop_dates_out_of_range();
+        // custom dates, durations and flags kept as Project XML writes them ("PT8H0M0S",
+        // "2026-12-07T08:00:00", "1"), as plans read from Project XML once held them
+        for k in 0..self.custom_fields.len() {
+            let kind = self.custom_fields[k].kind();
+            if !matches!(kind, CustomKind::Date | CustomKind::Duration | CustomKind::Flag) {
+                continue;
+            }
+            for row in 0..self.tasks.len() {
+                let v = self.custom_value(row, k).trim().to_string();
+                let fixed = match kind {
+                    CustomKind::Duration if v.starts_with('P') => crate::xmlio::parse_iso_dur(&v).map(|m| fmt_custom_duration(m, self.minutes_per_day)),
+                    _ => self.custom_input(k, &v).ok(),
+                };
+                if let Some(f) = fixed.filter(|f| *f != v) {
+                    self.set_custom_value(row, k, f);
+                }
+            }
+        }
         let kinds: HashMap<u32, ResKind> = self.resources.iter().map(|r| (r.uid, r.kind)).collect();
         for t in self.tasks.iter_mut() {
             for a in t.assignments.iter_mut() {
@@ -2321,5 +2494,28 @@ mod tests {
         p.after_load();
         assert!(p.calendars[0].exceptions.is_empty());
         assert_eq!(p.tasks[0].deadline, None);
+    }
+
+    #[test]
+    fn custom_input_follows_the_column_kind() {
+        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.custom_fields = ["Number1", "Cost1", "Start1", "Finish1", "Duration1", "Flag1"]
+            .into_iter()
+            .map(|n| CustomField { name: n.into(), field: n.into(), field_id: 0x0B40_0000 + task_field_id(n).unwrap() as u32, numeric: false })
+            .collect();
+        let ok = |k: usize, v: &str| p.custom_input(k, v).unwrap();
+        assert_eq!(ok(0, "12,5"), "12.5");
+        assert_eq!(ok(1, "$1,200"), "1200");
+        assert_eq!(ok(2, "2026-03-04"), "2026-03-04 08:00");
+        assert_eq!(ok(3, "2026-03-04"), "2026-03-04 17:00");
+        assert_eq!(ok(4, "2d"), "2 days");
+        assert_eq!(ok(4, "45m"), "0.75 hrs");
+        assert_eq!(ok(4, "7m"), "7 mins");
+        assert_eq!(ok(5, "x"), FLAG_YES);
+        assert_eq!(ok(5, "no"), "");
+        for k in 0..6 {
+            assert_eq!(ok(k, "  "), "");
+            assert!(p.custom_input(k, "banana").is_err(), "column {k}");
+        }
     }
 }

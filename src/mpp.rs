@@ -33,6 +33,10 @@ const F_TASK_ACTUAL_FINISH: u16 = 42;
 const F_TASK_TYPE: u16 = 128;
 const F_TASK_CALENDAR: u16 = 401;
 const F_TASK_DEADLINE: u16 = 437;
+const F_TASK_EARLY_FINISH: u16 = 38;
+/// In Project 2010 and later files, the start Project shows for a manually scheduled task (the
+/// Start field there holds the date the task would have if it were scheduled automatically).
+const F_TASK_MANUAL_START_14: u16 = 387;
 const F_RES_UID: u16 = 27;
 const F_RES_MAX_UNITS: u16 = 4;
 const F_RES_RATE: u16 = 6;
@@ -465,6 +469,8 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         /// (effort driven, ignore resource calendar) where the file's version is known to store them
         flags: Option<(bool, bool)>,
         manual: bool,
+        /// custom flags Flag1-20 that are set, as bits 0-19
+        custom_flags: u32,
     }
     // Optional fields: read only where the file's field map places them in the fixed data.
     let tf = |id: u16| match task_fm.fixed.get(&id) {
@@ -499,8 +505,15 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
             saw_summary = true;
             continue;
         }
-        let start = timestamp_at(rec, off_start);
-        let finish = timestamp_at(rec, off_finish);
+        let manual = manual_bit.zip(tmeta2.get(at)).is_some_and(|((i, mask), m2)| m2.get(i).is_some_and(|b| b & mask != 0));
+        let mut start = timestamp_at(rec, off_start);
+        let mut finish = timestamp_at(rec, off_finish);
+        if manual && dir.trim() == "114" {
+            if let Some(s) = ts(rec, F_TASK_MANUAL_START_14) {
+                start = Some(s);
+                finish = ts(rec, F_TASK_EARLY_FINISH).or(finish);
+            }
+        }
         if start.is_none() && name.is_empty() {
             continue; // blank ("null") row
         }
@@ -530,7 +543,10 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
                 calendar: tf(F_TASK_CALENDAR).and_then(|o| i32_at(rec, o)).filter(|c| *c > 0),
                 deadline: ts(rec, F_TASK_DEADLINE),
                 flags,
-                manual: manual_bit.zip(tmeta2.get(at)).is_some_and(|((i, mask), m2)| m2.get(i).is_some_and(|b| b & mask != 0)),
+                manual,
+                custom_flags: (1..=20)
+                    .filter(|&n| flag_bit(!is_old && dir.trim() == "114", app, n).is_some_and(|(o, bit)| u32_at(meta, o).is_some_and(|w| w & bit != 0)))
+                    .fold(0, |acc, n| acc | 1 << (n - 1)),
             },
         );
     }
@@ -540,8 +556,14 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     let mut list: Vec<Raw> = raws.into_values().collect();
     list.sort_by_key(|r| (r.id, r.uid));
 
-    let min_start = list.iter().filter_map(|r| r.start).min().map(|d| d.date()).unwrap_or_else(|| chrono::Local::now().date_naive());
-    let start = props.get(&PROP_PROJECT_START).and_then(|b| timestamp_at(b, 0)).map(|d| d.date()).unwrap_or(min_start);
+    // Tasks the file places before the project start (already started, manually scheduled, or
+    // saved without recalculating) keep their dates: the plan begins early enough to hold them,
+    // as when the same project is read from Project XML.
+    let min_start = list.iter().filter_map(|r| r.start).min().map(|d| d.date());
+    let start = match (props.get(&PROP_PROJECT_START).and_then(|b| timestamp_at(b, 0)).map(|d| d.date()), min_start) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or_else(|| chrono::Local::now().date_naive()),
+    };
     let mut proj = Project::new_blank(start);
     proj.start = start;
     proj.name = if project_title.is_empty() {
@@ -627,28 +649,46 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         }
     }
 
-    // --- custom task fields the project manager named (e.g. "Planned % Complete") ---
-    if tvar.wide {
+    // --- custom task fields (Text1, Cost2, Flag5 ...) that hold something, under the names the
+    // project manager gave them ---
+    let aliases: Vec<(u16, String)> = if tvar.wide {
         let tprops = ole.read(&p("TBkndTask/Props")).map(|b| parse_props(&b)).unwrap_or_default();
-        if let Some(defs) = tprops.get(&0x0440_0001) {
-            for (id, alias) in parse_custom_aliases(defs) {
-                let vals: Vec<Option<&Vec<u8>>> = proj.tasks.iter().map(|t| tvar.map.get(&(t.uid as i32)).and_then(|m| m.get(&id))).collect();
-                let present: Vec<&Vec<u8>> = vals.iter().flatten().copied().collect();
-                if present.is_empty() {
-                    continue;
-                }
-                let numeric = present.iter().all(|b| b.len() == 8 && looks_like_number(b));
-                let k = proj.custom_fields.len();
-                proj.custom_fields.push(CustomField { name: alias, field: field_label(id), field_id: 0x0B40_0000 + id as u32, numeric });
-                for (row, v) in vals.into_iter().enumerate() {
-                    let text = match v {
-                        None => String::new(),
-                        Some(b) if numeric => fmt_custom_number(f64::from_le_bytes(b[..8].try_into().unwrap())),
-                        Some(b) => utf16_string(b),
-                    };
-                    proj.set_custom_value(row, k, text);
-                }
-            }
+        tprops.get(&0x0440_0001).map(|d| parse_custom_aliases(d)).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    // named fields first, as the file lists them, then the others in Project's order
+    let mut ids: Vec<u16> = aliases.iter().map(|(id, _)| *id).collect();
+    for id in custom_field_ids() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let flags: HashMap<u32, u32> = list.iter().map(|r| (r.uid, r.custom_flags)).collect();
+    for id in ids {
+        let label = field_label(id);
+        let alias = aliases.iter().find(|(a, _)| *a == id).map(|(_, n)| n.clone());
+        let kind = CustomKind::of_field(&label);
+        let values: Vec<Option<String>> = if kind == Some(CustomKind::Flag) {
+            let n = label.trim_start_matches("Flag").parse::<u32>().unwrap_or(0);
+            proj.tasks.iter().map(|t| Some(if flags.get(&t.uid).is_some_and(|f| f & (1 << (n - 1)) != 0) { FLAG_YES.to_string() } else { String::new() })).collect()
+        } else {
+            let Some(key) = (if tvar.wide { Some(id) } else { task_fm.var.get(&id).copied() }) else { continue };
+            let raw: Vec<Option<&Vec<u8>>> = proj.tasks.iter().map(|t| tvar.map.get(&(t.uid as i32)).and_then(|m| m.get(&key))).collect();
+            // a field this doesn't know the type of holds text, or numbers when every value looks like one
+            let kind = kind.unwrap_or(if raw.iter().flatten().all(|b| b.len() == 8 && looks_like_number(b)) { CustomKind::Number } else { CustomKind::Text });
+            raw.into_iter().map(|b| b.map(|b| custom_from_mpp(kind, b, mpd))).collect()
+        };
+        // a field nobody named is shown only when some task has a value in it
+        let shown = if alias.is_some() { values.iter().any(|v| v.is_some()) } else { values.iter().flatten().any(|v| !is_blank_custom(v)) };
+        if !shown {
+            continue;
+        }
+        let numeric = values.iter().flatten().all(|v| v.is_empty() || v.parse::<f64>().is_ok()) && !matches!(kind, Some(CustomKind::Text | CustomKind::Date | CustomKind::Duration | CustomKind::Flag));
+        let k = proj.custom_fields.len();
+        proj.custom_fields.push(CustomField { name: alias.unwrap_or_else(|| label.clone()), field: label, field_id: 0x0B40_0000 + id as u32, numeric });
+        for (row, v) in values.into_iter().enumerate() {
+            proj.set_custom_value(row, k, v.unwrap_or_default());
         }
     }
 
@@ -1011,6 +1051,53 @@ fn parse_custom_aliases(d: &[u8]) -> Vec<(u16, String)> {
 fn looks_like_number(b: &[u8]) -> bool {
     let v = f64::from_le_bytes(b[..8].try_into().unwrap());
     v.is_finite() && (v == 0.0 || (v.abs() >= 1e-9 && v.abs() < 1e15))
+}
+
+/// The ids (low 16 bits) of Microsoft Project's custom task fields, in the order Project lists
+/// them: Text1-30, Number1-20, Cost1-10, Date1-10, Start1-10, Finish1-10, Duration1-10, Flag1-20.
+fn custom_field_ids() -> Vec<u16> {
+    let order = ["Text", "Number", "Cost", "Date", "Start", "Finish", "Duration", "Flag"];
+    let mut ids: Vec<(usize, u32, u16)> = (0..400u16)
+        .filter_map(|id| {
+            let name = task_field_name(id)?;
+            let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            Some((order.iter().position(|o| *o == base)?, name[base.len()..].parse().ok()?, id))
+        })
+        .collect();
+    ids.sort();
+    ids.into_iter().map(|(_, _, id)| id).collect()
+}
+
+/// A custom field's stored value, in the form its column shows: text in UTF-16, numbers and
+/// costs (in cents) as doubles, dates as timestamps and durations in tenths of a minute.
+fn custom_from_mpp(kind: CustomKind, b: &[u8], mpd: i64) -> String {
+    let num = || f64_at(b, 0).filter(|v| v.is_finite());
+    match kind {
+        CustomKind::Text => utf16_string(b),
+        CustomKind::Number => num().map(fmt_custom_number).unwrap_or_default(),
+        CustomKind::Cost => num().map(|v| fmt_custom_number(v / 100.0)).unwrap_or_default(),
+        CustomKind::Date => timestamp_at(b, 0).map(fmt_custom_date).unwrap_or_default(),
+        CustomKind::Duration => i32_at(b, 0).map(|t| fmt_custom_duration(tenths_to_min(t as i64), mpd)).unwrap_or_default(),
+        CustomKind::Flag => String::new(),
+    }
+}
+
+/// Whether a custom value is what a field holds before anyone fills it in.
+fn is_blank_custom(v: &str) -> bool {
+    v.is_empty() || v.parse::<f64>().is_ok_and(|n| n == 0.0) || v == "0 days"
+}
+
+/// Where a file keeps custom flag FlagN (1-20) of a task: the offset of a 32-bit word in the
+/// task's FixedMeta item and the bit in it. `mpp14` is for the Project 2010 and later format,
+/// where the place also depends on the version that saved the file (`app`).
+pub(crate) fn flag_bit(mpp14: bool, app: u32, n: u32) -> Option<(usize, u32)> {
+    match (mpp14, app, n) {
+        (_, _, 0) | (_, _, 21..) => None,
+        (false, _, n) => Some((37, 0x20 << (n - 1))),
+        (true, ..=14, n) => Some((35, 0x40 << (n - 1))),
+        (true, _, 1..=10) => Some((24, 0x2 << (n - 1))),
+        (true, _, n) => Some((33, 0x2 << (n - 11))),
+    }
 }
 
 /// The underlying field name for a task field id, where it is a well-known custom field.

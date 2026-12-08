@@ -54,6 +54,8 @@ const T_EARLY_START: u16 = 37;
 const T_EARLY_FINISH: u16 = 38;
 const T_LATE_START: u16 = 39;
 const T_LATE_FINISH: u16 = 40;
+/// The start Project 2010 and later show for a manually scheduled task (see mpp.rs).
+const T_MANUAL_START: u16 = 387;
 const T_ACTUAL_START: u16 = 41;
 const T_ACTUAL_FINISH: u16 = 42;
 const T_BASELINE_START: u16 = 43;
@@ -1044,6 +1046,9 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         let pw = if work[i] > 0.0 { (actual_work[i] * 100.0 / work[i]).round() as u16 } else { pct as u16 };
         tlay.put(&mut r, T_PERCENT_WORK, &u16b(pw));
         tlay.put(&mut r, T_START, &ts(Some(t.start)));
+        if t.mode == TaskMode::Manual {
+            tlay.put(&mut r, T_MANUAL_START, &ts(Some(t.start)));
+        }
         tlay.put(&mut r, T_FINISH, &ts(Some(t.finish)));
         tlay.put(&mut r, T_EARLY_START, &ts(Some(t.start)));
         tlay.put(&mut r, T_EARLY_FINISH, &ts(Some(t.finish)));
@@ -1125,19 +1130,30 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
             if old.as_deref() == Some(v.as_str()) {
                 continue;
             }
-            let bytes = if v.is_empty() {
-                None
-            } else if cf.numeric {
-                v.trim_end_matches('%').replace(',', ".").parse::<f64>().ok().map(|x| x.to_le_bytes().to_vec())
-            } else {
-                Some(utf16_bytes(&v))
-            };
-            match bytes {
-                Some(b) => {
+            let kind = cf.kind();
+            if kind == CustomKind::Flag {
+                // a flag is a bit in the record's meta item
+                let n = task_field_name(field).and_then(|f| f.trim_start_matches("Flag").parse::<u32>().ok()).unwrap_or(0);
+                if let Some((at, mask)) = crate::mpp::flag_bit(true, app, n) {
+                    let k = mask.trailing_zeros() as usize / 8;
+                    set_bit(&mut r.meta, (at + k, (mask >> (8 * k)) as u8), flag_is_set(&v));
+                }
+                continue;
+            }
+            let value = crate::mppwrite::custom_to_mpp(p, kind, &v);
+            let units = duration_units_field(field);
+            match value {
+                Some((b, u)) => {
                     r.var.insert(field, b);
+                    if let Some((uf, u)) = units.zip(u) {
+                        r.var.insert(uf, u16b(u));
+                    }
                 }
                 None => {
                     r.var.remove(&field);
+                    if let Some(uf) = units {
+                        r.var.remove(&uf);
+                    }
                 }
             }
         }
@@ -1981,5 +1997,62 @@ mod tests {
         assert_eq!(r.tasks.len(), q.tasks.len());
         assert_eq!(r.tasks.last().unwrap().name, "Added");
         assert!(r.tasks.iter().all(|t| t.uid != tp.tasks[gone].uid));
+    }
+
+    /// Custom costs, dates, durations and flags are kept in their own forms, and a manually
+    /// scheduled task keeps the dates it was given, in a new file, when values change in place
+    /// and when the file is rebuilt.
+    #[test]
+    fn typed_custom_fields_and_manual_tasks_read_back() {
+        let mut p = Project::sample(day());
+        let col = |name: &str| {
+            let id = task_field_id(name).unwrap();
+            CustomField { name: format!("My {name}"), field: name.into(), field_id: 0x0B40_0000 + id as u32, numeric: matches!(CustomKind::of_field(name), Some(CustomKind::Number | CustomKind::Cost)) }
+        };
+        p.custom_fields = ["Cost4", "Date2", "Finish6", "Duration8", "Flag1", "Flag15", "Number7", "Text12"].into_iter().map(col).collect();
+        let row = p.tasks.iter().position(|t| !t.summary).unwrap();
+        let typed = ["1,250.75", "2026-04-01 10:15", "3 Apr 2026", "1.5 days", "yes", "Yes", "42.5", "Hello"];
+        for (k, v) in typed.iter().enumerate() {
+            let v = p.custom_input(k, v).unwrap();
+            p.set_custom_value(row, k, v);
+        }
+        p.tasks[row].mode = TaskMode::Manual;
+        p.schedule();
+        let (start, finish) = (p.tasks[row].start, p.tasks[row].finish);
+        // by column, in the plan's order (a file may keep them in another order, and leaves out
+        // a column without values)
+        let names: Vec<String> = p.custom_fields.iter().map(|c| c.name.clone()).collect();
+        let values = |q: &Project| names.iter().map(|n| q.custom_fields.iter().position(|c| &c.name == n).map_or(String::new(), |k| q.custom_value(row, k).to_string())).collect::<Vec<_>>();
+        let set = |q: &mut Project, k: usize, v: &str| {
+            let at = q.custom_fields.iter().position(|c| c.name == names[k]).unwrap();
+            let v = q.custom_input(at, v).unwrap();
+            q.set_custom_value(row, at, v);
+        };
+        assert_eq!(values(&p), ["1250.75", "2026-04-01 10:15", "2026-04-03 17:00", "1.5 days", "Yes", "Yes", "42.5", "Hello"]);
+
+        let first = build_mpp(Template::Seed, &p).unwrap();
+        let q = read_mpp_bytes(first.clone(), "first").unwrap();
+        assert_eq!(values(&q), values(&p));
+        assert!(p.custom_fields.iter().all(|c| q.custom_fields.iter().any(|d| d.name == c.name && d.kind() == c.kind())));
+        assert_eq!((q.tasks[row].mode, q.tasks[row].start, q.tasks[row].finish), (TaskMode::Manual, start, finish));
+
+        // values change in place
+        let mut e = q.clone();
+        for (k, v) in ["$99", "5 Apr 2026 9:00", "", "90 mins", "Yes", "Yes", "0", "Bye"].iter().enumerate() {
+            set(&mut e, k, v);
+        }
+        assert!(crate::mppwrite::unsupported_changes(&q, &e).is_empty());
+        let (second, _, _) = crate::mppwrite::write_mpp_bytes(first.clone(), &q, &e).unwrap();
+        let r = read_mpp_bytes(second, "second").unwrap();
+        assert_eq!(values(&r), ["99", "2026-04-05 09:00", "", "1.5 hrs", "Yes", "Yes", "0", "Bye"]);
+
+        // a flag that changes needs the file rebuilt
+        let mut f = q.clone();
+        set(&mut f, 4, "no");
+        assert!(!crate::mppwrite::unsupported_changes(&q, &f).is_empty());
+        let third = build_mpp(Template::Original(&first, &q), &f).unwrap();
+        let r = read_mpp_bytes(third, "third").unwrap();
+        assert_eq!(values(&r)[4..6], ["", "Yes"]);
+        assert_eq!((r.tasks[row].start, r.tasks[row].finish), (start, finish));
     }
 }

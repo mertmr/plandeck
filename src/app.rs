@@ -2429,17 +2429,12 @@ impl PlanApp {
             },
             Col::Custom(k) => {
                 let k = k as usize;
-                let numeric = self.proj.custom_fields.get(k).map(|f| f.numeric).unwrap_or(false);
-                let value = if numeric && !text.is_empty() {
-                    match text.trim_end_matches('%').trim().replace(',', ".").parse::<f64>() {
-                        Ok(v) => fmt_custom_number(v),
-                        Err(_) => {
-                            self.status = "This column holds numbers. Enter a number.".into();
-                            return false;
-                        }
+                let value = match self.proj.custom_input(k, &text) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        self.status = why.into();
+                        return false;
                     }
-                } else {
-                    text
                 };
                 self.checkpoint();
                 self.proj.set_custom_value(e.row, k, value);
