@@ -976,14 +976,17 @@ impl PlanApp {
         ZOOMS[self.zoom.min(ZOOMS.len() - 1)]
     }
 
-    /// The date at x = 0 of the gantt chart before scrolling.
+    /// The date at x = 0 of the gantt chart before scrolling: three weeks before the project
+    /// start, or before an earlier task (actual starts, manual dates, baselines) or today.
     pub fn origin(&self) -> chrono::NaiveDateTime {
-        (self.proj.start - Duration::days(21)).and_hms_opt(0, 0, 0).unwrap()
+        let first = self.proj.tasks.iter().map(|t| t.baseline.map_or(t.start, |b| b.0.min(t.start)).date()).min();
+        let first = first.map_or(self.proj.start, |d| d.min(self.proj.start)).min(self.today);
+        (first - Duration::days(21)).and_hms_opt(0, 0, 0).unwrap()
     }
 
     pub fn reset_view_for_project(&mut self) {
         self.scroll_y = 0.0;
-        self.scroll_x = 21.0 * self.ppd() - 24.0;
+        self.scroll_x = ((self.proj.start.and_hms_opt(0, 0, 0).unwrap() - self.origin()).num_minutes() as f32 / 1440.0 * self.ppd() - 24.0).max(0.0);
         self.cal_month = self.proj.start;
         self.net_offset = vec2(20.0, 20.0);
         self.edit = None;

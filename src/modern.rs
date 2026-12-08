@@ -616,9 +616,10 @@ impl PlanApp {
                 if t.percent > 0 {
                     s.active += 1;
                 }
-                if t.finish.date() < self.today {
+                let fd = crate::report::finish_day(t.start, t.finish);
+                if fd < self.today {
                     s.overdue += 1;
-                } else if (t.finish.date() - self.today).num_days() <= 7 {
+                } else if (fd - self.today).num_days() <= 7 {
                     s.due_soon += 1;
                 }
                 if t.critical {
@@ -1250,6 +1251,11 @@ impl PlanApp {
     }
 
     pub fn toolbar(&mut self, ui: &mut Ui, rect: Rect) {
+        // a bar drag belongs to the Gantt chart: drop one left over when another view shows
+        // (it would hold off auto save, and finish on a later drag)
+        if self.drag.is_some() && !matches!(self.view, View::Gantt | View::Tracking) {
+            self.drag = None;
+        }
         if !self.compact {
             self.toolbar_row(ui, rect);
             return;
@@ -1571,12 +1577,40 @@ impl PlanApp {
 
     // ---- summary cards ----
 
+    /// How many problems `issues` finds, worked out again only when something it reads has
+    /// changed (the cards are drawn every frame; on a big plan the check is slow).
+    fn issue_count(&self, ctx: &Context) -> usize {
+        use std::hash::{Hash, Hasher};
+        let p = &self.proj;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.today, p.cycle_warning, p.tasks.len(), p.resources.len()).hash(&mut h);
+        for t in &p.tasks {
+            (t.summary, t.start, t.finish, t.deadline, t.percent, t.duration, t.assignments.len()).hash(&mut h);
+            for a in &t.assignments {
+                (a.res, a.units.to_bits()).hash(&mut h);
+            }
+        }
+        for r in &p.resources {
+            (r.uid, r.overallocated, r.kind, r.max_units.to_bits()).hash(&mut h);
+        }
+        let key = h.finish();
+        let id = Id::new("issue_count_cache");
+        if let Some((k, n)) = ctx.data(|d| d.get_temp::<(u64, usize)>(id)) {
+            if k == key {
+                return n;
+            }
+        }
+        let n = self.issues().len();
+        ctx.data_mut(|d| d.insert_temp(id, (key, n)));
+        n
+    }
+
     pub fn summary_cards(&mut self, ui: &mut Ui, rect: Rect) {
         let t = th();
         let p = ui.painter().clone();
         let s = self.stats();
         let simple = self.simple();
-        let issues = self.issues();
+        let issue_count = self.issue_count(ui.ctx());
         let n = if simple { 3 } else { 5 };
         let gap = 12.0;
         let w = (rect.width() - gap * (n as f32 - 1.0)) / n as f32;
@@ -1643,9 +1677,9 @@ impl PlanApp {
             p.rect_stroke(r, CARD_R, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let attention = !issues.is_empty();
+        let attention = issue_count > 0;
         label(r, Icon::Alert, "Needs attention", if attention { t.danger } else { t.success });
-        let bw = big(r, &issues.len().to_string(), if attention { t.danger } else { t.ink });
+        let bw = big(r, &issue_count.to_string(), if attention { t.danger } else { t.ink });
         sub(r, r.left() + 22.0 + bw, if attention { "to look at – click to see" } else { "all good" }, t.ink2);
         let chip_y = r.bottom() - 18.0;
         let soon_txt = format!("{} due this week", s.due_soon);
@@ -2870,5 +2904,34 @@ fn check_item(ui: &mut Ui, label: &str, value: &mut bool) {
     p.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, label, rg(13.5), t.ink);
     if resp.clicked() {
         *value = !*value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+
+    #[test]
+    fn a_24_hour_task_is_overdue_the_day_after_it_ends() {
+        // Mon 5 and Tue 6, ending Wednesday 00:00
+        let mut app = crate::chart::test_app(crate::chart::round_the_clock(&[("Pour", 2)]));
+        app.today = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        assert_eq!((app.stats().overdue, app.stats().due_soon), (0, 1));
+        app.today = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        assert_eq!(app.stats().overdue, 1);
+    }
+
+    #[test]
+    fn the_problem_count_follows_the_plan() {
+        let ctx = egui::Context::default();
+        let mut app = crate::chart::test_app_in(&ctx, crate::chart::round_the_clock(&[("Pour", 2)]));
+        app.today = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        assert_eq!(app.issue_count(&ctx), app.issues().len());
+        app.today = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        assert_eq!(app.issue_count(&ctx), app.issues().len());
+        assert!(app.issue_count(&ctx) > 0);
+        app.proj.set_percent(0, 100);
+        app.changed();
+        assert_eq!(app.issue_count(&ctx), 0);
     }
 }

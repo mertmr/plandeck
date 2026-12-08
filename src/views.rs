@@ -5,7 +5,8 @@ use crate::gantt::*;
 use crate::model::*;
 use chrono::{Datelike, Duration, NaiveDate};
 use egui::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 const RES_COLS: [(&str, f32); 10] = [
     ("", 30.0),
@@ -19,6 +20,104 @@ const RES_COLS: [(&str, f32); 10] = [
     ("Work", 90.0),
     ("Cost", 110.0),
 ];
+
+/// Where the Network Diagram puts each task: the tasks drawn (leaves), the leaves each one
+/// comes after (summary predecessors expand to their last leaf) and its column.
+struct NetLayout {
+    leaves: Vec<usize>,
+    preds: Vec<Vec<(usize, LinkType)>>,
+    depth: Vec<usize>,
+}
+
+/// What `net_layout` reads from the plan, hashed: the outline and the links.
+fn net_key(p: &Project) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in &p.tasks {
+        (t.uid, t.level, t.summary, t.preds.len()).hash(&mut h);
+        for l in &t.preds {
+            (l.pred, l.kind).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn net_layout(p: &Project) -> NetLayout {
+    let tasks = &p.tasks;
+    let n = tasks.len();
+    let leaves: Vec<usize> = (0..n).filter(|&i| !tasks[i].summary).collect();
+    let idx: HashMap<u32, usize> = tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
+    let parents = p.parents();
+    // the last leaf of each summary, worked out once
+    let mut last_leaf: Vec<Option<usize>> = vec![None; n];
+    for i in (0..n).rev() {
+        if tasks[i].summary {
+            let end = p.subtree_end(i);
+            last_leaf[i] = (i + 1..end).rev().find(|&q| !tasks[q].summary);
+        }
+    }
+    let mut preds: Vec<Vec<(usize, LinkType)>> = vec![vec![]; n];
+    for &i in &leaves {
+        let mut j = Some(i);
+        while let Some(k) = j {
+            for l in &tasks[k].preds {
+                if let Some(&pi) = idx.get(&l.pred) {
+                    if tasks[pi].summary {
+                        if let Some(last) = last_leaf[pi] {
+                            preds[i].push((last, l.kind));
+                        }
+                    } else {
+                        preds[i].push((pi, l.kind));
+                    }
+                }
+            }
+            j = parents[k];
+        }
+    }
+    // column = longest chain of predecessors, in topological order; tasks in or after a loop
+    // get one more pass in outline order
+    let mut succs: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut waiting: Vec<usize> = vec![0; n];
+    for &i in &leaves {
+        for &(pi, _) in &preds[i] {
+            succs[pi].push(i);
+            waiting[i] += 1;
+        }
+    }
+    let mut depth: Vec<usize> = vec![0; n];
+    let mut placed = vec![false; n];
+    let mut queue: VecDeque<usize> = leaves.iter().copied().filter(|&i| waiting[i] == 0).collect();
+    while let Some(i) = queue.pop_front() {
+        placed[i] = true;
+        for &s in &succs[i] {
+            depth[s] = depth[s].max(depth[i] + 1);
+            waiting[s] -= 1;
+            if waiting[s] == 0 {
+                queue.push_back(s);
+            }
+        }
+    }
+    for &i in &leaves {
+        if !placed[i] {
+            depth[i] = preds[i].iter().map(|&(q, _)| depth[q] + 1).max().unwrap_or(depth[i]);
+        }
+    }
+    NetLayout { leaves, preds, depth }
+}
+
+/// `net_layout`, worked out again only when the outline or the links have changed.
+fn net_layout_cached(ctx: &Context, p: &Project) -> Arc<NetLayout> {
+    let id = Id::new("net_layout_cache");
+    let key = net_key(p);
+    if let Some((k, l)) = ctx.data_mut(|d| d.get_temp::<(u64, Arc<NetLayout>)>(id)) {
+        if k == key {
+            return l;
+        }
+    }
+    let l = Arc::new(net_layout(p));
+    ctx.data_mut(|d| d.insert_temp(id, (key, l.clone())));
+    l
+}
 
 impl PlanApp {
     fn res_cell_text(&self, r: usize, c: usize, usage: &HashMap<u32, (f64, f64)>) -> String {
@@ -89,13 +188,14 @@ impl PlanApp {
             let cleaned: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',' || *c == '-').collect();
             cleaned.replace(',', "").parse::<f64>().ok()
         };
+        // a resource needs a name: refuse before taking an undo step
+        if col == 1 && text.is_empty() {
+            return false;
+        }
         self.checkpoint();
         let r = &mut self.proj.resources[row];
         match col {
             1 => {
-                if text.is_empty() {
-                    return false;
-                }
                 // the resource's own calendar carries its name, as in Project
                 let old = std::mem::replace(&mut r.name, text.into());
                 if let Some(c) = r.calendar.and_then(|c| self.proj.calendars.iter_mut().find(|x| x.uid == c)) {
@@ -331,48 +431,12 @@ impl PlanApp {
 
         let tasks = &self.proj.tasks;
         let n = tasks.len();
-        let leaves: Vec<usize> = (0..n).filter(|&i| !tasks[i].summary).collect();
-        let idx: HashMap<u32, usize> = tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
-        // predecessor leaves (summary predecessors expand to their leaves)
-        let parents = self.proj.parents();
-        let mut preds: Vec<Vec<(usize, LinkType)>> = vec![vec![]; n];
-        for &i in &leaves {
-            let mut j = Some(i);
-            while let Some(k) = j {
-                for l in &tasks[k].preds {
-                    if let Some(&pi) = idx.get(&l.pred) {
-                        if tasks[pi].summary {
-                            let end = self.proj.subtree_end(pi);
-                            if let Some(last) = (pi + 1..end).rev().find(|&q| !tasks[q].summary) {
-                                preds[i].push((last, l.kind));
-                            }
-                        } else {
-                            preds[i].push((pi, l.kind));
-                        }
-                    }
-                }
-                j = parents[k];
-            }
-        }
-        // (predecessors are always leaves, so these are only read for leaves)
-        let mut depth: Vec<usize> = vec![0; n];
-        for _ in 0..leaves.len().min(300) {
-            let mut changed = false;
-            for &i in &leaves {
-                let d = preds[i].iter().map(|&(p, _)| depth[p] + 1).max().unwrap_or(0);
-                if depth[i] != d {
-                    depth[i] = d;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let layout = net_layout_cached(ui.ctx(), &self.proj);
+        let (leaves, preds, depth) = (&layout.leaves, &layout.preds, &layout.depth);
         let (bw, bh, gx, gy) = (236.0, 96.0, 56.0, 22.0);
         let mut slot: HashMap<usize, usize> = HashMap::new();
         let mut pos: Vec<Pos2> = vec![Pos2::ZERO; n];
-        for &i in &leaves {
+        for &i in leaves {
             let d = depth[i];
             let s = slot.entry(d).or_insert(0);
             pos[i] = pos2(area.left() + self.net_offset.x + d as f32 * (bw + gx), area.top() + self.net_offset.y + *s as f32 * (bh + gy));
@@ -391,7 +455,7 @@ impl PlanApp {
 
         let crit_on = true;
         // arrows
-        for &i in &leaves {
+        for &i in leaves {
             for &(pi, _) in &preds[i] {
                 let (a, b) = (pos[pi], pos[i]);
                 let from = pos2(a.x + bw, a.y + bh / 2.0);
@@ -410,7 +474,7 @@ impl PlanApp {
         let mut clicked = None;
         let mut dbl = None;
         let pointer = resp.interact_pointer_pos();
-        for &i in &leaves {
+        for &i in leaves {
             let t = &tasks[i];
             let o = pos[i];
             let r = Rect::from_min_size(o, vec2(bw, bh));
@@ -555,7 +619,7 @@ impl PlanApp {
             for &i in &tasks {
                 let t = &self.proj.tasks[i];
                 let s = t.start.date();
-                let f = t.finish.date();
+                let f = crate::report::finish_day(t.start, t.finish);
                 if f < ws || s >= we {
                     continue;
                 }
@@ -626,5 +690,71 @@ impl PlanApp {
                 self.actions.push(Action::TaskInfo);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn plan(names: &[(&str, u32)]) -> Project {
+        let mut p = Project::new_blank(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+        for &(name, level) in names {
+            let uid = p.alloc_uid();
+            let mut t = Task::new(uid, name, DAY_MIN);
+            t.level = level;
+            p.tasks.push(t);
+        }
+        p.schedule();
+        p
+    }
+
+    fn link(p: &mut Project, from: usize, to: usize) {
+        let pred = p.tasks[from].uid;
+        p.tasks[to].preds.push(crate::model::Link { pred, kind: LinkType::FS, lag: 0 });
+    }
+
+    #[test]
+    fn network_columns_follow_the_longest_chain() {
+        // A → B → D, A → D, C alone; a phase "P" holding E and F, and G after the phase
+        let mut p = plan(&[("A", 1), ("B", 1), ("C", 1), ("D", 1), ("P", 1), ("E", 2), ("F", 2), ("G", 1)]);
+        p.tasks[4].summary = true;
+        link(&mut p, 0, 1);
+        link(&mut p, 1, 3);
+        link(&mut p, 0, 3);
+        link(&mut p, 3, 5);
+        link(&mut p, 4, 7);
+        let l = net_layout(&p);
+        assert_eq!(l.leaves, vec![0, 1, 2, 3, 5, 6, 7]);
+        assert_eq!((l.depth[0], l.depth[1], l.depth[2], l.depth[3]), (0, 1, 0, 2));
+        // E after D; F inherits nothing; G comes after the phase's last leaf F
+        assert_eq!((l.depth[5], l.depth[6], l.depth[7]), (3, 0, 1));
+        assert_eq!(l.preds[7], vec![(6, LinkType::FS)]);
+    }
+
+    #[test]
+    fn an_empty_resource_name_takes_no_undo_step() {
+        let mut p = plan(&[("A", 1)]);
+        let u = p.alloc_res_uid();
+        p.resources.push(Resource::new(u, "Ann"));
+        let mut app = crate::chart::test_app(p);
+        app.checkpoint();
+        app.undo.clear();
+        app.redo.push(app.proj.clone());
+        assert!(!app.commit_res_edit(0, 1, "  "));
+        assert_eq!((app.undo.len(), app.redo.len()), (0, 1));
+        assert_eq!(app.proj.resources[0].name, "Ann");
+    }
+
+    #[test]
+    fn network_layout_survives_a_loop() {
+        let mut p = plan(&[("A", 1), ("B", 1), ("C", 1)]);
+        link(&mut p, 0, 1);
+        link(&mut p, 1, 2);
+        link(&mut p, 2, 1);
+        let l = net_layout(&p);
+        assert_eq!(l.depth[0], 0);
+        assert!(l.depth[1] >= 1 && l.depth[2] >= 1);
     }
 }
