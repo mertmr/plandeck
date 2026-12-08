@@ -6,6 +6,7 @@ use crate::ai::{self, Answer, Change, Event, Setup, Snapshot, Turn};
 use crate::app::*;
 use crate::icons::{draw as icon, Icon};
 use crate::modern::{button_width_sized, draw_button, md, rg, sb, Btn, BTN_FONT};
+use crate::recovery::{self, Goal, Verdict};
 use egui::*;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -23,6 +24,17 @@ pub struct Proposal {
     pub keep: Vec<bool>,
     pub snap: Snapshot,
     pub state: PState,
+    /// The date being brought in, when the question came from Get back on track.
+    pub goal: Option<Goal>,
+    /// PlanDeck's check of the changes picked (`keep` as it was then), worked out again when
+    /// the picks change.
+    pub verdict: Option<(Vec<bool>, Option<Verdict>)>,
+}
+
+impl Proposal {
+    fn new(changes: Vec<Change>, snap: Snapshot, goal: Option<Goal>) -> Proposal {
+        Proposal { lines: ai::describe_changes(&changes, &snap), keep: vec![true; changes.len()], changes, snap, state: PState::Open, goal, verdict: None }
+    }
 }
 
 #[derive(Default)]
@@ -67,6 +79,11 @@ pub struct Assistant {
     think_from: Option<Instant>,
     think_to: Option<Instant>,
     pub focus_input: bool,
+    /// The date being brought in, when this conversation came from Get back on track.
+    goal: Option<Goal>,
+    /// A question from Get back on track waiting for Claude Code to be ready: what to show,
+    /// and the planner's findings to send with it.
+    pending: Option<(String, String)>,
 }
 
 impl Default for Assistant {
@@ -86,6 +103,8 @@ impl Default for Assistant {
             think_from: None,
             think_to: None,
             focus_input: false,
+            goal: None,
+            pending: None,
         }
     }
 }
@@ -109,6 +128,18 @@ impl Assistant {
     fn thought_secs(&self) -> u64 {
         self.think_from.map_or(0, |t0| self.think_to.unwrap_or_else(Instant::now).saturating_duration_since(t0).as_secs().max(1))
     }
+}
+
+/// The question to show for what Get back on track found, and the findings to send with it.
+pub fn rescue_question(r: &recovery::Rescue, p: &crate::model::Project) -> (String, String) {
+    let by = r.goal.by.format("%a %-d %b").to_string();
+    let mut q = format!("Help me get {} done by {by}. It's {} late.", r.goal_name, recovery::days_words(r.late_days));
+    if r.fixes.is_empty() {
+        q.push_str(" PlanDeck found no change that brings it in. What would you do?");
+    } else {
+        q.push_str(" Which of PlanDeck's options would you pick, and could any of the changes it held back be sorted out?");
+    }
+    (q, format!("<get_back_on_track>\n{}</get_back_on_track>\n\n", recovery::brief(r, p)))
 }
 
 /// Where Claude Code runs for the assistant (it keeps the conversations there).
@@ -163,13 +194,8 @@ impl PlanApp {
                 Event::Partial(t) => a.partial = t,
                 Event::Done(Answer { reply, changes }) => {
                     let snap = a.asked.take().unwrap_or_default();
-                    let proposal = (!changes.is_empty()).then(|| Proposal {
-                        lines: ai::describe_changes(&changes, &snap),
-                        keep: vec![true; changes.len()],
-                        changes,
-                        snap,
-                        state: PState::Open,
-                    });
+                    let goal = a.goal.clone();
+                    let proposal = (!changes.is_empty()).then(|| Proposal::new(changes, snap, goal));
                     let reply = if reply.trim().is_empty() && proposal.is_some() { "Here's what I'd change:".to_string() } else { reply.trim().to_string() };
                     let thought_secs = a.thought_secs();
                     let thinking = std::mem::take(&mut a.thinking).trim().to_string();
@@ -215,13 +241,29 @@ impl PlanApp {
     }
 
     pub fn assistant_send(&mut self, ctx: &Context, question: &str) {
+        self.assistant_send_with(ctx, question, "");
+    }
+
+    /// Ask Claude about what Get back on track found for `goal`: opens the Assistant and asks
+    /// as soon as Claude Code is ready.
+    pub fn assistant_ask_rescue(&mut self, r: &recovery::Rescue) {
+        if self.assistant.busy() {
+            self.assistant_stop();
+        }
+        self.assistant.goal = Some(r.goal.clone());
+        self.assistant.pending = Some(rescue_question(r, &self.proj));
+        self.actions.push(Action::SetView(View::Assistant));
+    }
+
+    /// Ask `question`, with `extra` (already tagged) sent between the plan and the question.
+    fn assistant_send_with(&mut self, ctx: &Context, question: &str, extra: &str) {
         let question = question.trim();
         let Setup::Ready { claude, .. } = &self.assistant.setup else { return };
         if question.is_empty() || self.assistant.busy() {
             return;
         }
         let (plan, snap) = ai::describe_plan(&self.proj, &self.sel, self.today);
-        let prompt = format!("<plan>\n{plan}</plan>\n\n{question}");
+        let prompt = format!("<plan>\n{plan}</plan>\n\n{extra}{question}");
         let opts = ai::effective_options(&self.assistant_models(), &self.prefs.ai_model, &self.prefs.ai_effort);
         let turn = ai::ask(ctx.clone(), claude, &work_dir(), self.assistant.session.clone(), opts, prompt);
         let a = &mut self.assistant;
@@ -267,6 +309,8 @@ impl PlanApp {
         a.reset_turn();
         a.asked = None;
         a.session = None;
+        a.goal = None;
+        a.pending = None;
         let mut retired = false;
         for p in a.msgs.iter_mut().filter_map(|m| m.proposal.as_mut()) {
             if matches!(p.state, PState::Open) {
@@ -288,6 +332,8 @@ impl PlanApp {
         a.session = None;
         a.reset_turn();
         a.asked = None;
+        a.goal = None;
+        a.pending = None;
         a.focus_input = true;
     }
 
@@ -316,6 +362,12 @@ impl PlanApp {
         if self.assistant.setup == Setup::Unchecked {
             self.assistant_check(&ctx);
         }
+        if matches!(self.assistant.setup, Setup::Ready { .. }) && !self.assistant.busy() {
+            if let Some((q, extra)) = self.assistant.pending.take() {
+                self.assistant_send_with(&ctx, &q, &extra);
+            }
+        }
+        self.assistant_check_proposals();
         // Screenshot mode can show a made-up conversation (for checking the page's look).
         if self.shot.is_some() && self.assistant.msgs.is_empty() && std::env::var_os("PLANDECK_ASSISTANT_DEMO").is_some() {
             self.assistant_demo();
@@ -325,6 +377,28 @@ impl PlanApp {
         match self.assistant.setup.clone() {
             Setup::Ready { .. } => self.assistant_chat(ui, rect),
             other => self.assistant_setup(ui, rect, other),
+        }
+    }
+
+    /// Check open proposals whose picks changed: apply them to a copy of the plan and see when
+    /// the goal (or the project) is done and whether they break anything.
+    fn assistant_check_proposals(&mut self) {
+        let today = self.today;
+        for p in self.assistant.msgs.iter_mut().filter_map(|m| m.proposal.as_mut()) {
+            if !matches!(p.state, PState::Open) || p.verdict.as_ref().is_some_and(|v| v.0 == p.keep) {
+                continue;
+            }
+            let mut q = self.proj.clone();
+            let r = ai::apply(&mut q, &p.changes, &p.keep, &p.snap);
+            q.schedule();
+            let verdict = (r.count > 0).then(|| {
+                let (goal, dated) = match &p.goal {
+                    Some(g) => (g.clone(), true),
+                    None => (Goal::project_by(&self.proj, self.proj.finish_date().date()), false),
+                };
+                recovery::judge(&self.proj, &q, &goal.as_of(today), dated)
+            });
+            p.verdict = Some((p.keep.clone(), verdict));
         }
     }
 
@@ -343,7 +417,7 @@ impl PlanApp {
         a.msgs.push(Msg::user("Add a farewell lunch for the team after the move, and give unpacking an extra day."));
         a.msgs.push(Msg {
             text: "Here's what I'd change:\n- Add a one-day \"Farewell lunch\" after the move is complete, with Alex Morgan organising it.\n- Give unpacking and desk setup four days instead of three.\n\nThat moves the finish by one working day.".into(),
-            proposal: Some(Proposal { lines: ai::describe_changes(&changes, &snap), keep: vec![true; changes.len()], changes, snap, state: PState::Open }),
+            proposal: Some(Proposal::new(changes, snap, None)),
             thinking: "The move completes at #20, so the lunch goes right after it with #20 as its predecessor. Alex Morgan coordinates the move, a natural organiser.\n\nUnpacking (#17) is three days and sits on the critical path, so one more day pushes the finish by a day.".into(),
             thought_secs: 9,
             ..Default::default()
@@ -626,6 +700,13 @@ fn proposal_card(ui: &mut Ui, k: usize, p: &mut Proposal, col_w: f32) -> bool {
                 ui.add_space(6.0);
                 for (i, line) in p.lines.iter().enumerate() {
                     ui.checkbox(&mut p.keep[i], RichText::new(line).font(rg(13.5)).color(t.ink));
+                }
+                if let Some((_, Some(v))) = &p.verdict {
+                    ui.add_space(8.0);
+                    text(ui, &format!("Checked by PlanDeck: {}", v.headline()), rg(13.0), t.ink2);
+                    if let Some(w) = v.warning() {
+                        text(ui, &w, rg(13.0), t.warn);
+                    }
                 }
                 ui.add_space(10.0);
                 let chosen = p.keep.iter().filter(|&&b| b).count();

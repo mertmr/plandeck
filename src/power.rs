@@ -126,11 +126,12 @@ fn start_forecast(p: &Project, spread: Spread, ctx: &Context) -> Job {
     Job { done, runs, result }
 }
 
-fn start_rescue(p: &Project, goal: Goal, ctx: &Context) -> RescueJob {
+fn start_rescue(p: &Project, goal: Goal, today: NaiveDate, ctx: &Context) -> RescueJob {
     let done = Arc::new(AtomicUsize::new(0));
     let result = Arc::new(Mutex::new(None));
     let (d2, r2, ctx2) = (done.clone(), result.clone(), ctx.clone());
     let plan = p.clone();
+    let goal = goal.as_of(today);
     let work = move || {
         let mut r = recovery::find(&plan, &goal);
         d2.store(150, Ordering::Relaxed);
@@ -158,7 +159,7 @@ impl PlanApp {
         let st = RescueState {
             task: goal.task,
             by: fmt_date_short(goal.by.date()),
-            job: Some(start_rescue(&self.proj, goal, ctx)),
+            job: Some(start_rescue(&self.proj, goal, self.today, ctx)),
             result: None,
             sel: 0,
             error: String::new(),
@@ -530,6 +531,7 @@ impl PlanApp {
         let mut rerun = false;
         let mut apply = false;
         let mut forecast = false;
+        let mut ask = false;
         let mut reveal: Option<u32> = None;
         // what can be picked: the project, or a task with a deadline (and the one picked)
         let mut goals: Vec<(Option<u32>, String)> = vec![(None, "The whole project".into())];
@@ -572,6 +574,10 @@ impl PlanApp {
                             ui.add_space(30.0);
                         }
                         (Some(r), None) => {
+                            if let Some(n) = recovery::overdue_note(r.overdue) {
+                                crate::dialogs::error_banner(ui, &n);
+                                ui.add_space(4.0);
+                            }
                             let odds = r.odds.map(|c| format!(" · {}", forecast::odds_words(c))).unwrap_or_default();
                             if r.on_track() {
                                 let spare = crate::diff::work_days(&self.proj, r.finish, r.goal.by);
@@ -594,7 +600,14 @@ impl PlanApp {
                             if r.fixes.is_empty() {
                                 ui.add_space(8.0);
                                 para(ui, "None of the changes PlanDeck can try brings it in. Shorten or take out tasks on the critical path, or agree on a later date.");
+                                if let Some(h) = recovery::held_back_note(r) {
+                                    hint(ui, &h);
+                                }
                                 return;
+                            }
+                            if r.none_meets() {
+                                ui.add_space(4.0);
+                                para(ui, "None of the changes PlanDeck can try gets it done by then. These are the ones that come closest: agree on a later date, or shorten or take out work on the tasks that decide it.");
                             }
                             ui.add_space(4.0);
                             for (k, f) in r.fixes.iter().enumerate() {
@@ -611,6 +624,9 @@ impl PlanApp {
                                 section(ui, &format!("What moves with option {}", letter(st.sel)), Some("Grey is the plan now, colour is with the changes. The red line is the date."));
                                 before_after(ui, &self.proj, &f.plan, r.goal.by);
                             }
+                            if let Some(h) = recovery::held_back_note(r) {
+                                hint(ui, &h);
+                            }
                             hint(ui, &format!("Tried {} changes. Odds come from running each option {} times with tasks taking a little more or less time.", r.tried, recovery::ODDS_RUNS));
                         }
                         _ => {}
@@ -622,6 +638,12 @@ impl PlanApp {
                 if can && btn(ui, &format!("Make option {}'s changes", letter(st.sel)), Btn::Primary).clicked() {
                     apply = true;
                 }
+                // Claude can weigh what the planner can't: who can really do the work, and
+                // whether a held-back clash is easy to sort out (not in the browser: no Claude Code)
+                let late = st.result.as_ref().is_some_and(|r| !r.on_track());
+                if !ON_WEB && late && btn(ui, "Ask Claude", Btn::Secondary).on_hover_text("Ask the Assistant to weigh these options and the changes PlanDeck held back").clicked() {
+                    ask = true;
+                }
                 btn(ui, "Close", if can { Btn::Secondary } else { Btn::Primary }).clicked()
             })
         });
@@ -630,11 +652,11 @@ impl PlanApp {
                 Some(d) => {
                     st.error.clear();
                     let goal = match st.task.and_then(|u| self.proj.index_of_uid(u)) {
-                        Some(i) => Goal { task: st.task, by: self.proj.task_calendar(&self.proj.tasks[i]).day_end(d) },
+                        Some(i) => Goal::task_by(self.proj.tasks[i].uid, self.proj.task_calendar(&self.proj.tasks[i]).day_end(d)),
                         None => Goal::project_by(&self.proj, d),
                     };
                     st.result = None;
-                    st.job = Some(start_rescue(&self.proj, goal, ctx));
+                    st.job = Some(start_rescue(&self.proj, goal, self.today, ctx));
                 }
                 None => st.error = format!("I can't read the date \"{}\".", st.by),
             }
@@ -642,6 +664,12 @@ impl PlanApp {
         if forecast {
             self.actions.push(Action::ShowForecast);
             return false;
+        }
+        if ask {
+            if let Some(r) = &st.result {
+                self.assistant_ask_rescue(r);
+                return false;
+            }
         }
         if let Some(uid) = reveal {
             if let Some(i) = self.proj.index_of_uid(uid) {
@@ -1116,9 +1144,9 @@ fn fix_card(ui: &mut Ui, k: usize, f: &recovery::Fix, selected: bool, currency: 
                         let col = if c >= 0.7 { t.success } else if c >= 0.4 { t.warn } else { t.danger };
                         ui.label(RichText::new(forecast::odds_words(c)).font(md(13.0)).color(col));
                     }
-                    if f.extra_cost.abs() >= 0.5 {
-                        let sign = if f.extra_cost > 0.0 { "+" } else { "" };
-                        ui.label(RichText::new(format!("{sign}{}", money(f.extra_cost, currency))).font(md(13.0)).color(t.ink2));
+                    let cost = recovery::cost_words(f.extra_cost, currency);
+                    if !cost.is_empty() {
+                        ui.label(RichText::new(cost).font(md(13.0)).color(t.ink2));
                     }
                     if !f.title.is_empty() {
                         ui.label(RichText::new(format!(" {} ", f.title)).font(md(12.0)).color(t.accent_ink).background_color(t.accent_soft));
@@ -1130,7 +1158,7 @@ fn fix_card(ui: &mut Ui, k: usize, f: &recovery::Fix, selected: bool, currency: 
                         ui.label(RichText::new("•").font(rg(13.5)).color(t.ink3));
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(Label::new(RichText::new(format!("{}  ({} sooner)", s.what, recovery::days_words(s.gain_days))).font(rg(13.5)).color(t.ink)).wrap());
+                            ui.add(Label::new(RichText::new(format!("{}  ({})", s.what, s.worth())).font(rg(13.5)).color(t.ink)).wrap());
                             ui.add(Label::new(RichText::new(&s.watch).font(rg(12.5)).color(t.ink3)).wrap());
                         });
                     });
