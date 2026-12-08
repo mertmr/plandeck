@@ -98,31 +98,32 @@ impl PlanApp {
             if menu_closed && i.consume_key(Modifiers::NONE, Key::Escape) {
                 clear_sel = true;
             }
-            if i.consume_key(cmd | Modifiers::SHIFT, Key::F2) {
-                acts.push(Action::Unlink);
-            }
-            if i.consume_key(cmd, Key::F2) || i.consume_key(cmd, Key::L) {
-                acts.push(Action::Link);
-            }
-            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight) || i.consume_key(Modifiers::NONE, Key::Tab) {
-                acts.push(Action::Indent);
-            }
-            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft) || i.consume_key(Modifiers::SHIFT, Key::Tab) {
-                acts.push(Action::Outdent);
-            }
-            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp) {
-                acts.push(Action::MoveUp);
-            }
-            if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown) {
-                acts.push(Action::MoveDown);
-            }
-            if i.consume_key(Modifiers::NONE, Key::Insert) || i.consume_key(cmd, Key::I) {
-                acts.push(Action::InsertTask);
-            }
-            if assistant_page {
-                // the selection isn't visible here, so Delete mustn't remove tasks
-            } else if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
-                acts.push(Action::Delete);
+            // the selection isn't visible on the Assistant page, so these mustn't change tasks there
+            if !assistant_page {
+                if i.consume_key(cmd | Modifiers::SHIFT, Key::F2) {
+                    acts.push(Action::Unlink);
+                }
+                if i.consume_key(cmd, Key::F2) || i.consume_key(cmd, Key::L) {
+                    acts.push(Action::Link);
+                }
+                if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowRight) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                    acts.push(Action::Indent);
+                }
+                if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowLeft) || i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                    acts.push(Action::Outdent);
+                }
+                if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp) {
+                    acts.push(Action::MoveUp);
+                }
+                if i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown) {
+                    acts.push(Action::MoveDown);
+                }
+                if i.consume_key(Modifiers::NONE, Key::Insert) || i.consume_key(cmd, Key::I) {
+                    acts.push(Action::InsertTask);
+                }
+                if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) {
+                    acts.push(Action::Delete);
+                }
             }
             if i.consume_key(Modifiers::SHIFT, Key::F2) {
                 acts.push(Action::TaskInfo);
@@ -171,8 +172,8 @@ impl PlanApp {
                     i.key_pressed(Key::Enter) && i.modifiers.is_none(),
                 )
             });
-            let vis = self.visible_rows();
             if up || down {
+                let vis = self.nav_rows();
                 let cur = self.primary().and_then(|p| vis.iter().position(|&v| v == p));
                 let next = match cur {
                     Some(c) if up => Some(c.saturating_sub(1)),
@@ -201,6 +202,16 @@ impl PlanApp {
             }
         }
         self.actions.extend(acts);
+    }
+
+    /// The rows the arrow keys move through, in the order they're shown (the Grid sorts and
+    /// groups them).
+    pub(crate) fn nav_rows(&self) -> Vec<usize> {
+        if self.view == View::Grid {
+            self.grid_task_rows()
+        } else {
+            self.visible_rows()
+        }
     }
 
     fn update_title(&mut self, ctx: &Context) {
@@ -361,11 +372,10 @@ impl eframe::App for PlanApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty {
-            if self.quit_quietly() {
+            if self.quit_or_ask() {
                 self.allow_close = true;
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
             }
         }
         self.anchors.clear();
@@ -470,6 +480,7 @@ impl eframe::App for PlanApp {
         }
         self.autosave(&ctx);
         self.recovery_tick(&ctx);
+        self.refresh_today(&ctx);
         self.update_title(&ctx);
     }
 }

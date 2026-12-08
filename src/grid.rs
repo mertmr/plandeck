@@ -8,7 +8,7 @@ use crate::icons::Icon;
 use crate::modern::*;
 use chrono::{NaiveDate, NaiveDateTime};
 use egui::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const G_ROW_H: f32 = 40.0;
 pub const G_HEAD_H: f32 = 44.0;
@@ -319,7 +319,7 @@ impl SortKey {
     }
 }
 
-fn sort_key(p: &Project, i: usize, c: GCol, roll: &[(f64, f64)]) -> SortKey {
+fn sort_key(p: &Project, i: usize, c: GCol, roll: &[(f64, f64)], rows: &HashMap<u32, usize>) -> SortKey {
     let t = &p.tasks[i];
     match c {
         GCol::Name => SortKey::Text(t.name.to_lowercase()),
@@ -332,7 +332,7 @@ fn sort_key(p: &Project, i: usize, c: GCol, roll: &[(f64, f64)]) -> SortKey {
         GCol::Depends => t
             .preds
             .first()
-            .and_then(|l| p.index_of_uid(l.pred))
+            .and_then(|l| rows.get(&l.pred))
             .map(|r| SortKey::Num((r + 1) as f64))
             .unwrap_or(SortKey::Missing),
         GCol::Duration => SortKey::Num(t.duration as f64),
@@ -362,9 +362,12 @@ pub fn sort_task_rows(p: &Project, sorts: &[GridSort], tasks: &mut [usize]) {
         return;
     }
     let roll = p.rollup_cost_work();
-    tasks.sort_by(|&a, &b| {
-        for (c, desc) in &specs {
-            let mut ord = sort_key(p, a, *c, &roll).order(&sort_key(p, b, *c, &roll));
+    let rows: HashMap<u32, usize> = if specs.iter().any(|(c, _)| *c == GCol::Depends) { p.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect() } else { HashMap::new() };
+    // each task's keys are worked out once, not in every comparison
+    let mut keyed: Vec<(usize, Vec<SortKey>)> = tasks.iter().map(|&i| (i, specs.iter().map(|(c, _)| sort_key(p, i, *c, &roll, &rows)).collect())).collect();
+    keyed.sort_by(|(a, ka), (b, kb)| {
+        for ((x, y), (_, desc)) in ka.iter().zip(kb).zip(&specs) {
+            let mut ord = x.order(y);
             if *desc {
                 ord = ord.reverse();
             }
@@ -372,8 +375,11 @@ pub fn sort_task_rows(p: &Project, sorts: &[GridSort], tasks: &mut [usize]) {
                 return ord;
             }
         }
-        a.cmp(&b)
+        a.cmp(b)
     });
+    for (slot, (i, _)) in tasks.iter_mut().zip(keyed) {
+        *slot = i;
+    }
 }
 
 struct GroupBucket {
@@ -1959,5 +1965,23 @@ mod tests {
         let rows2 = build_grid_rows(&p, "", &GridFilter::default(), false, today, GridGroup::Person, &[], &folded);
         assert!(rows2.iter().filter(|r| matches!(r, GridRow::Task(_))).count() < leaves);
         assert!(rows2.iter().any(|r| matches!(r, GridRow::Group { key, .. } if key == &first)));
+    }
+
+    #[test]
+    fn sorts_by_first_link_then_name() {
+        let (p, _) = sample();
+        let mut rows: Vec<usize> = (0..p.tasks.len()).collect();
+        let sorts = [GridSort { col: "depends".into(), desc: false }, GridSort { col: "name".into(), desc: true }];
+        sort_task_rows(&p, &sorts, &mut rows);
+        // the same order as sorting with each key worked out on the spot
+        let first = |i: usize| p.tasks[i].preds.first().and_then(|l| p.index_of_uid(l.pred));
+        let mut want: Vec<usize> = (0..p.tasks.len()).collect();
+        want.sort_by(|&a, &b| match (first(a), first(b)) {
+            (Some(x), Some(y)) => x.cmp(&y).then_with(|| p.tasks[b].name.to_lowercase().cmp(&p.tasks[a].name.to_lowercase())).then(a.cmp(&b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => p.tasks[b].name.to_lowercase().cmp(&p.tasks[a].name.to_lowercase()).then(a.cmp(&b)),
+        });
+        assert_eq!(rows, want);
     }
 }
