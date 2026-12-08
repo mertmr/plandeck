@@ -16,12 +16,17 @@ pub fn diamond(p: &Painter, c: Pos2, r: f32, fill: Color32) {
 /// Simple scrollbar; returns the new offset.
 pub fn scrollbar(ui: &mut Ui, rect: Rect, vertical: bool, offset: f32, content: f32, view: f32, id: &str) -> f32 {
     let p = ui.painter_at(rect);
-    if content <= view + 0.5 {
+    if !(content.is_finite() && view.is_finite()) || content <= view + 0.5 {
         return 0.0;
     }
-    let track = if vertical { rect.height() } else { rect.width() };
-    let thumb = (view / content * track).clamp(24.0, track);
     let max_off = content - view;
+    let offset = if offset.is_finite() { offset } else { 0.0 };
+    let track = if vertical { rect.height() } else { rect.width() };
+    // too short to draw a thumb in (a very small window): keep the offset as it is
+    if track.is_nan() || track < 8.0 {
+        return offset.clamp(0.0, max_off);
+    }
+    let thumb = (view / content * track).max(24.0).min(track);
     let pos = offset / max_off * (track - thumb);
     let thumb_rect = if vertical {
         Rect::from_min_size(pos2(rect.right() - 8.0, rect.top() + pos + 2.0), vec2(5.0, thumb - 4.0))
@@ -45,7 +50,61 @@ pub fn scrollbar(ui: &mut Ui, rect: Rect, vertical: bool, offset: f32, content: 
     off.clamp(0.0, max_off)
 }
 
+/// One frame's pinch: `acc` is how much the pinch has grown so far. Returns the zoom step
+/// to take (+1 in, -1 out, 0 none) and what is left of the pinch after it.
+fn pinch_step(acc: f32, zoom: usize) -> (i32, f32) {
+    let top = ZOOMS.len() - 1;
+    let zoom = zoom.min(top);
+    if !acc.is_finite() || acc <= 0.0 {
+        return (0, 1.0);
+    }
+    if zoom < top && acc >= ZOOMS[zoom + 1] / ZOOMS[zoom] {
+        return (1, acc * ZOOMS[zoom] / ZOOMS[zoom + 1]);
+    }
+    if zoom > 0 && acc <= ZOOMS[zoom - 1] / ZOOMS[zoom] {
+        return (-1, acc * ZOOMS[zoom] / ZOOMS[zoom - 1]);
+    }
+    // at the closest or farthest level, pinching further doesn't build up
+    let acc = if zoom == top { acc.min(1.0) } else { acc };
+    let acc = if zoom == 0 { acc.max(1.0) } else { acc };
+    (0, acc)
+}
+
 impl PlanApp {
+    /// Which task rows are selected, by row (for drawing many rows quickly).
+    pub fn selected_rows(&self) -> Vec<bool> {
+        let mut out = vec![false; self.proj.tasks.len()];
+        for &i in &self.sel {
+            if let Some(x) = out.get_mut(i) {
+                *x = true;
+            }
+        }
+        out
+    }
+
+    /// Open or close a summary task. Closing it selects the summary in place of any of its
+    /// hidden tasks, so Delete and the like never act on rows that can't be seen.
+    pub fn toggle_collapsed(&mut self, i: usize) {
+        let Some(t) = self.proj.tasks.get_mut(i) else { return };
+        t.collapsed = !t.collapsed;
+        if !t.collapsed {
+            return;
+        }
+        let end = self.proj.subtree_end(i);
+        let hidden = |k: usize| k > i && k < end;
+        let before = self.sel.len();
+        self.sel.retain(|&k| !hidden(k));
+        if self.sel.len() != before && !self.sel.contains(&i) {
+            self.sel.push(i);
+        }
+        if self.anchor.is_some_and(hidden) {
+            self.anchor = Some(i);
+        }
+        if self.edit.as_ref().is_some_and(|e| hidden(e.row)) {
+            self.edit = None;
+        }
+    }
+
     pub fn task_columns(&self) -> Vec<Col> {
         let mut v = vec![Col::Id, Col::Info];
         match self.view {
@@ -130,19 +189,36 @@ impl PlanApp {
         let vis = self.visible_rows();
         let body_h = (area.height() - HEADER_H - sb).max(10.0);
         let content_h = (vis.len() as f32 + 2.0) * ROW_H;
+        let ctx = ui.ctx().clone();
+
+        // The chart's first date moves when a task moves before it (or today comes first). Keep
+        // the same dates in view, unless something scrolled the chart since the last frame
+        // (opening a plan, Go to Today…), which already used the new first date.
+        let origin = self.origin();
+        let origin_id = Id::new("gantt_origin");
+        if let Some((o, sx)) = ctx.data(|d| d.get_temp::<(chrono::NaiveDateTime, f32)>(origin_id)) {
+            if o != origin && sx == self.scroll_x {
+                self.scroll_x += (o - origin).num_minutes() as f32 / 1440.0 * self.ppd();
+            }
+        }
 
         // ---- scrolling with the wheel / trackpad ----
-        let ctx = ui.ctx().clone();
         if let Some(hp) = ctx.pointer_hover_pos() {
             if area.contains(hp) && self.dialog.is_none() && self.palette.is_none() {
                 let (d, zoom, shift) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
                 let over_gantt = gantt_rect.contains(hp);
                 if zoom != 1.0 && over_gantt {
-                    if zoom > 1.02 {
-                        self.zoom_keep_center(1);
-                    } else if zoom < 0.98 {
-                        self.zoom_keep_center(-1);
+                    // a pinch adds up over frames; step a zoom level once it has grown (or
+                    // shrunk) as much as the next level differs from this one
+                    let pinch_id = Id::new("gantt_pinch");
+                    let now = ctx.input(|i| i.time);
+                    let (acc, last) = ctx.data(|d| d.get_temp::<(f32, f64)>(pinch_id)).unwrap_or((1.0, now));
+                    let acc = if now - last > 0.5 { 1.0 } else { acc };
+                    let (step, acc) = pinch_step(acc * zoom, self.zoom);
+                    if step != 0 {
+                        self.zoom_keep_center(step);
                     }
+                    ctx.data_mut(|d| d.insert_temp(pinch_id, (acc, now)));
                 } else if shift && over_gantt {
                     self.scroll_x -= d.y + d.x;
                 } else {
@@ -164,7 +240,11 @@ impl PlanApp {
             }
         }
         self.scroll_y = self.scroll_y.clamp(0.0, (content_h - body_h).max(0.0));
-        self.scroll_x = self.scroll_x.max(0.0);
+        // the chart runs to two months after the finish (or today, when that is later)
+        let last = self.proj.finish_date().max(self.today.and_hms_opt(0, 0, 0).unwrap_or_default());
+        let span_x = ((last - origin).num_minutes() as f32 / 1440.0 + 60.0) * self.ppd();
+        let max_x = if sheet_only { f32::INFINITY } else { (span_x - gantt_rect.width()).max(0.0) };
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
 
         self.draw_table(ui, table_rect, &cols, &vis);
 
@@ -185,10 +265,8 @@ impl PlanApp {
                 self.table_w = (self.table_w + resp.drag_delta().x).clamp(120.0, total_cols + 40.0);
             }
             self.draw_gantt(ui, gantt_rect, &vis);
-            let span = ((self.proj.finish_date() - self.origin()).num_minutes() as f32 / 1440.0 + 60.0) * self.ppd();
             let hr = Rect::from_min_max(pos2(gantt_rect.left(), gantt_rect.bottom()), pos2(gantt_rect.right(), area.bottom()));
-            let content = span.max(self.scroll_x + gantt_rect.width());
-            self.scroll_x = scrollbar(ui, hr, false, self.scroll_x, content, gantt_rect.width(), "hscroll");
+            self.scroll_x = scrollbar(ui, hr, false, self.scroll_x, span_x, gantt_rect.width(), "hscroll");
             let tr = Rect::from_min_max(pos2(table_rect.left(), table_rect.bottom()), pos2(table_rect.right(), area.bottom()));
             ui.painter().rect_filled(tr, 0.0, th().sunken);
         } else {
@@ -199,6 +277,7 @@ impl PlanApp {
         self.scroll_y = scrollbar(ui, vr, true, self.scroll_y, content_h, body_h, "vscroll");
         let corner = Rect::from_min_max(pos2(area.right() - sb, area.top()), pos2(area.right(), area.top() + HEADER_H));
         ui.painter().rect_filled(corner, 0.0, th().surface);
+        ctx.data_mut(|d| d.insert_temp(origin_id, (origin, self.scroll_x)));
     }
 
     fn draw_table(&mut self, ui: &mut Ui, rect: Rect, cols: &[Col], vis: &[usize]) {
@@ -224,12 +303,13 @@ impl PlanApp {
         let count = (body.height() / ROW_H).ceil() as usize + 2;
         let wbs = if self.show_wbs { self.proj.wbs_numbers() } else { vec![] };
         let roll = if cols.contains(&Col::Cost) || cols.contains(&Col::Work) { self.proj.rollup_cost_work() } else { vec![] };
+        let picked = self.selected_rows();
         for k in first..(first + count).min(vis.len() + 1) {
             let y = body.top() + k as f32 * ROW_H - self.scroll_y;
             let row_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), ROW_H));
             if k < vis.len() {
                 let i = vis[k];
-                let selected = self.sel.contains(&i);
+                let selected = picked.get(i).copied().unwrap_or(false);
                 if selected {
                     bp.rect_filled(row_rect, 0.0, th().accent_soft);
                     bp.rect_filled(Rect::from_min_size(row_rect.min, vec2(3.0, ROW_H)), 0.0, th().accent);
@@ -340,7 +420,7 @@ impl PlanApp {
                     let tri_x = (t.level as f32 - 1.0) * 16.0 + 4.0;
                     let is_parent = i + 1 < n && self.proj.tasks[i + 1].level > t.level;
                     if c == Some(Col::Name) && is_parent && local_x >= tri_x - 2.0 && local_x <= tri_x + 14.0 && resp.clicked() {
-                        self.proj.tasks[i].collapsed = !self.proj.tasks[i].collapsed;
+                        self.toggle_collapsed(i);
                     } else if resp.secondary_clicked() {
                         if !self.sel.contains(&i) {
                             self.sel = vec![i];
@@ -703,5 +783,106 @@ impl CellLook {
     /// The flat, square editor of the classic grid.
     pub fn classic(font_size: f32) -> Self {
         CellLook { font_size, radius: 0.0, pad_left: 4.0, pad_right: 4.0, right: false, select_all: false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chart::{round_the_clock, test_app, test_app_in};
+
+    /// One frame of the task view in a window of `size`.
+    fn frame(app: &mut PlanApp, ctx: &Context, size: Vec2) {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+        ctx.run_ui(input, |ui| app.task_view(ui)).textures_delta.clear();
+    }
+
+    #[test]
+    fn a_tiny_window_does_not_crash_the_task_views() {
+        let ctx = Context::default();
+        let mut app = test_app_in(&ctx, round_the_clock(&[("A", 2), ("B", 3)]));
+        for v in [View::Gantt, View::TaskSheet] {
+            app.view = v;
+            for h in [0.0, 30.0, 60.0, 79.0] {
+                frame(&mut app, &ctx, vec2(400.0, h));
+            }
+        }
+        frame(&mut app, &ctx, vec2(0.0, 0.0));
+    }
+
+    #[test]
+    fn the_scrollbar_takes_odd_sizes() {
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(12.0, 10.0));
+            assert_eq!(scrollbar(ui, r, true, 50.0, 1000.0, 100.0, "a"), 50.0);
+            assert_eq!(scrollbar(ui, r, true, 5000.0, 1000.0, 100.0, "b"), 900.0);
+            assert_eq!(scrollbar(ui, r, true, 50.0, f32::NAN, 100.0, "c"), 0.0);
+            assert_eq!(scrollbar(ui, r, true, f32::NAN, 1000.0, 100.0, "d"), 0.0);
+            let big = Rect::from_min_size(pos2(0.0, 0.0), vec2(12.0, 40.0));
+            assert_eq!(scrollbar(ui, big, true, 50.0, 1000.0, 100.0, "e"), 50.0);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_gentle_pinch_zooms_one_level_at_a_time() {
+        // Days (6) is 36 px a day, the next level out 24: a 1.5× pinch
+        let (mut zoom, mut acc, mut steps) = (6usize, 1.0f32, vec![]);
+        for _ in 0..10 {
+            let (s, a) = pinch_step(acc * 0.97, zoom);
+            acc = a;
+            if s != 0 {
+                steps.push(s);
+                zoom = (zoom as i32 + s) as usize;
+            }
+        }
+        // 0.97^10 ≈ 0.74: less than the 1.5× to the next level
+        assert!(steps.is_empty(), "{steps:?}");
+        for _ in 0..4 {
+            let (s, a) = pinch_step(acc * 0.97, zoom);
+            acc = a;
+            if s != 0 {
+                steps.push(s);
+                zoom = (zoom as i32 + s) as usize;
+            }
+        }
+        assert_eq!(steps, vec![-1]);
+        assert_eq!(zoom, 5);
+        // a big pinch in one frame still takes one step
+        assert_eq!(pinch_step(10.0, 2).0, 1);
+        // nothing builds up past the last level
+        assert_eq!(pinch_step(3.0, ZOOMS.len() - 1), (0, 1.0));
+        assert_eq!(pinch_step(0.1, 0), (0, 1.0));
+    }
+
+    #[test]
+    fn closing_a_summary_selects_it_in_place_of_its_hidden_tasks() {
+        let mut p = round_the_clock(&[("Phase", 0), ("A", 1), ("B", 1), ("After", 1)]);
+        p.tasks[1].level = 2;
+        p.tasks[2].level = 2;
+        p.schedule();
+        let mut app = test_app(p);
+        app.sel = vec![1, 2, 3];
+        app.anchor = Some(2);
+        app.toggle_collapsed(0);
+        assert!(app.proj.tasks[0].collapsed);
+        app.sel.sort();
+        assert_eq!(app.sel, vec![0, 3]);
+        assert_eq!(app.anchor, Some(0));
+        // opening it again leaves the selection alone
+        app.toggle_collapsed(0);
+        assert_eq!(app.sel.len(), 2);
+    }
+
+    #[test]
+    fn a_bar_drag_left_over_is_dropped() {
+        let ctx = Context::default();
+        let mut app = test_app_in(&ctx, round_the_clock(&[("A", 2), ("B", 3)]));
+        app.view = View::Gantt;
+        // as after undo removed the task being dragged, or switching views mid-drag
+        app.drag = Some(BarDrag { row: 7, kind: DragKind::Move, origin: pos2(300.0, 100.0), cur: pos2(400.0, 100.0) });
+        frame(&mut app, &ctx, vec2(900.0, 500.0));
+        assert!(app.drag.is_none());
     }
 }
