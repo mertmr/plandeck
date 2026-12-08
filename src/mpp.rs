@@ -21,6 +21,9 @@ const F_TASK_UID: u16 = 86;
 const F_TASK_ID: u16 = 23;
 const F_TASK_NAME: u16 = 14;
 const F_TASK_DURATION: u16 = 29;
+/// The time unit the duration is shown in (elapsed units mean the duration runs through nights
+/// and weekends).
+const F_TASK_DURATION_UNITS: u16 = 181;
 const F_TASK_START: u16 = 35;
 const F_TASK_FINISH: u16 = 36;
 const F_TASK_PERCENT: u16 = 32;
@@ -109,6 +112,17 @@ pub(crate) fn tenths_to_min(tenths: i64) -> i64 {
     (tenths as f64 / 10.0).round() as i64
 }
 
+/// Whether a stored time unit is an elapsed one (elapsed minutes, hours, days, weeks, months).
+pub(crate) fn is_elapsed_unit(u: u16) -> bool {
+    matches!(u & 0x1F, 4 | 6 | 8 | 10 | 12)
+}
+
+/// The working share of elapsed minutes, which run through nights and weekends (as Project XML
+/// files are read).
+fn elapsed_to_working(min: i64, mpw: i64) -> i64 {
+    (min as f64 * mpw as f64 / (7.0 * 1440.0)).round() as i64
+}
+
 /// Minutes as a stored duration (tenths of a minute).
 pub(crate) fn min_to_tenths(min: i64) -> i64 {
     min * 10
@@ -126,8 +140,8 @@ fn date_of(v: u16) -> NaiveDate {
 /// The Microsoft Project version that saved the file (14 = 2010, 15 = 2013, 16 = 2016 and
 /// later), from the root CompObj stream ("Microsoft.Project 16.0" and the like).
 pub(crate) fn application_version(compobj: &[u8]) -> Option<u32> {
-    let n = i32_at(compobj, 28)? as usize;
-    let s = std::str::from_utf8(compobj.get(32..32 + n)?).ok()?;
+    let n = usize::try_from(i32_at(compobj, 28)?).ok()?;
+    let s = std::str::from_utf8(compobj.get(32..32usize.checked_add(n)?)?).ok()?;
     let rest = &s[s.find("Project")? + 7..];
     let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '.');
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
@@ -142,7 +156,16 @@ pub(crate) fn utf16_string(b: &[u8]) -> String {
         }
         v.push(u);
     }
-    String::from_utf16_lossy(&v).trim().to_string()
+    // not trimmed, so names with leading or trailing spaces read back as they were written
+    String::from_utf16_lossy(&v)
+}
+
+/// Most bytes worth copying out of a stream of `len` bytes. The records and values of a sound
+/// file don't overlap, so they never add up to more than the stream; in a damaged file many
+/// entries can point at the same bytes, and those past this are left out rather than copied
+/// over and over.
+pub(crate) fn copy_budget(len: usize) -> usize {
+    len.saturating_mul(2).saturating_add(1 << 20)
 }
 
 pub(crate) fn parse_props(b: &[u8]) -> HashMap<u32, Vec<u8>> {
@@ -220,6 +243,7 @@ fn parse_var(meta: &[u8], data: &[u8]) -> VarData {
     let es = (meta.len() - 24) / n;
     let es = if es >= 12 { 12 } else { 8 };
     vd.wide = es == 12;
+    let mut budget = copy_budget(data.len());
     for k in 0..n {
         let e = 24 + k * es;
         if e + es > meta.len() {
@@ -232,9 +256,10 @@ fn parse_var(meta: &[u8], data: &[u8]) -> VarData {
             ((raw & 0x00FF_FFFF) as i32, u32_at(meta, e + 4).unwrap() as usize, (raw >> 24) as u16)
         };
         let Some(size) = i32_at(data, off) else { continue };
-        if size < 0 || off + 4 + size as usize > data.len() {
+        if size < 0 || off.saturating_add(4 + size as usize) > data.len() || size as usize > budget {
             continue;
         }
+        budget -= size as usize;
         vd.map.entry(uid).or_default().insert(typ, data[off + 4..off + 4 + size as usize].to_vec());
     }
     vd
@@ -257,32 +282,32 @@ pub(crate) fn fixed_items(meta: &[u8], data: &[u8]) -> Vec<(Vec<u8>, (usize, usi
     sorted.sort();
     sorted.dedup();
     let mut out = vec![];
+    let mut budget = copy_budget(data.len());
     for (k, &o) in offs.iter().enumerate() {
         if o >= data.len() {
             continue;
         }
-        let next = sorted.iter().copied().find(|&x| x > o).unwrap_or(data.len()).min(data.len());
+        let next = next_offset(&sorted, o, data.len());
+        // many items at one offset in a damaged file would have the same bytes copied for each
+        if next - o > budget {
+            continue;
+        }
+        budget -= next - o;
         let item = meta.get(16 + k * isz..16 + (k + 1) * isz).unwrap_or(&[]).to_vec();
         out.push((item, (o, next)));
     }
     out
 }
 
+/// Where the record at `o` ends: at the next record's offset in `sorted` (sorted, no repeats),
+/// or at the end of the data.
+pub(crate) fn next_offset(sorted: &[usize], o: usize, len: usize) -> usize {
+    sorted.get(sorted.partition_point(|&x| x <= o)).copied().unwrap_or(len).min(len)
+}
+
 /// Byte ranges of the FixedData records described by FixedMeta.
 pub(crate) fn fixed_ranges(meta: &[u8], data: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = vec![];
-    let Some((_, offs)) = fixed_layout(meta, data) else { return out };
-    let mut sorted = offs.clone();
-    sorted.sort();
-    sorted.dedup();
-    for &o in &offs {
-        if o >= data.len() {
-            continue;
-        }
-        let next = sorted.iter().copied().find(|&x| x > o).unwrap_or(data.len()).min(data.len());
-        out.push((o, next));
-    }
-    out
+    fixed_items(meta, data).into_iter().map(|(_, r)| r).collect()
 }
 
 /// FixedMeta item size and the data offset of each item.
@@ -330,6 +355,22 @@ pub(crate) fn fixed_layout(meta: &[u8], data: &[u8]) -> Option<(usize, Vec<usize
         best = found.map(|(_, isz, offs)| (isz, offs));
     }
     best
+}
+
+/// The second meta block (Fixed2Meta) has an item for each FixedMeta item, in the same order:
+/// its items by the FixedData offset of their record.
+fn meta2_by_offset(meta: &[u8], data: &[u8], m2: &[u8]) -> HashMap<usize, Vec<u8>> {
+    let mut out = HashMap::new();
+    if let Some((_, offs)) = fixed_layout(meta, data) {
+        let n = offs.len();
+        if m2.len() > 16 && n > 0 && (m2.len() - 16) % n == 0 {
+            let isz2 = (m2.len() - 16) / n;
+            for (k, &o) in offs.iter().enumerate() {
+                out.entry(o).or_insert_with(|| m2[16 + k * isz2..16 + (k + 1) * isz2].to_vec());
+            }
+        }
+    }
+    out
 }
 
 struct Ole {
@@ -397,6 +438,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         .unwrap_or_default();
 
     let mpd = minutes_per_day(&props);
+    let mpw = props.get(&PROP_MINUTES_PER_WEEK).and_then(|b| i32_at(b, 0)).map(|m| m as i64).filter(|m| (60..=10080).contains(m)).unwrap_or(mpd * 5);
     let is_old = dir.trim() == "19";
     let fixed_off = |id: u16, d9: usize, d14: usize| -> usize {
         match task_fm.fixed.get(&id) {
@@ -427,23 +469,10 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     let name_key = pick_text_key(&tvar, name_key);
     let tmeta_raw = ole.read(&p("TBkndTask/FixedMeta")).unwrap_or_default();
     let tdata_raw = ole.read(&p("TBkndTask/FixedData")).unwrap_or_default();
-    let tfixed: Vec<(Vec<u8>, Vec<u8>, usize)> = fixed_items(&tmeta_raw, &tdata_raw).into_iter().map(|(m, (a, b))| (m, tdata_raw[a..b].to_vec(), a)).collect();
+    let tfixed: Vec<(Vec<u8>, &[u8], usize)> = fixed_items(&tmeta_raw, &tdata_raw).into_iter().map(|(m, (a, b))| (m, &tdata_raw[a..b], a)).collect();
     // The second meta block (Fixed2Meta) has an item for each FixedMeta item, in the same order;
     // it holds whether a task is manually scheduled.
-    let tmeta2: HashMap<usize, Vec<u8>> = {
-        let m2 = ole.read(&p("TBkndTask/Fixed2Meta")).unwrap_or_default();
-        let mut out = HashMap::new();
-        if let Some((_, offs)) = fixed_layout(&tmeta_raw, &tdata_raw) {
-            let n = offs.len();
-            if m2.len() > 16 && n > 0 && (m2.len() - 16) % n == 0 {
-                let isz2 = (m2.len() - 16) / n;
-                for (k, &o) in offs.iter().enumerate() {
-                    out.entry(o).or_insert_with(|| m2[16 + k * isz2..16 + (k + 1) * isz2].to_vec());
-                }
-            }
-        }
-        out
-    };
+    let tmeta2 = meta2_by_offset(&tmeta_raw, &tdata_raw, &ole.read(&p("TBkndTask/Fixed2Meta")).unwrap_or_default());
     let manual_bit: Option<(usize, u8)> = match app {
         14 => Some((8, 0x08)),
         15.. => Some((8, 0x80)),
@@ -514,10 +543,11 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
                 finish = ts(rec, F_TASK_EARLY_FINISH).or(finish);
             }
         }
-        if start.is_none() && name.is_empty() {
+        if start.is_none() && name.trim().is_empty() {
             continue; // blank ("null") row
         }
         let dur_tenths = i32_at(rec, off_dur).unwrap_or(0).max(0) as i64;
+        let dur = if tu16(rec, F_TASK_DURATION_UNITS).is_some_and(is_elapsed_unit) { elapsed_to_working(tenths_to_min(dur_tenths), mpw) } else { tenths_to_min(dur_tenths) };
         let level = u16_at(rec, off_outline).unwrap_or(1) as u32;
         let pct = u16_at(rec, off_pct).unwrap_or(0).min(100) as u8;
         let id = i32_at(rec, off_id).unwrap_or(uid);
@@ -533,7 +563,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
                 name,
                 start,
                 finish,
-                dur: tenths_to_min(dur_tenths),
+                dur,
                 pct,
                 level: level.clamp(1, 60),
                 constraint: (ctype, ts(rec, F_TASK_CONSTRAINT_DATE)),
@@ -573,11 +603,11 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     };
     proj.source = version.into();
     proj.minutes_per_day = mpd;
-    proj.minutes_per_week = props.get(&PROP_MINUTES_PER_WEEK).and_then(|b| i32_at(b, 0)).map(|m| m as i64).filter(|m| (60..=10080).contains(m)).unwrap_or(mpd * 5);
+    proj.minutes_per_week = mpw;
     proj.days_per_month = props.get(&PROP_DAYS_PER_MONTH).and_then(|b| u16_at(b, 0)).map(|d| d as i64).filter(|d| (1..=31).contains(d)).unwrap_or(20);
     let (calendars, cal_owner) = read_calendars(&mut ole, &dir, &props, app);
     if !calendars.is_empty() {
-        let wanted = props.get(&PROP_CALENDAR_NAME).map(|b| utf16_string(b)).filter(|s| !s.is_empty());
+        let wanted = props.get(&PROP_CALENDAR_NAME).map(|b| utf16_string(b).trim().to_string()).filter(|s| !s.is_empty());
         let bases: Vec<&WorkCalendar> = calendars.iter().filter(|c| c.is_base()).collect();
         let pick = wanted
             .and_then(|w| bases.iter().find(|c| c.name.eq_ignore_ascii_case(&w)))
@@ -591,14 +621,14 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     }
     let cal_uids: HashSet<u32> = proj.calendars.iter().map(|c| c.uid).collect();
     let mut file_starts: HashMap<u32, NaiveDateTime> = HashMap::new();
-    if let Some(c) = props.get(&PROP_CURRENCY_SYMBOL).map(|b| utf16_string(b)).filter(|c| !c.is_empty() && c.chars().count() <= 5) {
+    if let Some(c) = props.get(&PROP_CURRENCY_SYMBOL).map(|b| utf16_string(b).trim().to_string()).filter(|c| !c.is_empty() && c.chars().count() <= 5) {
         proj.currency = c;
     }
     proj.status_date = props.get(&PROP_STATUS_DATE).and_then(|b| timestamp_at(b, 0)).map(|d| d.date());
     // read so that saving the file again (which writes it) keeps it
     proj.manager = props.get(&PROP_MANAGER).map(|b| utf16_string(b)).unwrap_or_default();
     for r in &list {
-        let mut t = Task::new(r.uid, if r.name.is_empty() { "(unnamed task)" } else { &r.name }, r.dur);
+        let mut t = Task::new(r.uid, if r.name.trim().is_empty() { "(unnamed task)" } else { &r.name }, r.dur);
         t.level = r.level;
         t.percent = r.pct;
         if let Some(s) = r.start {
@@ -699,10 +729,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     }
 
     // --- links ---
-    let cons = parse_fixed(
-        &ole.read(&p("TBkndCons/FixedMeta")).unwrap_or_default(),
-        &ole.read(&p("TBkndCons/FixedData")).unwrap_or_default(),
-    );
+    let cons = parse_fixed(&ole.read(&p("TBkndCons/FixedMeta")).unwrap_or_default(), &ole.read(&p("TBkndCons/FixedData")).unwrap_or_default());
     // Two record layouts exist: older files keep the lag units at 14 and the lag at 16,
     // files from newer versions keep the lag at 14 and the units at 18. Decide per file.
     let is_unit = |u: u16| (3..=12).contains(&u) || u == 19 || u == 20;
@@ -717,7 +744,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
             new_votes += 1;
         }
     }
-    let lag_at = if new_votes > old_votes { 14 } else { 16 };
+    let (lag_at, units_at) = if new_votes > old_votes { (14, 18) } else { (16, 14) };
     let mut seen_links = HashSet::new();
     for rec in &cons {
         if rec.len() < 20 {
@@ -726,7 +753,8 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         let pred = i32_at(rec, 4).unwrap_or(-1);
         let succ = i32_at(rec, 8).unwrap_or(-1);
         let kind = u16_at(rec, 12).unwrap_or(1);
-        let lag = tenths_to_min(i32_at(rec, lag_at).unwrap_or(0) as i64);
+        let raw = i32_at(rec, lag_at).unwrap_or(0) as i64;
+        let units = u16_at(rec, units_at).unwrap_or(0) & 0x1F;
         if pred < 1 || succ < 1 || kind > 3 || pred == succ {
             continue;
         }
@@ -734,6 +762,12 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         if !task_uids.contains_key(&pred) || !task_uids.contains_key(&succ) || !seen_links.insert((pred, succ)) {
             continue;
         }
+        let lag = match units {
+            // a % lag (in tenths of a percent, as in Project XML) is a share of the predecessor's duration
+            19 | 20 => (proj.tasks[task_uids[&pred]].duration as f64 * raw as f64 / 1000.0).round() as i64,
+            u if is_elapsed_unit(u) => elapsed_to_working(tenths_to_min(raw), mpw),
+            _ => tenths_to_min(raw),
+        };
         if let Some(&i) = task_uids.get(&succ) {
             proj.tasks[i].preds.push(Link { pred, kind: LinkType::from_ms(kind as i64), lag });
         }
@@ -756,20 +790,23 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     let rname_key = rkey(F_RES_NAME, 1);
     let rinit_key = rkey(F_RES_INITIALS, 2);
     let rgroup_key = rkey(F_RES_GROUP, 3);
-    let rfixed = parse_fixed_with_meta(
-        &ole.read(&p("TBkndRsc/FixedMeta")).unwrap_or_default(),
-        &ole.read(&p("TBkndRsc/FixedData")).unwrap_or_default(),
-    );
+    let rmeta_raw = ole.read(&p("TBkndRsc/FixedMeta")).unwrap_or_default();
+    let rdata_raw = ole.read(&p("TBkndRsc/FixedData")).unwrap_or_default();
+    // the second meta block holds whether a resource that isn't a work resource is a cost resource
+    let rmeta2 = meta2_by_offset(&rmeta_raw, &rdata_raw, &ole.read(&p("TBkndRsc/Fixed2Meta")).unwrap_or_default());
     let rf = |id: u16| match res_fm.fixed.get(&id) {
         Some((0, o)) => Some(*o),
         _ => None,
     };
     // The unique ID comes first up to Project 2010; from 2013 the ID comes first.
     let off_res_uid = rf(F_RES_UID).unwrap_or(if app >= 15 { 4 } else { 0 });
-    let mut res_recs: BTreeMap<i32, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
-    for (meta, rec) in &rfixed {
+    // meta item, record and byte 8 of the second meta item
+    type ResRec<'a> = (Vec<u8>, &'a [u8], Option<u8>);
+    let mut res_recs: BTreeMap<i32, ResRec> = BTreeMap::new();
+    for (meta, (a, b)) in fixed_items(&rmeta_raw, &rdata_raw) {
+        let rec = &rdata_raw[a..b];
         if let Some(u) = i32_at(rec, off_res_uid).filter(|u| *u > 0) {
-            res_recs.entry(u).or_insert_with(|| (meta.clone(), rec.clone()));
+            res_recs.entry(u).or_insert((meta, rec, rmeta2.get(&a).and_then(|m| m.get(8)).copied()));
         }
     }
     let mut res_uids_in_fixed: Vec<i32> = res_recs.keys().copied().collect();
@@ -781,7 +818,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
     for uid in res_uids_in_fixed {
         let Some(m) = rvar.map.get(&uid) else { continue };
         let name = m.get(&rname_key).map(|b| utf16_string(b)).unwrap_or_default();
-        if name.is_empty() {
+        if name.trim().is_empty() {
             continue;
         }
         let mut r = Resource::new(uid as u32, &name);
@@ -795,7 +832,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
                 r.group = g;
             }
         }
-        if let Some((meta, rec)) = res_recs.get(&uid) {
+        if let Some((meta, rec, meta2)) = res_recs.get(&uid) {
             let f = |id: u16| rf(id).and_then(|o| f64_at(rec, o)).filter(|v| v.is_finite() && *v >= 0.0);
             if let Some(v) = f(F_RES_RATE) {
                 r.rate = v;
@@ -806,10 +843,12 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
             if let Some(v) = f(F_RES_COST_PER_USE) {
                 r.cost_per_use = v / 100.0;
             }
-            // Work or material: a flag bit whose place moved in Project 2013.
+            // Work or not: a flag bit whose place moved in Project 2013. One that isn't is a cost
+            // resource (from Project 2007) when a bit of its second meta item says so, or else
+            // a material resource.
             let work_bit = if app >= 15 { meta.get(12).map(|b| b & 0x10 != 0) } else { meta.get(9).map(|b| b & 0x02 != 0) };
             if work_bit == Some(false) {
-                r.kind = ResKind::Material;
+                r.kind = if !is_old && meta2.is_some_and(|b| b & 0x10 != 0) { ResKind::Cost } else { ResKind::Material };
             }
         }
         r.calendar = cal_owner.get(&(uid as u32)).copied().filter(|c| cal_uids.contains(c));
@@ -918,11 +957,16 @@ pub fn rtf_to_text(b: &[u8]) -> String {
     let mut depth = 0i32;
     let mut skip_depth: Option<i32> = None;
     let mut skip_chars = 0usize;
+    // how many characters stand in for a \u character (\ucN), by group
+    let mut uc: Vec<usize> = vec![1];
+    // the first half of a character outside the Basic Multilingual Plane (a surrogate pair)
+    let mut high: Option<u32> = None;
     while i < c.len() {
         let ch = c[i];
         match ch {
             '{' => {
                 depth += 1;
+                uc.push(uc.last().copied().unwrap_or(1));
                 i += 1;
                 // destinations that hold no visible text
                 let rest: String = c[i..c.len().min(i + 12)].iter().collect();
@@ -935,6 +979,9 @@ pub fn rtf_to_text(b: &[u8]) -> String {
                     skip_depth = None;
                 }
                 depth -= 1;
+                if uc.len() > 1 {
+                    uc.pop();
+                }
                 i += 1;
             }
             '\\' => {
@@ -978,6 +1025,17 @@ pub fn rtf_to_text(b: &[u8]) -> String {
                 if i < c.len() && c[i] == ' ' {
                     i += 1;
                 }
+                if word == "bin" {
+                    // binary data, which may hold anything, braces too
+                    i = i.saturating_add(num.unwrap_or(0).max(0) as usize).min(c.len());
+                    continue;
+                }
+                if word == "uc" {
+                    if let (Some(n), Some(last)) = (num, uc.last_mut()) {
+                        *last = n.clamp(0, 16) as usize;
+                    }
+                    continue;
+                }
                 if skip_depth.is_some() {
                     continue;
                 }
@@ -986,11 +1044,13 @@ pub fn rtf_to_text(b: &[u8]) -> String {
                     "tab" => out.push('\t'),
                     "u" => {
                         if let Some(v) = num {
-                            let v = if v < 0 { v + 65536 } else { v };
-                            if let Some(ch) = char::from_u32(v as u32) {
-                                out.push(ch);
+                            let v = if v < 0 { v + 65536 } else { v } as u32;
+                            match (high.take(), v) {
+                                (_, 0xD800..=0xDBFF) => high = Some(v),
+                                (Some(h), 0xDC00..=0xDFFF) => out.extend(char::from_u32(0x10000 + ((h - 0xD800) << 10) + (v - 0xDC00))),
+                                _ => out.extend(char::from_u32(v)),
                             }
-                            skip_chars = 1;
+                            skip_chars = uc.last().copied().unwrap_or(1);
                         }
                     }
                     _ => {}
@@ -1020,6 +1080,7 @@ fn parse_custom_aliases(d: &[u8]) -> Vec<(u16, String)> {
     let mut out = vec![];
     let base = 4;
     let Some(count) = u32_at(d, 8) else { return out };
+    let ends = text_ends(d, d.len());
     for k in 0..(count as usize).min(500) {
         let e = 12 + k * 8;
         let (Some(ft), Some(off)) = (u32_at(d, e), u32_at(d, e + 4)) else { break };
@@ -1030,14 +1091,27 @@ fn parse_custom_aliases(d: &[u8]) -> Vec<(u16, String)> {
         if start >= d.len() {
             continue;
         }
-        let mut end = start;
-        while end + 1 < d.len() && !(d[end] == 0 && d[end + 1] == 0) {
-            end += 2;
+        let end = ends.get(start).map_or(start, |&e| e as usize);
+        // (a text too long to be a name isn't decoded)
+        if end - start > 4 * MAX_FIELD_NAME_CHARS {
+            continue;
         }
         let name = utf16_string(&d[start..end]);
         if !name.trim().is_empty() && name.chars().count() <= MAX_FIELD_NAME_CHARS {
             out.push(((ft & 0xFFFF) as u16, name));
         }
+    }
+    out
+}
+
+/// Where a zero-terminated UTF-16 text starting at each offset of `d` ends (in the first `end`
+/// bytes): at the first two zero bytes an even number of bytes on, or at the end. Worked out for
+/// every offset at once, so that a list of many texts is read in linear time.
+pub(crate) fn text_ends(d: &[u8], end: usize) -> Vec<u32> {
+    let end = end.min(d.len());
+    let mut out = vec![0u32; end + 2];
+    for i in (0..end + 2).rev() {
+        out[i] = if i + 1 >= end || (d[i] == 0 && d[i + 1] == 0) { i as u32 } else { out[i + 2] };
     }
     out
 }
@@ -1145,8 +1219,9 @@ fn exceptions_12(d: &[u8]) -> Vec<CalException> {
         let occurrences = u16_at(d, off + 4).unwrap_or(0) as i64;
         let n_periods = u16_at(d, off + 14).unwrap_or(0) as usize;
         let periods = exception_periods(d, n_periods, off + 20, off + 32);
-        let name = d.get(off + 92..off + 92 + name_len as usize).map(utf16_string).unwrap_or_default();
-        off += 92 + (name_len as usize).div_ceil(4) * 4;
+        // the length comes from the file and can be anything (sums are checked for 32-bit builds)
+        let name = (off + 92).checked_add(name_len as usize).and_then(|e| d.get(off + 92..e)).map(utf16_string).unwrap_or_default();
+        off = (name_len as usize).checked_next_multiple_of(4).and_then(|n| (off + 92).checked_add(n)).unwrap_or(usize::MAX).min(d.len());
         if a < 100 || b < a || b == 0xFFFF {
             continue;
         }
@@ -1201,11 +1276,12 @@ fn read_calendars(ole: &mut Ole, dir: &str, props: &HashMap<u32, Vec<u8>>, app: 
         }
     }
     let mut cals: Vec<WorkCalendar> = vec![];
+    let mut seen = HashSet::new();
     let mut owner = HashMap::new();
     for rec in &recs {
         let (Some(a), Some(b), Some(c)) = (i32_at(rec, 0), i32_at(rec, 4), i32_at(rec, 8)) else { continue };
         let (uid, base, res) = if app >= 15 { (c, a, b) } else { (a, b, c) };
-        if uid <= 0 || cals.iter().any(|x| x.uid == uid as u32) {
+        if uid <= 0 || !seen.insert(uid) {
             continue;
         }
         let m = var.map.get(&uid);
@@ -1250,7 +1326,7 @@ fn read_calendars(ole: &mut Ole, dir: &str, props: &HashMap<u32, Vec<u8>>, app: 
 
 /// If the expected key holds no text, pick the key that most tasks have text for.
 fn pick_text_key(vd: &VarData, preferred: u16) -> u16 {
-    let has = vd.map.values().filter(|m| m.get(&preferred).map(|b| !utf16_string(b).is_empty()).unwrap_or(false)).count();
+    let has = vd.map.values().filter(|m| m.get(&preferred).map(|b| !utf16_string(b).trim().is_empty()).unwrap_or(false)).count();
     if has > 0 {
         return preferred;
     }
@@ -1258,10 +1334,206 @@ fn pick_text_key(vd: &VarData, preferred: u16) -> u16 {
     for m in vd.map.values() {
         for (k, b) in m {
             let s = utf16_string(b);
-            if !s.is_empty() && s.chars().all(|c| !c.is_control()) && s.len() < 400 {
+            if !s.trim().is_empty() && s.chars().all(|c| !c.is_control()) && s.len() < 400 {
                 *counts.entry(*k).or_default() += 1;
             }
         }
     }
     counts.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k).unwrap_or(preferred)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    /// A file with one of its streams (under the project storage) changed by `f`.
+    fn patch(bytes: Vec<u8>, stream: &str, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        let dir = cf.read_root_storage().find(|e| e.is_storage() && e.name().trim() == "114").unwrap().name().to_string();
+        let path = format!("/{dir}/{stream}");
+        let mut v = vec![];
+        cf.open_stream(&path).unwrap().read_to_end(&mut v).unwrap();
+        f(&mut v);
+        cf.create_stream(&path).unwrap().write_all(&v).unwrap();
+        cf.flush().unwrap();
+        cf.into_inner().into_inner()
+    }
+
+    fn stream(bytes: &[u8], stream: &str) -> Vec<u8> {
+        let mut ole = Ole { file: cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap() };
+        ole.read(&format!("/   114/{stream}")).unwrap()
+    }
+
+    /// Two tasks, the second linked to the first.
+    fn plan() -> Project {
+        let mut p = Project::new_blank(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let a = Task::new(1, "First", p.minutes_per_day * 2);
+        let mut b = Task::new(2, "Second", p.minutes_per_day);
+        b.preds.push(Link { pred: 1, kind: LinkType::FS, lag: 0 });
+        p.tasks = vec![a, b];
+        p.next_uid = 3;
+        p.schedule();
+        p
+    }
+
+    fn fixed_meta(count: usize, isz: usize, off: impl Fn(usize) -> u32) -> Vec<u8> {
+        let mut m = 0xFADFADBAu32.to_le_bytes().to_vec();
+        m.extend([0; 4]);
+        m.extend((count as u32).to_le_bytes());
+        m.extend([0; 4]);
+        for k in 0..count {
+            let mut item = vec![0u8; isz];
+            item[4..8].copy_from_slice(&off(k).to_le_bytes());
+            m.extend(item);
+        }
+        m
+    }
+
+    #[test]
+    fn many_var_entries_on_one_value_are_not_copied_over_and_over() {
+        let mut data = (1u32 << 20).to_le_bytes().to_vec();
+        data.resize(4 + (1 << 20), 7);
+        let n = 2000i32;
+        let mut meta = 0xFADFADBAu32.to_le_bytes().to_vec();
+        meta.extend([0; 4]);
+        meta.extend((n as u32).to_le_bytes());
+        meta.extend([0; 12]);
+        for k in 0..n {
+            meta.extend(k.to_le_bytes());
+            meta.extend(0u32.to_le_bytes());
+            meta.extend(14u32.to_le_bytes());
+        }
+        let vd = parse_var(&meta, &data);
+        let total: usize = vd.map.values().flat_map(|m| m.values()).map(|v| v.len()).sum();
+        assert!(total <= copy_budget(data.len()), "{total} bytes copied");
+        assert!(vd.map.contains_key(&0));
+    }
+
+    #[test]
+    fn many_fixed_items_on_one_record_are_not_copied_over_and_over() {
+        let data = vec![1u8; 1 << 20];
+        let meta = fixed_meta(200_000, 16, |_| 0);
+        let ranges = fixed_items(&meta, &data);
+        let total: usize = ranges.iter().map(|(_, (a, b))| b - a).sum();
+        assert!(total <= copy_budget(data.len()), "{total} bytes");
+        assert!(!ranges.is_empty());
+        let copied: usize = parse_fixed(&meta, &data).iter().map(|r| r.len()).sum();
+        assert!(copied <= copy_budget(data.len()));
+        // records at distinct offsets end where the next one starts
+        let meta = fixed_meta(4, 16, |k| [0, 10, 10, 30][k]);
+        assert_eq!(fixed_ranges(&meta, &[0; 40]), [(0, 10), (10, 30), (10, 30), (30, 40)]);
+    }
+
+    #[test]
+    fn notes_with_characters_beyond_the_basic_plane_read_back() {
+        let note = "Done 😀 and 𝄞 ok";
+        assert_eq!(rtf_to_text(&crate::mppwrite::text_to_rtf(note)), note);
+        // \ucN: N stand-in characters (none here); \bin data is skipped, braces and all
+        assert_eq!(rtf_to_text(b"{\\rtf1\\uc0 A\\u55357\\u56832 B}"), "A😀B");
+        assert_eq!(rtf_to_text(b"{\\rtf1\\uc2 A\\u233xyB}"), "AéB");
+        assert_eq!(rtf_to_text(b"{\\rtf1 A{\\*\\blip\\bin4 }{\\x}B}"), "AB");
+        assert_eq!(rtf_to_text(b"{\\rtf1 A\\bin3 {{{B}"), "AB");
+    }
+
+    #[test]
+    fn lengths_from_the_file_dont_overflow() {
+        let mut compobj = vec![0u8; 40];
+        compobj[28..32].copy_from_slice(&(-8i32).to_le_bytes());
+        assert_eq!(application_version(&compobj), None);
+        compobj[28..32].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(application_version(&compobj), None);
+        // a calendar exception whose name length is as large as can be
+        let mut d = vec![0u8; 424 + 92];
+        d[420..422].copy_from_slice(&3u16.to_le_bytes());
+        d[424..426].copy_from_slice(&200u16.to_le_bytes());
+        d[426..428].copy_from_slice(&200u16.to_le_bytes());
+        d[428..430].copy_from_slice(&1u16.to_le_bytes());
+        d[424 + 88..424 + 92].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(exceptions_12(&d).len(), 1);
+    }
+
+    #[test]
+    fn text_ends_match_a_scan() {
+        let d: Vec<u8> = [65, 0, 0, 0, 66, 0, 67, 0, 0, 0, 0, 68, 0].to_vec();
+        let ends = text_ends(&d, d.len());
+        for (start, &end) in ends.iter().enumerate() {
+            let mut stop = start;
+            while stop + 1 < d.len() && !(d[stop] == 0 && d[stop + 1] == 0) {
+                stop += 2;
+            }
+            assert_eq!(end as usize, stop, "{start}");
+        }
+    }
+
+    #[test]
+    fn many_custom_field_names_are_read_in_linear_time() {
+        // 100,000 entries all pointing at one long text without an end
+        let n = 100_000usize;
+        let mut d = vec![0u8; 12];
+        d[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+        let text_at = 12 + n * 8;
+        for _ in 0..n {
+            d.extend(0x0B40_0000u32.to_le_bytes());
+            d.extend(((text_at - 4) as u32).to_le_bytes());
+        }
+        d.extend(std::iter::repeat_n([65u8, 0], 200_000).flatten());
+        let t = std::time::Instant::now();
+        let _ = parse_custom_aliases(&d);
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn names_keep_leading_and_trailing_spaces() {
+        let mut p = plan();
+        p.tasks[0].name = "  Indented ".into();
+        let built = crate::mppbuild::build_mpp(crate::mppbuild::Template::Seed, &p).unwrap();
+        assert_eq!(read_mpp_bytes(built, "x").unwrap().tasks[0].name, "  Indented ");
+    }
+
+    /// An elapsed duration ("2 edays") is stored in tenths of an elapsed minute; the plan holds its
+    /// working share, as when it's read from Project XML. Saving it again (in place or rebuilt)
+    /// writes working time with the plain unit.
+    #[test]
+    fn elapsed_durations_and_lags_are_read_as_their_working_share() {
+        let p = plan();
+        let built = crate::mppbuild::build_mpp(crate::mppbuild::Template::Seed, &p).unwrap();
+        let props = parse_props(&stream(&built, "Props"));
+        let fm = FIELD_MAP_TASK.iter().find_map(|k| props.get(k)).map(|b| parse_field_map(b, 0x0B40)).unwrap();
+        let at = |id: u16| fm.fixed[&id].1;
+        let meta = stream(&built, "TBkndTask/FixedMeta");
+        let file = patch(built.clone(), "TBkndTask/FixedData", |data| {
+            let ranges = fixed_ranges(&meta, data);
+            let (a, _) = ranges.into_iter().find(|(a, _)| i32_at(data, a + at(F_TASK_UID)) == Some(1)).unwrap();
+            data[a + at(F_TASK_DURATION)..][..4].copy_from_slice(&(2 * 1440 * 10i32).to_le_bytes());
+            data[a + at(F_TASK_DURATION_UNITS)..][..2].copy_from_slice(&8u16.to_le_bytes());
+        });
+        let cmeta = stream(&file, "TBkndCons/FixedMeta");
+        // the template keeps lag units at 14 and the lag at 16
+        let with_lag = |units: u16, lag: i32| {
+            patch(file.clone(), "TBkndCons/FixedData", |data| {
+                let (a, _) = fixed_ranges(&cmeta, data)[0];
+                data[a + 14..a + 16].copy_from_slice(&units.to_le_bytes());
+                data[a + 16..a + 20].copy_from_slice(&lag.to_le_bytes());
+            })
+        };
+        let mpw = p.minutes_per_week;
+        let q = read_mpp_bytes(with_lag(8, 1440 * 10), "x").unwrap();
+        assert_eq!(q.tasks[0].duration, (2.0 * 1440.0 * mpw as f64 / 10080.0).round() as i64);
+        assert_eq!(q.tasks[1].preds[0].lag, (1440.0 * mpw as f64 / 10080.0).round() as i64);
+        // a % lag (tenths of a percent) is a share of the predecessor's duration
+        let r = read_mpp_bytes(with_lag(19, 500), "x").unwrap();
+        assert_eq!(r.tasks[1].preds[0].lag, (q.tasks[0].duration as f64 / 2.0).round() as i64);
+
+        // rebuilt from the file
+        let src = with_lag(8, 1440 * 10);
+        let rebuilt = crate::mppbuild::build_mpp(crate::mppbuild::Template::Original(&src, &q), &q).unwrap();
+        assert_eq!(read_mpp_bytes(rebuilt, "x").unwrap().tasks[0].duration, q.tasks[0].duration);
+        // changed in place
+        let mut e = q.clone();
+        e.tasks[0].duration += 60;
+        e.schedule();
+        let (saved, _, _) = crate::mppwrite::write_mpp_bytes(src, &q, &e).unwrap();
+        assert_eq!(read_mpp_bytes(saved, "x").unwrap().tasks[0].duration, e.tasks[0].duration);
+    }
 }
