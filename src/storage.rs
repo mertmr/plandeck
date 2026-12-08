@@ -12,16 +12,66 @@ use std::path::Path;
 pub use imp::*;
 
 /// Write a file in one step: on the desktop the bytes go to a temporary file next to `path`
-/// that then replaces it, so a failed save never leaves half a file behind.
+/// that then replaces it, so a failed save (or a crash) never leaves half a file behind. A
+/// symbolic link stays a link and the file it points to is replaced; the file keeps its
+/// permissions.
 pub fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write(path, bytes);
     }
-    let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = path.with_extension(format!("{ext}.saving"));
-    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+    // through a symbolic link to the file it points to (which may not exist yet)
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)
+            .or_else(|_| std::fs::read_link(path).map(|t| path.parent().unwrap_or(Path::new("")).join(t)))?,
+        _ => path.to_path_buf(),
+    };
+    let ext = target.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = target.with_extension(format!("{ext}.saving"));
+    let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    fn write_synced(tmp: &Path, bytes: &[u8], perms: Option<std::fs::Permissions>) -> io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(tmp)?;
+        f.write_all(bytes)?;
+        if let Some(p) = perms {
+            f.set_permissions(p)?;
+        }
+        // on the disk before it replaces the file, or a crash could leave an empty file
+        f.sync_all()
+    }
+    write_synced(&tmp, bytes, perms).and_then(|_| std::fs::rename(&tmp, &target)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })
+    })?;
+    // and the rename itself (the file is saved either way)
+    #[cfg(unix)]
+    if let Some(dir) = target.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_link_stays_a_link_and_the_file_keeps_its_permissions() {
+        let dir = std::env::temp_dir().join(format!("plandeck_storage_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("plan.xml"), dir.join("link.xml"));
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write_replacing(&link, b"new").unwrap();
+        let kept = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+        let (text, mode) = (std::fs::read(&file).unwrap(), std::fs::metadata(&file).unwrap().permissions().mode() & 0o777);
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(kept);
+        assert_eq!((text.as_slice(), mode), (&b"new"[..], 0o640));
+        assert_eq!(leftovers, 2, "no temporary file is left");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
