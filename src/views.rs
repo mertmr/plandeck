@@ -335,7 +335,7 @@ impl PlanApp {
         let idx: HashMap<u32, usize> = tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
         // predecessor leaves (summary predecessors expand to their leaves)
         let parents = self.proj.parents();
-        let mut preds: HashMap<usize, Vec<(usize, LinkType)>> = HashMap::new();
+        let mut preds: Vec<Vec<(usize, LinkType)>> = vec![vec![]; n];
         for &i in &leaves {
             let mut j = Some(i);
             while let Some(k) = j {
@@ -344,23 +344,24 @@ impl PlanApp {
                         if tasks[pi].summary {
                             let end = self.proj.subtree_end(pi);
                             if let Some(last) = (pi + 1..end).rev().find(|&q| !tasks[q].summary) {
-                                preds.entry(i).or_default().push((last, l.kind));
+                                preds[i].push((last, l.kind));
                             }
                         } else {
-                            preds.entry(i).or_default().push((pi, l.kind));
+                            preds[i].push((pi, l.kind));
                         }
                     }
                 }
                 j = parents[k];
             }
         }
-        let mut depth: HashMap<usize, usize> = leaves.iter().map(|&i| (i, 0)).collect();
+        // (predecessors are always leaves, so these are only read for leaves)
+        let mut depth: Vec<usize> = vec![0; n];
         for _ in 0..leaves.len().min(300) {
             let mut changed = false;
             for &i in &leaves {
-                let d = preds.get(&i).map(|v| v.iter().map(|(p, _)| depth.get(p).copied().unwrap_or(0) + 1).max().unwrap_or(0)).unwrap_or(0);
-                if depth[&i] != d {
-                    depth.insert(i, d);
+                let d = preds[i].iter().map(|&(p, _)| depth[p] + 1).max().unwrap_or(0);
+                if depth[i] != d {
+                    depth[i] = d;
                     changed = true;
                 }
             }
@@ -370,11 +371,11 @@ impl PlanApp {
         }
         let (bw, bh, gx, gy) = (236.0, 96.0, 56.0, 22.0);
         let mut slot: HashMap<usize, usize> = HashMap::new();
-        let mut pos: HashMap<usize, Pos2> = HashMap::new();
+        let mut pos: Vec<Pos2> = vec![Pos2::ZERO; n];
         for &i in &leaves {
-            let d = depth[&i];
+            let d = depth[i];
             let s = slot.entry(d).or_insert(0);
-            pos.insert(i, pos2(area.left() + self.net_offset.x + d as f32 * (bw + gx), area.top() + self.net_offset.y + *s as f32 * (bh + gy)));
+            pos[i] = pos2(area.left() + self.net_offset.x + d as f32 * (bw + gx), area.top() + self.net_offset.y + *s as f32 * (bh + gy));
             *s += 1;
         }
 
@@ -391,16 +392,19 @@ impl PlanApp {
         let crit_on = true;
         // arrows
         for &i in &leaves {
-            if let Some(v) = preds.get(&i) {
-                for &(pi, _) in v {
-                    let (Some(a), Some(b)) = (pos.get(&pi), pos.get(&i)) else { continue };
-                    let from = pos2(a.x + bw, a.y + bh / 2.0);
-                    let to = pos2(b.x, b.y + bh / 2.0);
-                    let midx = from.x + gx / 2.0;
-                    let col = if crit_on && tasks[pi].critical && tasks[i].critical { th().danger } else { th().link };
-                    p.add(Shape::line(vec![from, pos2(midx, from.y), pos2(midx, to.y), pos2(to.x - 1.0, to.y)], Stroke::new(1.5, col)));
-                    p.add(Shape::convex_polygon(vec![to, pos2(to.x - 7.0, to.y - 4.0), pos2(to.x - 7.0, to.y + 4.0)], col, Stroke::NONE));
+            for &(pi, _) in &preds[i] {
+                let (a, b) = (pos[pi], pos[i]);
+                let from = pos2(a.x + bw, a.y + bh / 2.0);
+                let to = pos2(b.x, b.y + bh / 2.0);
+                let midx = from.x + gx / 2.0;
+                // only the arrows that cross the view (with the bend, and the arrowhead
+                // reaching 7 back and 4 up and down)
+                if !Rect::from_two_pos(from, to).union(Rect::from_two_pos(pos2(midx, from.y), to)).expand(8.0).intersects(area) {
+                    continue;
                 }
+                let col = if crit_on && tasks[pi].critical && tasks[i].critical { th().danger } else { th().link };
+                p.add(Shape::line(vec![from, pos2(midx, from.y), pos2(midx, to.y), pos2(to.x - 1.0, to.y)], Stroke::new(1.5, col)));
+                p.add(Shape::convex_polygon(vec![to, pos2(to.x - 7.0, to.y - 4.0), pos2(to.x - 7.0, to.y + 4.0)], col, Stroke::NONE));
             }
         }
         let mut clicked = None;
@@ -408,7 +412,7 @@ impl PlanApp {
         let pointer = resp.interact_pointer_pos();
         for &i in &leaves {
             let t = &tasks[i];
-            let o = pos[&i];
+            let o = pos[i];
             let r = Rect::from_min_size(o, vec2(bw, bh));
             if !r.intersects(area) {
                 continue;

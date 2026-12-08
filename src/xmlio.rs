@@ -550,15 +550,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
         t.preds.retain(|l| uids.contains(&l.pred));
     }
     // remove loops defensively
-    for k in 0..proj.tasks.len() {
-        let links = std::mem::take(&mut proj.tasks[k].preds);
-        for l in links {
-            let su = proj.tasks[k].uid;
-            if !proj.creates_direct_cycle(l.pred, su) {
-                proj.tasks[k].preds.push(l);
-            }
-        }
-    }
+    proj.drop_direct_cycles();
     if let Some(rn) = p.child("Resources") {
         for r in rn.all("Resource") {
             let uid = r.int("UID").unwrap_or(0);
@@ -896,6 +888,7 @@ pub fn write_csv(p: &Project) -> String {
     };
     let wbs = p.wbs_numbers();
     let roll = p.rollup_cost_work();
+    let rows = p.rows_by_uid();
     for (i, t) in p.tasks.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -906,7 +899,7 @@ pub fn write_csv(p: &Project) -> String {
             q(&dur(t.duration)),
             t.start.format("%Y-%m-%d %H:%M"),
             t.finish.format("%Y-%m-%d %H:%M"),
-            q(&p.pred_text(t)),
+            q(&p.pred_text_in(t, &rows)),
             q(&p.resource_names(t)),
             t.percent,
             roll[i].0

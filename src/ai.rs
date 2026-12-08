@@ -868,6 +868,7 @@ pub fn describe_plan(p: &Project, sel: &[usize], today: chrono::NaiveDate) -> (S
         let _ = writeln!(s, "Tasks (ID | name, indented by outline level | duration | start -> finish | done | comes after | people | notes and flags):");
     }
     let mut snap = Snapshot::default();
+    let rows = p.rows_by_uid();
     for (i, t) in p.tasks.iter().enumerate() {
         snap.uids.push(t.uid);
         snap.names.push(t.name.clone());
@@ -911,7 +912,7 @@ pub fn describe_plan(p: &Project, sel: &[usize], today: chrono::NaiveDate) -> (S
             ymd(t.start),
             ymd(t.finish),
             t.percent,
-            p.pred_text(t),
+            p.pred_text_in(t, &rows),
             p.resource_names(t),
             flags.join("; ")
         );
