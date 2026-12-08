@@ -404,10 +404,14 @@ Changes ("action" is "add", "update" or "delete"):
 - delete: "id". Deleting a summary task deletes its subtasks too.
 - add: "name" and usually "duration". Place it with "below" (right after that task and its subtasks, at the same outline level) or "under" (as the last subtask of that task); with neither, it goes at the end of the plan. New tasks get the next IDs in order: if the plan's last ID is 12, the first task you add is 13, the next 14, and later changes in the same list can refer to them.
 - duration: like "3d", "2w", "4h", or "0d" for a milestone. Summary tasks take their dates from their subtasks: don't set their duration or start.
-- start: "YYYY-MM-DD", meaning "start no earlier than". Prefer links (comes_after) to fixed dates.
+- start: "YYYY-MM-DD", meaning "start no earlier than". Prefer links (comes_after) to fixed dates. "" removes a fixed date (start no earlier than, must start on, and the like), so the task starts as soon as its links allow.
 - comes_after: the full list of tasks this one waits for, written like the Predecessors column: "3", "3,5" or "4SS+2d" (FS, SS, FF or SF, with an optional lag). "" removes all its links.
 - people: the full list, like "Alex, Sam[50%]". New names become new people. "" unassigns everyone.
-- deadline: "YYYY-MM-DD", or "" to clear it. percent_complete: 0 to 100. notes: replaces the task's notes."#;
+- deadline: "YYYY-MM-DD", or "" to clear it. percent_complete: 0 to 100. notes: replaces the task's notes.
+
+PlanDeck checks every list of changes before the person applies it: it shows when the project (or the task being brought in) would be done, and warns if the changes would give someone two things to do at once, plan unfinished work before today, make another deadline missed or make links go round in a loop. So you don't need to work out exact dates; keep your proposals clear of those.
+
+Get back on track: a message may also include <get_back_on_track>, what PlanDeck's recovery planner found when it tried to bring a date in. It lists the options it checked (dates, odds, what each change is worth) and the changes it held back, each with what it would break. Its date arithmetic is right; don't redo it. What it can't judge is what only names, groups and notes tell: whether a suggested person can really do that work, whether a held-back clash is easy to sort out (two short meetings that could move, say), whether a wait between tasks is real, and overdue tasks whose dates need updating first. Weigh those, say which option you would pick and why, and propose the changes you would make: a planner option as it is, or your own. In changes, adding someone to share a task means people with the new list and a shorter duration; starting a task before the one it waits for finishes means comes_after with a negative lag, like "12FS-3d"."#;
 
 pub const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["reply","changes"],"properties":{
 "reply":{"type":"string","description":"The answer to show the person, in plain text."},
@@ -418,7 +422,7 @@ pub const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"requi
 "under":{"type":"integer","description":"add: put the new task as the last subtask of this task."},
 "name":{"type":"string"},
 "duration":{"type":"string","description":"Like 3d, 2w, 4h; 0d for a milestone."},
-"start":{"type":"string","description":"YYYY-MM-DD: start no earlier than this date."},
+"start":{"type":"string","description":"YYYY-MM-DD: start no earlier than this date; empty removes a fixed date."},
 "deadline":{"type":"string","description":"YYYY-MM-DD, or empty to clear."},
 "percent_complete":{"type":"integer","minimum":0,"maximum":100},
 "comes_after":{"type":"string","description":"Predecessors, like 3,5FS+2d; empty removes all links."},
@@ -982,8 +986,10 @@ pub fn describe_changes(changes: &[Change], snap: &Snapshot) -> Vec<String> {
             if let Some(d) = &c.duration {
                 parts.push(format!("duration {}", d.trim()));
             }
-            if let Some(d) = &c.start {
-                parts.push(format!("starts no earlier than {}", d.trim()));
+            match c.start.as_deref().map(str::trim) {
+                Some("") => parts.push("no fixed start date".into()),
+                Some(x) => parts.push(format!("starts no earlier than {x}")),
+                None => {}
             }
             match c.comes_after.as_deref().map(str::trim) {
                 Some("") => parts.push("no links".into()),
@@ -1195,6 +1201,10 @@ fn set_fields(p: &mut Project, i: usize, c: &Change, label: &str, snap: &Snapsho
     if let Some(d) = &c.start {
         match parse_date(d) {
             _ if summary => problems.push(format!("{label} is a summary task: its dates come from its subtasks")),
+            None if d.trim().is_empty() && p.tasks[i].mode == TaskMode::Manual => {
+                problems.push(format!("{label} is manually scheduled: give it a date instead"))
+            }
+            None if d.trim().is_empty() => p.set_constraint(i, ConstraintType::Asap, None),
             Some(day) => {
                 let dt = p.task_calendar(&p.tasks[i]).day_start(day);
                 p.set_start(i, dt);
@@ -1312,5 +1322,43 @@ mod tests {
         assert_eq!(p.tasks[3].preds[0].pred, p.tasks[2].uid);
         assert_eq!(p.resource_names(&p.tasks[3]), "Sam");
         assert!(p.tasks[1].preds.is_empty(), "the deleted task's link is gone");
+    }
+
+    #[test]
+    fn a_fixed_start_can_be_cleared_and_proposals_are_checked() {
+        use crate::recovery::{judge, Goal};
+        let day = |d: u32| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let p = plan();
+        let (_, snap) = describe_plan(&p, &[], today());
+        let mut pinned = p.clone();
+        apply(&mut pinned, &ch(r#"[{"action":"update","id":2,"start":"2026-12-21"},{"action":"update","id":1,"people":"Sam"}]"#), &[true; 2], &snap);
+        pinned.schedule();
+        assert_eq!(pinned.tasks[1].constraint_kind(), ConstraintType::Snet);
+        // "" lets it start as soon as its links allow
+        let clear = ch(r#"[{"action":"update","id":2,"start":""}]"#);
+        assert_eq!(describe_changes(&clear, &snap)[0], "#2 “Bake cake”: no fixed start date");
+        let mut q = pinned.clone();
+        assert_eq!(apply(&mut q, &clear, &[true], &snap).count, 1);
+        q.schedule();
+        assert_eq!(q.tasks[1].constraint_kind(), ConstraintType::Asap);
+        let goal = Goal::project_by(&pinned, pinned.finish_date().date()).as_of(day(7));
+        let v = judge(&pinned, &q, &goal, false);
+        assert!(v.sooner > 5.0 && v.clash.is_none(), "{v:?}");
+        assert!(v.headline().starts_with("The project would be done Wed 9 Dec 2026, "), "{}", v.headline());
+        // with the date it's needed by
+        let by = Goal::project_by(&pinned, day(10)).as_of(day(7));
+        assert!(judge(&pinned, &q, &by, true).headline().ends_with("sooner (on time)."));
+        assert!(judge(&pinned, &pinned, &by, true).headline().contains("would still be done"));
+        // a new task for Sam while Sam is buying flour, and one planned before today
+        let mut q = pinned.clone();
+        apply(&mut q, &ch(r#"[{"action":"add","name":"Shop","duration":"1d","people":"Sam"}]"#), &[true], &snap);
+        q.schedule();
+        let v = judge(&pinned, &q, &goal, false);
+        assert_eq!(v.warning().as_deref(), Some("But they would give Sam two things to do at once (\"Buy flour\" and \"Shop\")."));
+        let mut q = pinned.clone();
+        apply(&mut q, &ch(r#"[{"action":"add","name":"Tidy up","duration":"1d"}]"#), &[true], &snap);
+        q.schedule();
+        let later = Goal::project_by(&pinned, pinned.finish_date().date()).as_of(day(9));
+        assert_eq!(judge(&pinned, &q, &later, false).warning().as_deref(), Some("But they would plan \"Tidy up\" before today."));
     }
 }

@@ -748,14 +748,15 @@ pub fn rescue_goal(p: &Project, task: Option<&str>, by: Option<&str>) -> Result<
         None => None,
     };
     Ok(match (task, by) {
-        (Some(i), Some(d)) => recovery::Goal { task: Some(p.tasks[i].uid), by: p.task_calendar(&p.tasks[i]).day_end(d) },
+        (Some(i), Some(d)) => recovery::Goal::task_by(p.tasks[i].uid, p.task_calendar(&p.tasks[i]).day_end(d)),
         (Some(i), None) => {
             let dl = p.tasks[i].deadline.ok_or(format!("\"{}\" has no deadline; give a date with --by", p.tasks[i].name))?;
-            recovery::Goal { task: Some(p.tasks[i].uid), by: dl }
+            recovery::Goal::task_by(p.tasks[i].uid, dl)
         }
         (None, Some(d)) => recovery::Goal::project_by(p, d),
         (None, None) => recovery::default_goal(p),
-    })
+    }
+    .as_of(Local::now().date_naive()))
 }
 
 /// Which option "A", "b" or "2" means.
@@ -784,6 +785,9 @@ pub fn rescue_json(r: &recovery::Rescue, p: &Project) -> Value {
         "done": d(r.finish),
         "late_working_days": r.late_days,
         "chance": pct(r.odds),
+        "overdue_tasks": r.overdue,
+        "note": recovery::overdue_note(r.overdue),
+        "held_back": r.held_back.iter().map(|(c, n)| json!({"would": c.why, "such_as": (!c.which.is_empty()).then(|| c.which.clone()), "changes": n})).collect::<Vec<_>>(),
         "options": r.fixes.iter().enumerate().map(|(k, f)| json!({
             "option": ((b'A' + k as u8) as char).to_string(),
             "title": f.title,
@@ -794,7 +798,7 @@ pub fn rescue_json(r: &recovery::Rescue, p: &Project) -> Value {
             "chance": pct(f.odds),
             "extra_cost": (f.extra_cost * 100.0).round() / 100.0,
             "currency": p.currency,
-            "changes": f.steps.iter().map(|s| json!({"do": s.what, "watch_out": s.watch, "working_days_sooner": s.gain_days})).collect::<Vec<_>>(),
+            "changes": f.steps.iter().map(|s| json!({"do": s.what, "watch_out": s.watch, "working_days_sooner": s.gain_days, "needed_because": (!s.needed.is_empty()).then(|| format!("without it, the other changes would {}", s.needed))})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
 }
