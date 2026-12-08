@@ -497,12 +497,9 @@ pub fn set_fields(
                     if v.is_empty() { "nothing" } else { v }
                 ));
             }
-            "best" | "bestcase" | "best_case" | "optimistic" | "worst" | "worstcase"
-            | "worst_case" | "pessimistic" => {
-                let best = matches!(
-                    k.to_lowercase().replace(['_', ' ', '-'], "").as_str(),
-                    "best" | "bestcase" | "optimistic"
-                );
+            // (the key has lost its _ - and spaces: "best_case" is "bestcase" here)
+            key @ ("best" | "bestcase" | "optimistic" | "worst" | "worstcase" | "pessimistic") => {
+                let best = matches!(key, "best" | "bestcase" | "optimistic");
                 let days: Option<f64> = if v.is_empty() || v == "none" {
                     None
                 } else {
@@ -964,5 +961,14 @@ mod tests {
         assert_eq!(p.tasks[i].duration, 3 * p.minutes_per_day);
         assert!(p.resource_names(&p.tasks[i]).contains("Robin"));
         assert!(said.contains("after"), "{said}");
+    }
+
+    #[test]
+    fn best_and_worst_case_take_any_spelling() {
+        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        let i = p.tasks.iter().position(|t| !t.summary).unwrap();
+        let said = set_fields(&mut p, i, &[("best_case".into(), "2".into()), ("Worst Case".into(), "5".into())]).unwrap();
+        assert_eq!(said, ["best case 2 days", "worst case 5 days"]);
     }
 }

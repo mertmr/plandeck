@@ -263,13 +263,43 @@ fn fetch_and_place(r: &Release, progress: impl FnMut(u64, u64)) -> Result<(), St
     if !hex_sha256(&bytes).eq_ignore_ascii_case(&want) {
         return Err(format!("The download of {name} is damaged (its SHA-256 doesn't match the release). Nothing was changed."));
     }
-    let work = std::env::temp_dir().join(format!("plandeck-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| format!("Couldn't make a folder for the download: {e}"))?;
-    let file = work.join(&name);
-    let res = std::fs::write(&file, &bytes).map_err(|e| format!("Couldn't save the download: {e}")).and_then(|_| place(&target, &file, &work, &r.version));
+    let work = new_work_dir(&std::env::temp_dir()).map_err(|e| format!("Couldn't make a folder for the download: {e}"))?;
+    let file = work.join(Path::new(&name).file_name().ok_or("The download has no file name.")?);
+    let res = write_new(&file, &bytes).map_err(|e| format!("Couldn't save the download: {e}")).and_then(|_| place(&target, &file, &work, &r.version));
     let _ = std::fs::remove_dir_all(&work);
     res
+}
+
+/// A new folder in `parent` for unpacking a download: a random name, made fresh (never one that
+/// already exists) and only this user can open it, so no one else can swap or add files in it.
+fn new_work_dir(parent: &Path) -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut last = None;
+    for _ in 0..16 {
+        // RandomState is seeded from the system's random source.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        h.write_u32(std::process::id());
+        let dir = parent.join(format!("plandeck-update-{:016x}", h.finish()));
+        // (on Windows the temp folder is the user's own already)
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        match b.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free name")))
+}
+
+/// Writes a file that mustn't exist yet (a link already in its place isn't followed).
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// `plandeck --self-update`: checks for a new version and installs it, without opening a window.
@@ -682,4 +712,39 @@ pub fn open_page(url: &str) {
     } else {
         std::process::Command::new("xdg-open").arg(url).spawn()
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_folder_is_new_private_and_not_reused() {
+        let parent = std::env::temp_dir().join(format!("plandeck-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        let a = new_work_dir(&parent).unwrap();
+        let b = new_work_dir(&parent).unwrap();
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o077, 0);
+        }
+        // a file (or a link someone planted) already there is refused, not written through
+        let f = a.join("x.tar.gz");
+        write_new(&f, b"one").unwrap();
+        assert!(write_new(&f, b"two").is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"one");
+        #[cfg(unix)]
+        {
+            let target = parent.join("victim");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = b.join("y.tar.gz");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_new(&link, b"evil").is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 }

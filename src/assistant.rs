@@ -33,7 +33,7 @@ pub struct Proposal {
 
 impl Proposal {
     fn new(changes: Vec<Change>, snap: Snapshot, goal: Option<Goal>) -> Proposal {
-        Proposal { lines: ai::describe_changes(&changes, &snap), keep: vec![true; changes.len()], changes, snap, state: PState::Open, goal, verdict: None }
+        Proposal { lines: ai::describe_changes(&changes, &snap), keep: changes.iter().map(|c| !ai::is_delete(c)).collect(), changes, snap, state: PState::Open, goal, verdict: None }
     }
 }
 
@@ -139,7 +139,7 @@ pub fn rescue_question(r: &recovery::Rescue, p: &crate::model::Project) -> (Stri
     } else {
         q.push_str(" Which of PlanDeck's options would you pick, and could any of the changes it held back be sorted out?");
     }
-    (q, format!("<get_back_on_track>\n{}</get_back_on_track>\n\n", recovery::brief(r, p)))
+    (q, format!("<get_back_on_track>\n{}</get_back_on_track>\n\n", ai::tag_safe(&recovery::brief(r, p))))
 }
 
 /// Where Claude Code runs for the assistant (it keeps the conversations there).
@@ -904,5 +904,17 @@ fn thought_block(ui: &mut Ui, id: Id, head: &str, body: &str, live: bool) {
         });
         let b = inner.response.rect;
         ui.painter().line_segment([pos2(b.left() + 6.5, b.top() + 4.0), pos2(b.left() + 6.5, b.bottom())], Stroke::new(1.5, t.line_strong));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deletes_start_unticked() {
+        let changes: Vec<Change> = serde_json::from_str(r#"[{"action":"update","id":1,"duration":"2d"},{"action":"delete","id":2},{"action":"add","name":"X"}]"#).unwrap();
+        let p = Proposal::new(changes, Snapshot::default(), None);
+        assert_eq!(p.keep, [true, false, true]);
     }
 }
