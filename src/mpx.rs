@@ -86,9 +86,9 @@ const RES_FIELDS: &[(u32, &str)] = &[
 // ---------------------------------------------------------------------------
 
 /// Windows-1252 bytes 0x80..=0x9F (0xA0..=0xFF are the same as Unicode).
-const CP1252: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+pub(crate) const CP1252: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
 /// Bytes 0x80..=0xFF of the other code pages an MPX header can name.
-const CP1251: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя";
+pub(crate) const CP1251: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя";
 const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
 const CP850: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u{ad}±‗¾¶§÷¸°¨·¹³²■\u{a0}";
 const MAC_ROMAN: &str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{a0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{f8ff}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ";
@@ -115,6 +115,12 @@ fn decode(data: &[u8]) -> String {
         "MAC" => MAC_ROMAN.chars().collect(),
         _ => CP1252.chars().chain((0xA0u8..=0xFF).map(char::from)).collect(),
     };
+    data.iter().map(|&b| if b < 0x80 { b as char } else { high[(b - 0x80) as usize] }).collect()
+}
+
+/// Text of Windows-1252 bytes, the code page Excel's "CSV (Comma delimited)" uses on Windows.
+pub fn decode_1252(data: &[u8]) -> String {
+    let high: Vec<char> = CP1252.chars().chain((0xA0u8..=0xFF).map(char::from)).collect();
     data.iter().map(|&b| if b < 0x80 { b as char } else { high[(b - 0x80) as usize] }).collect()
 }
 
@@ -190,12 +196,18 @@ struct Fmt {
 impl Fmt {
     fn num(&self, s: &str) -> Option<f64> {
         let s = s.trim();
+        // the decimal sign counts only within the number, not in a currency symbol ("kr.50.00")
+        let chars: Vec<char> = s.chars().collect();
         let mut t = String::new();
-        for c in s.chars() {
+        for (i, &c) in chars.iter().enumerate() {
             if c.is_ascii_digit() {
                 t.push(c);
             } else if c == self.dec && !t.contains('.') {
-                t.push('.');
+                let leading = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
+                    && !i.checked_sub(1).and_then(|j| chars.get(j)).is_some_and(|p| p.is_alphabetic());
+                if !t.is_empty() || leading {
+                    t.push('.');
+                }
             }
         }
         let v: f64 = t.parse().ok()?;
@@ -356,7 +368,7 @@ impl Fmt {
             },
             _ => return None,
         };
-        let date = NaiveDate::from_ymd_opt(y, m, d)?;
+        let date = NaiveDate::from_ymd_opt(y, m, d).filter(|d| crate::model::date_in_range(*d))?;
         Some((date, time.and_then(|t| self.time(&t))))
     }
 }
@@ -749,6 +761,10 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
                 }
                 _ => (LinkType::FS, rest),
             };
+            // a repeated predecessor is ignored, its % lag too
+            if proj.tasks[ti].preds.iter().any(|l| l.pred == pred) {
+                continue;
+            }
             let lag = match fmt.dur(rest.trim().trim_start_matches('+')) {
                 Some(Dur::Min(m)) if !rest.trim().is_empty() => m,
                 Some(Dur::Pct(p)) => {
@@ -757,9 +773,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
                 }
                 _ => 0,
             };
-            if !proj.tasks[ti].preds.iter().any(|l| l.pred == pred) {
-                proj.tasks[ti].preds.push(Link { pred, kind, lag });
-            }
+            proj.tasks[ti].preds.push(Link { pred, kind, lag });
         }
     }
     // a % lag is a share of the predecessor's duration
@@ -777,7 +791,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
         let links = std::mem::take(&mut proj.tasks[k].preds);
         for l in links {
             let su = proj.tasks[k].uid;
-            if !proj.creates_cycle(l.pred, su) {
+            if !proj.creates_direct_cycle(l.pred, su) {
                 proj.tasks[k].preds.push(l);
             }
         }
@@ -976,7 +990,8 @@ fn write_calendar(s: &mut String, base: bool, name: &str, week: &[Option<Periods
     let mut ex: Vec<&CalException> = exceptions.iter().collect();
     ex.sort_by_key(|e| e.from);
     for e in ex {
-        let mut f = vec![e.from.format("%d/%m/%y").to_string(), e.to.format("%d/%m/%y").to_string(), if e.working() { "1" } else { "0" }.to_string()];
+        // four-digit years, as record 12 declares, so a holiday in 2046 doesn't read back as 1946
+        let mut f = vec![e.from.format("%d/%m/%Y").to_string(), e.to.format("%d/%m/%Y").to_string(), if e.working() { "1" } else { "0" }.to_string()];
         f.extend(times(&e.periods));
         record(s, re, &f);
     }
@@ -1318,7 +1333,7 @@ mod tests {
 
         let text = write_mpx(&p);
         assert!(text.starts_with("MPX,Microsoft Project for Windows,4.0,ANSI\r\n10,$,1,2,\",\",.\r\n"));
-        assert!(text.contains("\r\n26,24/12/26,25/12/26,0\r\n"));
+        assert!(text.contains("\r\n26,24/12/2026,25/12/2026,0\r\n"));
         assert!(text.contains("\r\n70,Office Relocation,0,0,"));
         assert!(!text.contains("$-0.00"), "MPXJ cannot read a negative zero amount");
         let back = read_mpx(&text, "x").unwrap();
@@ -1352,5 +1367,34 @@ mod tests {
         assert!(p.tasks[19].deadline.is_some());
         // and the bytes of a file
         assert_eq!(read_mpx_bytes(&write_mpx_bytes(&back), "x").unwrap().tasks[5].notes, p.tasks[5].notes);
+    }
+
+    #[test]
+    fn repeated_links_and_dotted_currencies() {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.currency = "kr.".into();
+        p.resources[0].rate = 50.0;
+        p.schedule();
+        let text = write_mpx(&p);
+        assert!(text.contains("kr.50"), "{text}");
+        assert_eq!(read_mpx(&text, "x").unwrap().resources[0].rate, 50.0);
+        // "2,2SS+50%": the second link to the same task is ignored, its % lag too
+        let lines: Vec<&str> = text.lines().collect();
+        let defs: Vec<&str> = lines.iter().find(|l| l.starts_with("61,")).unwrap().split(',').collect();
+        let col = defs.iter().position(|f| f.trim() == "70").unwrap();
+        let mut done = false;
+        let edited: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                let mut f: Vec<String> = l.split(',').map(String::from).collect();
+                if !done && l.starts_with("70,") && !l.contains('"') && f.get(col).is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit())) {
+                    f[col] = format!("\"{0},{0}SS+50%\"", f[col]);
+                    done = true;
+                }
+                f.join(",")
+            })
+            .collect();
+        assert!(done);
+        assert!(read_mpx(&edited.join("\r\n"), "x").is_ok());
     }
 }

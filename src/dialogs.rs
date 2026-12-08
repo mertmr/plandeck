@@ -23,7 +23,8 @@ pub enum Dialog {
     Rescue(crate::power::RescueState),
     /// "Save as" in the browser: a file name and a format, then the file downloads.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    SaveAs { name: String, ext: &'static str },
+    /// `then` runs once it is saved (what "Save changes?" was asked for).
+    SaveAs { name: String, ext: &'static str, then: Option<Action> },
     /// Name the current Grid filters, sort and grouping so they can be applied again.
     SaveView { name: String, error: String },
     /// A link that opens a copy of the plan in the browser, ready to copy.
@@ -879,7 +880,7 @@ impl PlanApp {
                     keep = false;
                 }
             }
-            Dialog::SaveAs { name, ext } => {
+            Dialog::SaveAs { name, ext, then } => {
                 let mut go = false;
                 let r = dialog(ctx, "saveas", 520.0, "Save as", Some("The project downloads to your computer."), |ui| {
                     body(ui, |ui| {
@@ -909,7 +910,11 @@ impl PlanApp {
                 if go && !stem.is_empty() {
                     keep = false;
                     let path = std::path::PathBuf::from("/opened").join(format!("{stem}.{ext}"));
-                    self.save_to(path);
+                    if self.save_to(path) {
+                        if let Some(a) = then.take() {
+                            self.run_unguarded(a);
+                        }
+                    }
                 } else if r.inner || r.closed {
                     keep = false;
                 }
@@ -943,6 +948,9 @@ impl PlanApp {
                         if self.save() {
                             self.dirty = false;
                             self.run_unguarded(then);
+                        } else if let Some(Dialog::SaveAs { then: after, .. }) = &mut self.dialog {
+                            // in the browser an untitled plan is saved once "Save as" is answered
+                            *after = Some(then);
                         }
                     }
                     2 => {
@@ -1228,9 +1236,10 @@ impl PlanApp {
                         (Ok(()), (Some(hd), Some(hw), Some(dm))) if hd <= 24.0 && hw <= 168.0 => {
                             self.checkpoint();
                             self.proj.calendars = st.cals.clone();
-                            self.proj.minutes_per_day = (hd * 60.0).round() as i64;
-                            self.proj.minutes_per_week = (hw * 60.0).round() as i64;
-                            self.proj.days_per_month = dm.round() as i64;
+                            // a tiny value must not round to 0, which later code divides by
+                            self.proj.minutes_per_day = ((hd * 60.0).round() as i64).max(1);
+                            self.proj.minutes_per_week = ((hw * 60.0).round() as i64).max(1);
+                            self.proj.days_per_month = (dm.round() as i64).max(1);
                             self.changed();
                             keep = false;
                         }

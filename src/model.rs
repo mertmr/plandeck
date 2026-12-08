@@ -539,16 +539,13 @@ pub fn fmt_duration_in(min: i64, mpd: i64) -> String {
     }
 }
 
-pub fn fmt_duration(min: i64) -> String {
-    fmt_duration_in(min, DAY_MIN)
-}
-
 pub fn fmt_lag_in(min: i64, mpd: i64, mpw: i64) -> String {
     if min == 0 {
         return String::new();
     }
     let sign = if min > 0 { "+" } else { "-" };
     let a = min.abs();
+    let mpd = mpd.max(1);
     if mpw > 0 && a % mpw == 0 {
         let w = a / mpw;
         format!("{sign}{} {}", w, if w == 1 { "wk" } else { "wks" })
@@ -572,11 +569,16 @@ pub fn parse_duration_in(s: &str, mpd: i64, mpw: i64, dpm: i64) -> Option<i64> {
         .unwrap_or(s.len());
     let num: f64 = s[..num_end].replace(',', ".").trim().parse().ok()?;
     let unit = s[num_end..].trim();
-    let per = if unit.is_empty() || unit.starts_with('d') || unit.starts_with('g') {
+    // Turkish units ("dk" minutes, "hafta" weeks) come before the English ones they start like
+    let per = if unit.starts_with("dk") {
+        1.0
+    } else if unit.starts_with("haf") {
+        mpw as f64
+    } else if unit.is_empty() || unit.starts_with('d') || unit.starts_with('g') {
         mpd as f64
     } else if unit.starts_with("mo") || unit.starts_with("ay") {
         (mpd * dpm) as f64
-    } else if unit.starts_with('m') || unit.starts_with("dk") {
+    } else if unit.starts_with('m') {
         1.0
     } else if unit.starts_with('h') || unit.starts_with('s') {
         60.0
@@ -597,6 +599,12 @@ pub fn fmt_date_short(d: NaiveDate) -> String {
 /// Date and time, for actual dates and constraints where the hour matters.
 pub fn fmt_datetime(dt: NaiveDateTime) -> String {
     dt.format("%a %d %b %Y %H:%M").to_string()
+}
+
+/// Dates PlanDeck works with; Microsoft Project itself takes 1984 to 2149. A date far outside
+/// (from a damaged file or a made-up share link) would overflow the date arithmetic.
+pub fn date_in_range(d: NaiveDate) -> bool {
+    (1900..=2200).contains(&d.year())
 }
 
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
@@ -621,10 +629,14 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
             return Some(d);
         }
     }
-    // try ISO datetime
-    if s.len() >= 10 {
-        if let Ok(d) = NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d") {
-            return Some(d);
+    // try ISO datetime ("2026-12-07T08:00:00", "2026-12-07 08:00"), but not a date followed by
+    // words ("2026-11-30 outage report"); `get` keeps a non-ASCII character from being cut
+    if let (Some(day), Some(rest)) = (s.get(..10), s.get(10..)) {
+        let time_follows = rest.starts_with('T') || rest.trim_start().starts_with(|c: char| c.is_ascii_digit());
+        if time_follows {
+            if let Ok(d) = NaiveDate::parse_from_str(day, "%Y-%m-%d") {
+                return Some(d);
+            }
         }
     }
     None
@@ -744,6 +756,7 @@ impl Project {
         if self.days_per_month <= 0 {
             self.days_per_month = 20;
         }
+        self.drop_dates_out_of_range();
         let kinds: HashMap<u32, ResKind> = self.resources.iter().map(|r| (r.uid, r.kind)).collect();
         for t in self.tasks.iter_mut() {
             for a in t.assignments.iter_mut() {
@@ -902,20 +915,25 @@ impl Project {
         out
     }
 
-    /// Would adding link pred -> succ create a cycle?
+    /// Would adding link pred -> succ create a loop? Summaries count as the scheduler sees them:
+    /// their subtasks start after them and they finish after their subtasks, so "A (in Phase)
+    /// after Review, Review after Phase" is a loop too.
     pub fn creates_cycle(&self, pred_uid: u32, succ_uid: u32) -> bool {
+        self.cycle_check(pred_uid, succ_uid, true)
+    }
+
+    /// Like `creates_cycle`, but following only the links themselves (and a task's own summary):
+    /// what the file readers drop, so a plan opens with the links Microsoft Project kept.
+    pub fn creates_direct_cycle(&self, pred_uid: u32, succ_uid: u32) -> bool {
+        self.cycle_check(pred_uid, succ_uid, false)
+    }
+
+    fn cycle_check(&self, pred_uid: u32, succ_uid: u32, through_summaries: bool) -> bool {
         if pred_uid == succ_uid {
             return true;
         }
-        // successors map
-        let mut succs: HashMap<u32, Vec<u32>> = HashMap::new();
-        for t in &self.tasks {
-            for l in &t.preds {
-                succs.entry(l.pred).or_default().push(t.uid);
-            }
-        }
-        // also parent/child relations count (a task linked to its own ancestor)
         let parents = self.parents();
+        // a task linked to its own ancestor
         let anc = |uid: u32| -> Vec<u32> {
             let mut v = vec![];
             if let Some(mut i) = self.index_of_uid(uid) {
@@ -929,16 +947,32 @@ impl Project {
         if anc(succ_uid).contains(&pred_uid) || anc(pred_uid).contains(&succ_uid) {
             return true;
         }
-        let mut stack = vec![succ_uid];
+        // what comes after what: each task's start and finish (0 and 1), a link from the
+        // predecessor's finish to the successor's start, and with summaries their start before
+        // their subtasks' starts and their subtasks' finishes before their finish
+        let mut next: HashMap<(u32, u8), Vec<(u32, u8)>> = HashMap::new();
+        for (i, t) in self.tasks.iter().enumerate() {
+            next.entry((t.uid, 0)).or_default().push((t.uid, 1));
+            for l in &t.preds {
+                next.entry((l.pred, 1)).or_default().push((t.uid, 0));
+            }
+            if let (true, Some(p)) = (through_summaries, parents[i]) {
+                let pu = self.tasks[p].uid;
+                next.entry((pu, 0)).or_default().push((t.uid, 0));
+                next.entry((t.uid, 1)).or_default().push((pu, 1));
+            }
+        }
+        // the new link loops if its successor already leads to its predecessor
+        let mut stack = vec![(succ_uid, 0u8)];
         let mut seen = HashSet::new();
-        while let Some(u) = stack.pop() {
-            if u == pred_uid {
+        while let Some(n) = stack.pop() {
+            if n.0 == pred_uid {
                 return true;
             }
-            if !seen.insert(u) {
+            if !seen.insert(n) {
                 continue;
             }
-            if let Some(v) = succs.get(&u) {
+            if let Some(v) = next.get(&n) {
                 stack.extend(v.iter().copied());
             }
         }
@@ -987,6 +1021,25 @@ impl Project {
             }
         }
         out
+    }
+
+    /// Clear or drop dates a damaged file or link may hold outside `date_in_range`.
+    fn drop_dates_out_of_range(&mut self) {
+        let ok = |d: &NaiveDateTime| date_in_range(d.date());
+        if !date_in_range(self.start) {
+            self.start = self.start.clamp(NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(), NaiveDate::from_ymd_opt(2200, 12, 31).unwrap());
+        }
+        self.status_date = self.status_date.filter(|d| date_in_range(*d));
+        self.holidays.retain(|d| date_in_range(*d));
+        for c in self.calendars.iter_mut() {
+            c.exceptions.retain(|e| date_in_range(e.from) && date_in_range(e.to));
+        }
+        for t in self.tasks.iter_mut() {
+            for v in [&mut t.manual_start, &mut t.constraint, &mut t.deadline, &mut t.actual_start, &mut t.actual_finish] {
+                *v = v.filter(ok);
+            }
+            t.baseline = t.baseline.filter(|(a, b)| ok(a) && ok(b));
+        }
     }
 
     pub fn finish_date(&self) -> NaiveDateTime {
@@ -2227,5 +2280,46 @@ mod tests {
         p.schedule();
         // from the project start (8:00) round the clock
         assert_eq!(p.tasks[0].finish, dt(2026, 12, 8, 0));
+    }
+
+    #[test]
+    fn typed_dates_and_lengths() {
+        // a non-ASCII letter where the date would be cut, and a date followed by words
+        assert_eq!(parse_date("my résumé"), None);
+        assert_eq!(parse_date("mar. 15 dé"), None);
+        assert_eq!(parse_date("2026-11-30 outage report"), None);
+        assert_eq!(parse_date("2026-11-30T08:00:00"), Some(d(2026, 11, 30)));
+        let p = chain();
+        assert_eq!(p.parse_dur("30dk"), Some(30));
+        assert_eq!(p.parse_dur("2 hafta"), Some(2 * p.minutes_per_week));
+        // a day length of 0 minutes doesn't divide by zero
+        assert!(!fmt_lag_in(90, 0, 2400).is_empty());
+    }
+
+    #[test]
+    fn a_loop_through_a_summary_is_refused() {
+        // 1 Phase { 2 A, 3 B }, 4 Review after Phase: A after Review would be a loop
+        let mut p = Project::new_blank(d(2026, 12, 7));
+        for (name, level) in [("Phase", 1), ("A", 2), ("B", 2), ("Review", 1)] {
+            let uid = p.alloc_uid();
+            let mut t = Task::new(uid, name, DAY_MIN);
+            t.level = level;
+            p.tasks.push(t);
+        }
+        p.tasks[3].preds.push(Link { pred: 1, kind: LinkType::FS, lag: 0 });
+        p.normalize_levels();
+        p.schedule();
+        assert!(p.creates_cycle(4, 2));
+        assert!(!p.creates_cycle(2, 3), "B after A inside the phase is fine");
+    }
+
+    #[test]
+    fn far_off_dates_from_a_damaged_file_are_dropped() {
+        let mut p = chain();
+        p.calendars[0].exceptions.push(CalException { name: "x".into(), from: NaiveDate::MAX, to: NaiveDate::MAX, periods: vec![] });
+        p.tasks[0].deadline = NaiveDate::MAX.and_hms_opt(0, 0, 0);
+        p.after_load();
+        assert!(p.calendars[0].exceptions.is_empty());
+        assert_eq!(p.tasks[0].deadline, None);
     }
 }

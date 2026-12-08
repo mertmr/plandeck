@@ -23,6 +23,8 @@ impl PlanApp {
             return;
         }
         let editing = self.edit.is_some() || self.palette.is_some() || ctx.memory(|m| m.focused().is_some());
+        // typing in a cell or a text box, whose own undo Cmd+Z then is
+        let typing = self.edit.is_some() || ctx.egui_wants_keyboard_input();
         let task_view = matches!(self.view, View::Grid | View::Gantt | View::Tracking | View::TaskSheet);
         let selection_view = matches!(self.view, View::Grid | View::Board | View::Gantt | View::Tracking | View::TaskSheet);
         let menu_closed = self.menu.is_none();
@@ -34,10 +36,12 @@ impl PlanApp {
             if i.consume_key(cmd | Modifiers::SHIFT, Key::S) {
                 acts.push(Action::SaveAs);
             }
-            if i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y) {
+            // while a cell is being edited these are the text box's own undo and redo; undoing the
+            // plan under an open edit would move its row onto another task
+            if !typing && (i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y)) {
                 acts.push(Action::Redo);
             }
-            if i.consume_key(cmd, Key::Z) {
+            if !typing && i.consume_key(cmd, Key::Z) {
                 acts.push(Action::Undo);
             }
             if i.consume_key(cmd, Key::S) {

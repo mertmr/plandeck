@@ -948,6 +948,30 @@ fn move_task(p: &mut Project, uid: u32, after_uid: Option<u32>, level: u32) {
     }
 }
 
+/// Delete the tasks `del`, but not the subtasks of a deleted summary that aren't in `del`
+/// (yours they never had, or ones you chose to keep): those move up in its place.
+fn delete_keeping_others(p: &mut Project, del: &HashSet<u32>) {
+    // levels of the deleted summaries the current row is inside
+    let mut deleted_above: Vec<u32> = vec![];
+    let mut kept = Vec::with_capacity(p.tasks.len());
+    for mut t in std::mem::take(&mut p.tasks) {
+        while deleted_above.last().is_some_and(|&l| l >= t.level) {
+            deleted_above.pop();
+        }
+        if del.contains(&t.uid) {
+            deleted_above.push(t.level);
+            continue;
+        }
+        t.level = t.level.saturating_sub(deleted_above.len() as u32).max(1);
+        kept.push(t);
+    }
+    p.tasks = kept;
+    for t in p.tasks.iter_mut() {
+        t.preds.retain(|l| !del.contains(&l.pred));
+    }
+    p.normalize_levels();
+}
+
 /// The merged plan: `mine` with the chosen items of the plan taken from their copy.
 pub fn apply_merge(mine: &Project, plan: &MergePlan) -> Project {
     let theirs = &plan.theirs;
@@ -966,15 +990,15 @@ pub fn apply_merge(mine: &Project, plan: &MergePlan) -> Project {
     }
     let taken: Vec<&MergeItem> = plan.items.iter().filter(|i| i.take).collect();
     // deletions first
-    let del: Vec<usize> = taken
+    let del: HashSet<u32> = taken
         .iter()
         .filter(|i| {
             i.kind == ItemKind::Removed
                 || (i.kind == ItemKind::RemoveConflict && theirs.index_of_uid(i.uid).is_none())
         })
-        .filter_map(|i| out.index_of_uid(i.uid))
+        .map(|i| i.uid)
         .collect();
-    out.delete_rows(&del);
+    delete_keeping_others(&mut out, &del);
     // tasks they added (and deleted ones of yours they kept), in their order
     let tp = theirs.parents();
     for (j, t) in theirs.tasks.iter().enumerate() {
@@ -1141,5 +1165,29 @@ mod tests {
         let uids: HashSet<u32> = out.tasks.iter().map(|t| t.uid).collect();
         assert_eq!(uids.len(), out.tasks.len());
         assert!(out.next_uid > theirs_new.uid);
+    }
+
+    #[test]
+    fn your_tasks_survive_a_summary_they_deleted() {
+        let base = plan();
+        let s = (0..base.tasks.len()).find(|&i| base.tasks[i].summary).unwrap();
+        let child = s + 1;
+        let (s_uid, child_uid) = (base.tasks[s].uid, base.tasks[child].uid);
+        // you change a subtask and add one; they delete the whole summary
+        let mut mine = base.clone();
+        mine.tasks[child].duration += 480;
+        let uid = mine.alloc_uid();
+        let mut t = Task::new(uid, "My new subtask", 480);
+        t.level = base.tasks[child].level;
+        mine.tasks.insert(child + 1, t);
+        mine.schedule();
+        let mut theirs = base.clone();
+        theirs.delete_rows(&[s]);
+        theirs.schedule();
+        let mp = plan_merge(Some(&base), &mine, &theirs);
+        let out = apply_merge(&mine, &mp);
+        assert!(out.index_of_uid(s_uid).is_none(), "the summary they deleted goes");
+        assert!(out.index_of_uid(child_uid).is_some(), "the subtask you changed stays (a conflict, kept by default)");
+        assert!(out.tasks.iter().any(|t| t.name == "My new subtask"));
     }
 }

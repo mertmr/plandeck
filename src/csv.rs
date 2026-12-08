@@ -29,6 +29,18 @@ const DEADLINE_KEYS: &[&str] = &["deadline", "due", "duedate", "dueon", "mustfin
 /// Columns that are understood but not imported, so they don't become custom columns.
 const IGNORED_KEYS: &[&str] = &["cost", "totalcost", "fixedcost", "status"];
 
+/// A custom column whose name is also a heading PlanDeck reads ("Status", "Notes") is saved
+/// with this suffix, so it opens again as a custom column; the suffix is taken off then.
+pub const CUSTOM_SUFFIX: &str = " (custom)";
+
+/// Whether a column heading is one PlanDeck reads into a built-in field (or ignores).
+pub fn is_known_heading(h: &str) -> bool {
+    let n = normalize(h);
+    [NAME_KEYS, DURATION_KEYS, START_KEYS, FINISH_KEYS, PRED_KEYS, RESOURCE_KEYS, PERCENT_KEYS, NOTES_KEYS, WBS_KEYS, OUTLINE_KEYS, ID_KEYS, MILESTONE_KEYS, DEADLINE_KEYS, IGNORED_KEYS]
+        .iter()
+        .any(|keys| keys.contains(&n.as_str()))
+}
+
 /// Read a CSV (or semicolon or tab separated) task list.
 pub fn read_csv(text: &str, fallback_name: &str) -> Result<Project, String> {
     let text = text.trim_start_matches('\u{feff}');
@@ -89,8 +101,9 @@ pub fn read_csv(text: &str, fallback_name: &str) -> Result<Project, String> {
             let field = next_field(if numeric { "Number" } else { "Text" }, if numeric { 20 } else { 30 }, &used_fields)?;
             let id = task_field_id(&field)?;
             used_fields.push(id);
+            let name = header[c].trim();
             proj.custom_fields.push(CustomField {
-                name: header[c].trim().to_string(),
+                name: name.strip_suffix(CUSTOM_SUFFIX).unwrap_or(name).to_string(),
                 field,
                 field_id: 0x0B40_0000 + id as u32,
                 numeric,
@@ -403,8 +416,9 @@ fn resolve_predecessor<'a>(
     }
     // A WBS number with a link suffix: "1.2FS+1 day".
     for (w, idx) in wbs {
-        if w.is_ascii() && part.len() > w.len() && part[..w.len()].eq_ignore_ascii_case(w) {
-            let rest = part[w.len()..].trim_start();
+        let Some((head, rest)) = part.split_at_checked(w.len()) else { continue };
+        if w.is_ascii() && !rest.is_empty() && head.eq_ignore_ascii_case(w) {
+            let rest = rest.trim_start();
             let kind = rest.to_uppercase();
             if kind.starts_with("FS") || kind.starts_with("SS") || kind.starts_with("FF") || kind.starts_with("SF") {
                 return (Some(*idx), &part[w.len()..]);
@@ -555,5 +569,22 @@ mod tests {
         assert_eq!(back.tasks[2].preds.len(), p.tasks[2].preds.len());
         assert_eq!(back.resources.len(), p.resources.len());
         assert_eq!(back.tasks[0].percent, p.tasks[0].percent);
+    }
+
+    #[test]
+    fn names_columns_and_lengths_come_back() {
+        let p = read_csv("WBS,Task,Depends on\n1,Étude,\n2,Build,Étude\n", "x").unwrap();
+        assert_eq!(p.tasks[1].preds.len(), 1);
+
+        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.tasks[leaf].duration = 45;
+        p.custom_fields.push(CustomField { name: "Status".into(), field: "Text1".into(), field_id: 0x0B40_0000 + 51, numeric: false });
+        p.set_custom_value(leaf, 0, "On hold".into());
+        p.schedule();
+        let back = read_csv(&crate::xmlio::write_csv(&p), "x").unwrap();
+        assert_eq!(back.tasks[leaf].duration, 45);
+        assert_eq!(back.custom_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Status"]);
+        assert_eq!(back.custom_value(leaf, 0), "On hold");
     }
 }
