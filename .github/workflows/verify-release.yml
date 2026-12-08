@@ -12,26 +12,29 @@ on:
         description: Commit the release is built from (its tag only exists once the release is published)
         required: true
 
-# Write access is needed only to see draft releases; nothing is changed.
-permissions:
-  contents: write
+# No access by default. Each job can read draft releases, which takes write access (nothing is
+# changed); only the Download steps get the token, not the programs being tested.
+permissions: {}
 
 env:
   TAG: ${{ inputs.tag }}
-  GH_TOKEN: ${{ github.token }}
 
 jobs:
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
       - name: Download
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*windows-x64*' -p SHA256SUMS.txt
           (cd rel && sha256sum -c --ignore-missing SHA256SUMS.txt)
@@ -69,7 +72,7 @@ jobs:
       - name: Run the installed Store app
         run: packaging/smoke-test.sh "$LOCALAPPDATA/Microsoft/WindowsApps/plandeck.exe"
       - name: Keep the Store package for upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: store-package
           path: store/*.msix
@@ -77,12 +80,16 @@ jobs:
 
   linux:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
       - name: Download
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*linux-x64*' -p SHA256SUMS.txt
           (cd rel && sha256sum -c --ignore-missing SHA256SUMS.txt)
@@ -97,19 +104,23 @@ jobs:
           sudo apt-get install -y -qq xvfb libgl1-mesa-dri libegl1 libxkbcommon-x11-0 >/dev/null
           xvfb-run -a -s '-screen 0 1600x1000x24' timeout 120 rel/PlanDeck/plandeck --screenshot linux-window.png
           test -s linux-window.png
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-window
           path: linux-window.png
 
   macos:
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
       - name: Download
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*macos-universal*' -p SHA256SUMS.txt
           (cd rel && shasum -a 256 -c --ignore-missing SHA256SUMS.txt)

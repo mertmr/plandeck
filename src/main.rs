@@ -48,23 +48,43 @@ mod views;
 mod workload;
 mod xmlio;
 
+/// The command the first argument names (`mcp`, `--diff`, `-h`, …), unless it is written as a
+/// path to a file (with a folder or an extension).
+#[cfg(not(target_arch = "wasm32"))]
+fn command_of(arg: &str) -> Option<&'static str> {
+    if arg.contains(['/', '\\']) || std::path::Path::new(arg).extension().is_some() {
+        return None;
+    }
+    if arg == "-h" {
+        return Some("help");
+    }
+    let cmd = arg.trim_start_matches("--");
+    cli::COMMANDS.iter().copied().find(|c| *c == cmd)
+}
+
+/// The argument after the option at `i`, or a message and exit when it's missing.
+#[cfg(not(target_arch = "wasm32"))]
+fn value_after(args: &[String], i: usize) -> &str {
+    args.get(i + 1).map(String::as_str).unwrap_or_else(|| {
+        eprintln!("ERROR: {} needs a value", args[i]);
+        std::process::exit(2)
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     use std::path::PathBuf;
     let args: Vec<String> = std::env::args().collect();
-    // Commands: `plandeck diff a.mpp b.mpp`, `plandeck mcp`, … (a file with that name opens instead)
-    if let Some(cmd) = args.get(1) {
-        let cmd = cmd.trim_start_matches("--");
-        let is_cmd = cli::COMMANDS.contains(&cmd) || cmd == "-h";
-        if is_cmd && !std::path::Path::new(&args[1]).exists() {
-            // MCP talks over the pipes it was started with
-            if cmd != "mcp" {
-                attach_console();
-            }
-            let mut rest = args[1..].to_vec();
-            rest[0] = if cmd == "-h" { "help".into() } else { cmd.to_string() };
-            std::process::exit(cli::run(&rest));
+    // Commands: `plandeck diff a.mpp b.mpp`, `plandeck mcp`, … (a file named like a command
+    // opens when given as a path, like ./mcp)
+    if let Some(cmd) = args.get(1).and_then(|a| command_of(a)) {
+        // MCP talks over the pipes it was started with
+        if cmd != "mcp" {
+            attach_console();
         }
+        let mut rest = args[1..].to_vec();
+        rest[0] = cmd.to_string();
+        std::process::exit(cli::run(&rest));
     }
     if args.len() >= 3 && args[1] == "--dump" {
         match files::open_any(std::path::Path::new(&args[2])) {
@@ -99,7 +119,7 @@ fn main() -> eframe::Result<()> {
     if args.len() >= 3 && args[1] == "--mpp-new-test" {
         let out = &args[2];
         let mut p = if let Some(i) = args.iter().position(|a| a == "--plan") {
-            files::open_any(std::path::Path::new(&args[i + 1])).unwrap_or_else(|e| {
+            files::open_any(std::path::Path::new(value_after(&args, i))).unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
                 std::process::exit(1)
             })
@@ -136,7 +156,7 @@ fn main() -> eframe::Result<()> {
         };
         p.schedule();
         let res = if let Some(i) = args.iter().position(|a| a == "--from") {
-            let bytes = std::fs::read(&args[i + 1]).expect("read template");
+            let bytes = std::fs::read(value_after(&args, i)).expect("read template");
             let base = mpp::read_mpp_bytes(bytes.clone(), "template").unwrap_or_else(|e| {
                 eprintln!("ERROR: {e}");
                 std::process::exit(1)
@@ -365,4 +385,20 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_win_over_files_unless_given_as_a_path() {
+        assert_eq!(command_of("mcp"), Some("mcp"));
+        assert_eq!(command_of("--diff"), Some("diff"));
+        assert_eq!(command_of("-h"), Some("help"));
+        assert_eq!(command_of("./mcp"), None);
+        assert_eq!(command_of("mcp.mpp"), None);
+        assert_eq!(command_of("plan.mpp"), None);
+        assert_eq!(command_of("nope"), None);
+    }
 }
