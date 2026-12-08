@@ -165,6 +165,7 @@ pub fn save_ics(p: &Project, path: &Path) -> Result<(), String> {
 /// Text dump used for checking imports from the command line.
 pub fn dump(p: &Project) -> String {
     let mut s = format!("Project: {} (start {}, source {})\n", p.name, p.start, p.source);
+    let rows = p.rows_by_uid();
     for (i, t) in p.tasks.iter().enumerate() {
         s.push_str(&format!(
             "{:>3} uid={:<4} L{} {:<40} {:>10} {} -> {} pct={} preds=[{}] res=[{}]{}\n",
@@ -176,7 +177,7 @@ pub fn dump(p: &Project) -> String {
             t.start.format("%Y-%m-%d %H:%M"),
             t.finish.format("%Y-%m-%d %H:%M"),
             t.percent,
-            p.pred_text(t),
+            p.pred_text_in(t, &rows),
             p.resource_names(t),
             if t.summary { " [summary]" } else { "" }
         ));

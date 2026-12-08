@@ -342,7 +342,7 @@ impl Task {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Hash)]
 pub enum ResKind {
     Work,
     Material,
@@ -922,10 +922,115 @@ impl Project {
         self.cycle_check(pred_uid, succ_uid, true)
     }
 
-    /// Like `creates_cycle`, but following only the links themselves (and a task's own summary):
-    /// what the file readers drop, so a plan opens with the links Microsoft Project kept.
+    /// Like `creates_cycle`, but following only the links themselves (and a task's own summary).
+    /// `drop_direct_cycles` gives the same answers for a whole plan at once.
+    #[cfg(test)]
     pub fn creates_direct_cycle(&self, pred_uid: u32, succ_uid: u32) -> bool {
         self.cycle_check(pred_uid, succ_uid, false)
+    }
+
+    /// Remove the links that form loops, so a plan opens with the links Microsoft Project kept.
+    /// Links are checked in task order, each against the links kept so far and those not yet
+    /// checked; a link goes when its successor already leads back to its predecessor, or when it
+    /// joins a task to one of its own summary tasks. The same as asking `creates_direct_cycle`
+    /// about each link in turn, without rebuilding the whole graph for every link.
+    pub fn drop_direct_cycles(&mut self) {
+        // one node per task UID (and per UID a link names)
+        let mut node: HashMap<u32, usize> = HashMap::new();
+        for t in &self.tasks {
+            let k = node.len();
+            node.entry(t.uid).or_insert(k);
+        }
+        for t in &self.tasks {
+            for l in &t.preds {
+                let k = node.len();
+                node.entry(l.pred).or_insert(k);
+            }
+        }
+        let nn = node.len();
+        // every link, as (predecessor node, successor node); out[v] lists the links leaving v
+        let mut links: Vec<(usize, usize)> = vec![];
+        let mut first_link = Vec::with_capacity(self.tasks.len() + 1);
+        let mut out: Vec<Vec<usize>> = vec![vec![]; nn];
+        for t in &self.tasks {
+            first_link.push(links.len());
+            for l in &t.preds {
+                let (a, b) = (node[&l.pred], node[&t.uid]);
+                out[a].push(links.len());
+                links.push((a, b));
+            }
+        }
+        first_link.push(links.len());
+        let comp = strong_components(nn, &out, &links);
+
+        // a link joining a task and one of its summary tasks (by the first task with each UID)
+        let parents = self.parents();
+        let mut first_idx: HashMap<u32, usize> = HashMap::new();
+        for (i, t) in self.tasks.iter().enumerate() {
+            first_idx.entry(t.uid).or_insert(i);
+        }
+        let is_ancestor = |anc: u32, uid: u32| -> bool {
+            let Some(&i) = first_idx.get(&uid) else { return false };
+            let mut j = parents[i];
+            while let Some(p) = j {
+                if self.tasks[p].uid == anc {
+                    return true;
+                }
+                j = parents[p];
+            }
+            false
+        };
+
+        // Within a loop of links, which link goes depends on the order they are checked in, so
+        // there the links are followed one by one. A path between two tasks that aren't in the
+        // same loop doesn't exist, so the search stays inside the successor's loop.
+        let mut alive = vec![true; links.len()];
+        let mut seen = vec![0u32; nn];
+        let mut mark = 0u32;
+        let mut stack = vec![];
+        let mut drop = vec![false; links.len()];
+        for k in 0..self.tasks.len() {
+            let (lo, hi) = (first_link[k], first_link[k + 1]);
+            for a in &mut alive[lo..hi] {
+                *a = false;
+            }
+            let su = self.tasks[k].uid;
+            for li in lo..hi {
+                let (a, b) = links[li];
+                let pred = self.tasks[k].preds[li - lo].pred;
+                let mut cycle = pred == su || is_ancestor(pred, su) || is_ancestor(su, pred);
+                if !cycle && comp[a] == comp[b] {
+                    // does the successor already lead to the predecessor?
+                    mark += 1;
+                    stack.clear();
+                    stack.push(b);
+                    seen[b] = mark;
+                    while let Some(v) = stack.pop() {
+                        if v == a {
+                            cycle = true;
+                            break;
+                        }
+                        for &e in &out[v] {
+                            let w = links[e].1;
+                            if alive[e] && comp[w] == comp[b] && seen[w] != mark {
+                                seen[w] = mark;
+                                stack.push(w);
+                            }
+                        }
+                    }
+                }
+                drop[li] = cycle;
+                alive[li] = !cycle;
+            }
+        }
+        for (k, t) in self.tasks.iter_mut().enumerate() {
+            let lo = first_link[k];
+            let mut li = lo;
+            t.preds.retain(|_| {
+                li += 1;
+                !drop[li - 1]
+            });
+        }
     }
 
     fn cycle_check(&self, pred_uid: u32, succ_uid: u32, through_summaries: bool) -> bool {
@@ -1388,10 +1493,28 @@ impl Project {
 
     /// Build "2FS+1 day, 3" style text using row IDs.
     pub fn pred_text(&self, t: &Task) -> String {
+        self.pred_text_by(t, |uid| self.index_of_uid(uid))
+    }
+
+    /// Each UID's row, as `index_of_uid` finds it (the first task with that UID).
+    pub fn rows_by_uid(&self) -> HashMap<u32, usize> {
+        let mut rows = HashMap::with_capacity(self.tasks.len());
+        for (i, t) in self.tasks.iter().enumerate() {
+            rows.entry(t.uid).or_insert(i);
+        }
+        rows
+    }
+
+    /// `pred_text` for a list of tasks, with the rows from `rows_by_uid`.
+    pub fn pred_text_in(&self, t: &Task, rows: &HashMap<u32, usize>) -> String {
+        self.pred_text_by(t, |uid| rows.get(&uid).copied())
+    }
+
+    fn pred_text_by(&self, t: &Task, row_of: impl Fn(u32) -> Option<usize>) -> String {
         t.preds
             .iter()
             .filter_map(|l| {
-                let idx = self.index_of_uid(l.pred)?;
+                let idx = row_of(l.pred)?;
                 let mut s = (idx + 1).to_string();
                 if l.kind != LinkType::FS || l.lag != 0 {
                     s.push_str(l.kind.label());
@@ -1857,6 +1980,67 @@ impl Project {
     }
 }
 
+/// The strongly connected component of each node (Tarjan's algorithm, without recursion so a
+/// long chain of links can't overflow the stack). `out[v]` lists the indexes into `links` of
+/// the links leaving v; a link is (from, to).
+fn strong_components(n: usize, out: &[Vec<usize>], links: &[(usize, usize)]) -> Vec<usize> {
+    const NONE: usize = usize::MAX;
+    let mut index = vec![NONE; n];
+    let mut low = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut comp = vec![NONE; n];
+    let mut stack = vec![];
+    let mut next_index = 0;
+    let mut next_comp = 0;
+    // (node, position in its list of links) for the nodes being explored
+    let mut call: Vec<(usize, usize)> = vec![];
+    for root in 0..n {
+        if index[root] != NONE {
+            continue;
+        }
+        call.push((root, 0));
+        index[root] = next_index;
+        low[root] = next_index;
+        next_index += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&(v, pos)) = call.last() {
+            if let Some(&e) = out[v].get(pos) {
+                if let Some(top) = call.last_mut() {
+                    top.1 += 1;
+                }
+                let w = links[e].1;
+                if index[w] == NONE {
+                    index[w] = next_index;
+                    low[w] = next_index;
+                    next_index += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            call.pop();
+            if let Some(&(u, _)) = call.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == index[v] {
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    comp[w] = next_comp;
+                    if w == v {
+                        break;
+                    }
+                }
+                next_comp += 1;
+            }
+        }
+    }
+    comp
+}
+
 pub fn week_start(d: NaiveDate) -> NaiveDate {
     d - Duration::days(d.weekday().num_days_from_sunday() as i64)
 }
@@ -2311,6 +2495,70 @@ mod tests {
         p.schedule();
         assert!(p.creates_cycle(4, 2));
         assert!(!p.creates_cycle(2, 3), "B after A inside the phase is fine");
+    }
+
+    #[test]
+    fn dropping_loops_keeps_the_links_checking_each_one_would() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut dropped = 0;
+        for round in 0..400 {
+            let n = 2 + rnd(14) as usize;
+            let mut p = Project::new_blank(d(2026, 12, 7));
+            for i in 0..n {
+                // now and then two tasks share a UID, as in a damaged file
+                let uid = if i > 0 && rnd(20) == 0 { p.tasks[rnd(i as u64) as usize].uid } else { p.alloc_uid() };
+                let mut t = Task::new(uid, "t", DAY_MIN);
+                t.level = 1 + rnd(3) as u32;
+                p.tasks.push(t);
+            }
+            p.normalize_levels();
+            let uids: Vec<u32> = p.tasks.iter().map(|t| t.uid).collect();
+            for _ in 0..rnd(3 * n as u64) {
+                let s = rnd(n as u64) as usize;
+                // mostly other tasks, sometimes itself, sometimes a task that isn't there
+                let pred = if rnd(25) == 0 { 999 } else { uids[rnd(n as u64) as usize] };
+                p.tasks[s].preds.push(Link { pred, kind: LinkType::FS, lag: 0 });
+            }
+            let mut want = p.clone();
+            for k in 0..want.tasks.len() {
+                let links = std::mem::take(&mut want.tasks[k].preds);
+                for l in links {
+                    let su = want.tasks[k].uid;
+                    if !want.creates_direct_cycle(l.pred, su) {
+                        want.tasks[k].preds.push(l);
+                    }
+                }
+            }
+            let before: usize = p.tasks.iter().map(|t| t.preds.len()).sum();
+            p.drop_direct_cycles();
+            for (a, b) in p.tasks.iter().zip(&want.tasks) {
+                assert_eq!(a.preds, b.preds, "round {round}");
+            }
+            dropped += before - p.tasks.iter().map(|t| t.preds.len()).sum::<usize>();
+        }
+        assert!(dropped > 500, "the plans had loops to drop ({dropped})");
+    }
+
+    #[test]
+    fn predecessor_text_for_a_list_matches_one_at_a_time() {
+        let mut p = chain();
+        // a second task with A's UID: links name the first one, as `index_of_uid` does
+        let mut dup = Task::new(1, "A again", DAY_MIN);
+        dup.preds.push(Link { pred: 2, kind: LinkType::SS, lag: DAY_MIN });
+        p.tasks.push(dup);
+        p.tasks[1].preds.push(Link { pred: 42, kind: LinkType::FS, lag: 0 });
+        let rows = p.rows_by_uid();
+        assert_eq!(rows[&1], 0);
+        for t in &p.tasks {
+            assert_eq!(p.pred_text_in(t, &rows), p.pred_text(t));
+        }
+        assert_eq!(p.pred_text(&p.tasks[1]), "1");
     }
 
     #[test]

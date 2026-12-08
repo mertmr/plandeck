@@ -69,6 +69,39 @@ impl Workload {
     }
 }
 
+/// What `compute` reads from the plan, hashed: while it stays the same, so does the workload.
+pub(crate) fn inputs_key(p: &Project) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (p.start, p.calendar_uid, &p.calendars).hash(&mut h);
+    for r in &p.resources {
+        (r.uid, &r.name, r.kind, r.max_units.to_bits(), r.calendar).hash(&mut h);
+    }
+    for t in &p.tasks {
+        (t.summary, t.start, t.finish, t.calendar, &t.name).hash(&mut h);
+        for a in &t.assignments {
+            (a.res, a.work).hash(&mut h);
+        }
+        // where one task's assignments end and the next task's begin
+        t.assignments.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// `compute`, worked out again only when the plan has changed since the last frame.
+fn cached(ctx: &Context, p: &Project) -> std::sync::Arc<Workload> {
+    let id = Id::new("workload_cache");
+    let key = inputs_key(p);
+    if let Some((k, wl)) = ctx.data_mut(|d| d.get_temp::<(u64, std::sync::Arc<Workload>)>(id)) {
+        if k == key {
+            return wl;
+        }
+    }
+    let wl = std::sync::Arc::new(compute(p));
+    ctx.data_mut(|d| d.insert_temp(id, (key, wl.clone())));
+    wl
+}
+
 /// Planned hours per person per week for the whole plan.
 pub fn compute(p: &Project) -> Workload {
     let work_res: Vec<&Resource> = p.resources.iter().filter(|r| r.kind == ResKind::Work).collect();
@@ -94,20 +127,24 @@ pub fn compute(p: &Project) -> Workload {
     let mut hours: HashMap<u32, Vec<f64>> = work_res.iter().map(|r| (r.uid, vec![0.0; count])).collect();
     let mut names: HashMap<u32, Vec<Vec<String>>> = work_res.iter().map(|r| (r.uid, vec![Vec::new(); count])).collect();
 
+    // Work happens on the days that are working days for both the task and the person. Most
+    // tasks share a few calendars, so each pair is worked out once.
+    let mut cals: HashMap<(Option<u32>, u32), Cal> = HashMap::new();
+    let res_by_uid: HashMap<u32, &Resource> = p.resources.iter().rev().map(|r| (r.uid, r)).collect();
+    let mut days: Vec<NaiveDate> = Vec::new();
     for t in p.tasks.iter().filter(|t| !t.summary && !t.assignments.is_empty()) {
-        let task_cal = p.task_calendar(t);
+        let task_cal = t.calendar.filter(|u| p.calendar_by_uid(*u).is_some());
         for a in &t.assignments {
             if a.work <= 0 {
                 continue;
             }
-            let Some(res) = p.res_by_uid(a.res) else { continue };
+            let Some(&res) = res_by_uid.get(&a.res) else { continue };
             if res.kind != ResKind::Work {
                 continue;
             }
-            let res_cal = p.cal(res.calendar.unwrap_or(p.calendar_uid));
-            // Work happens on the days that are working days for both the task and the person.
-            let cal = task_cal.intersect(&res_cal);
-            let mut days: Vec<NaiveDate> = Vec::new();
+            let res_cal = res.calendar.unwrap_or(p.calendar_uid);
+            let cal = cals.entry((task_cal, res_cal)).or_insert_with(|| p.task_calendar(t).intersect(&p.cal(res_cal)));
+            days.clear();
             let mut d = t.start.date();
             let end = t.finish.date();
             while d <= end {
@@ -121,11 +158,17 @@ pub fn compute(p: &Project) -> Workload {
                 days.push(t.start.date());
             }
             let per_day = a.work as f64 / days.len() as f64 / 60.0;
-            for d in days {
+            let mut last_week = None;
+            for &d in &days {
                 let w = week_of(d);
                 if let Some(v) = hours.get_mut(&a.res) {
                     v[w] += per_day;
                 }
+                // the days come in order, so each week's name is checked once
+                if last_week == Some(w) {
+                    continue;
+                }
+                last_week = Some(w);
                 if let Some(ns) = names.get_mut(&a.res) {
                     if !ns[w].iter().any(|n| n == &t.name) {
                         ns[w].push(t.name.clone());
@@ -193,7 +236,7 @@ impl PlanApp {
         let strip = Rect::from_min_max(full.min, pos2(full.left() + 6.0, full.bottom()));
         draw_view_strip(ui, strip, View::Workload.label());
         let area = Rect::from_min_max(pos2(strip.right() + 8.0, full.top() + 6.0), full.max - vec2(8.0, 6.0));
-        let wl = compute(&self.proj);
+        let wl = cached(ui.ctx(), &self.proj);
         let p = ui.painter_at(area);
 
         if wl.is_empty() {
@@ -447,6 +490,39 @@ mod tests {
         assert!((load.hours[0] - 16.0).abs() < 1e-9, "16 hours of work, got {}", load.hours[0]);
         assert!((load.capacity[0] - 40.0).abs() < 1e-9, "a five-day week holds 40 hours");
         assert!(!load.overbooked(0));
+    }
+
+    #[test]
+    fn the_kept_workload_follows_every_change_it_depends_on() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let mut p = Project::new_blank(start);
+        let alex = add_person(&mut p, "Alex");
+        add_task(&mut p, "Build", 5.0, alex, 1.0);
+        p.schedule();
+        let changes: Vec<fn(&mut Project)> = vec![
+            |p| p.tasks[0].name = "Build it".into(),
+            |p| {
+                p.tasks[0].duration *= 2;
+                p.schedule()
+            },
+            |p| p.tasks[0].assignments[0].work += 60,
+            |p| p.tasks[0].assignments.clear(),
+            |p| p.resources[0].max_units = 0.5,
+            |p| p.resources[0].name = "Alexa".into(),
+            |p| p.resources[0].kind = ResKind::Material,
+            |p| p.calendars[0].exceptions.push(CalException { name: "Off".into(), from: p.start, to: p.start, periods: vec![] }),
+            |p| p.calendars[0].week[3] = Some(vec![(480, 720)]),
+            |p| p.start += Duration::days(7),
+        ];
+        for (k, change) in changes.into_iter().enumerate() {
+            let mut q = p.clone();
+            change(&mut q);
+            assert_ne!(inputs_key(&p), inputs_key(&q), "change {k}");
+        }
+        // a change elsewhere keeps it
+        let mut q = p.clone();
+        q.tasks[0].notes = "Ask first".into();
+        assert_eq!(inputs_key(&p), inputs_key(&q));
     }
 
     #[test]

@@ -787,15 +787,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
         t.preds.retain(|l| uid_set.contains(&l.pred));
     }
     // remove loops defensively
-    for k in 0..proj.tasks.len() {
-        let links = std::mem::take(&mut proj.tasks[k].preds);
-        for l in links {
-            let su = proj.tasks[k].uid;
-            if !proj.creates_direct_cycle(l.pred, su) {
-                proj.tasks[k].preds.push(l);
-            }
-        }
-    }
+    proj.drop_direct_cycles();
 
     // resources (MPX only has work resources) and their calendars
     let mut res_id: HashMap<i64, u32> = HashMap::new();

@@ -20,6 +20,8 @@ mod history;
 mod ical;
 mod mcp;
 mod model;
+#[cfg(test)]
+mod perf;
 #[cfg(target_os = "macos")]
 mod macos_open;
 mod modern;

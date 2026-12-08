@@ -20,7 +20,7 @@ pub fn standard_day() -> Periods {
     vec![(480, 720), (780, 1020)]
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Hash)]
 pub struct CalException {
     #[serde(default)]
     pub name: String,
@@ -37,7 +37,7 @@ impl CalException {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Hash)]
 pub struct WorkCalendar {
     pub uid: u32,
     pub name: String,

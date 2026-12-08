@@ -652,7 +652,11 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         }
     }
 
-    let task_uids: HashSet<u32> =proj.tasks.iter().map(|t| t.uid).collect();
+    // each UID's row (the first task with it), as `index_of_uid` would find it
+    let mut task_uids: HashMap<u32, usize> = HashMap::new();
+    for (i, t) in proj.tasks.iter().enumerate() {
+        task_uids.entry(t.uid).or_insert(i);
+    }
 
     // --- links ---
     let cons = parse_fixed(
@@ -687,25 +691,15 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
             continue;
         }
         let (pred, succ) = (pred as u32, succ as u32);
-        if !task_uids.contains(&pred) || !task_uids.contains(&succ) || !seen_links.insert((pred, succ)) {
+        if !task_uids.contains_key(&pred) || !task_uids.contains_key(&succ) || !seen_links.insert((pred, succ)) {
             continue;
         }
-        if let Some(i) = proj.index_of_uid(succ) {
+        if let Some(&i) = task_uids.get(&succ) {
             proj.tasks[i].preds.push(Link { pred, kind: LinkType::from_ms(kind as i64), lag });
         }
     }
     // Remove links that would form loops (defensive).
-    let mut k = 0;
-    while k < proj.tasks.len() {
-        let links = std::mem::take(&mut proj.tasks[k].preds);
-        for l in links {
-            let succ_uid = proj.tasks[k].uid;
-            if !proj.creates_direct_cycle(l.pred, succ_uid) {
-                proj.tasks[k].preds.push(l);
-            }
-        }
-        k += 1;
-    }
+    proj.drop_direct_cycles();
 
     // --- resources ---
     let rvar = parse_var(
@@ -820,10 +814,10 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
             continue;
         }
         let (tu, ru) = (tu as u32, ru as u32);
-        if !task_uids.contains(&tu) || !res_uids.contains(&ru) || !seen_assn.insert((tu, ru)) {
+        if !task_uids.contains_key(&tu) || !res_uids.contains(&ru) || !seen_assn.insert((tu, ru)) {
             continue;
         }
-        if let Some(i) = proj.index_of_uid(tu) {
+        if let Some(&i) = task_uids.get(&tu) {
             let dur = proj.tasks[i].duration;
             let units = off_units.and_then(|o| f64_at(rec, o)).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v / 10000.0).unwrap_or(1.0);
             let work = off_work.and_then(|o| f64_at(rec, o)).filter(|v| v.is_finite() && *v >= 0.0).map(|v| (v / 1000.0).round() as i64);
