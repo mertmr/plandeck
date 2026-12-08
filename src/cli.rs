@@ -164,10 +164,14 @@ pub fn save(p: &Project, out: &Path, from: Option<(&Path, &Project)>) -> Result<
             );
         }
     }
-    let mpp_base = from.filter(|(src, _)| {
-        src.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"))
-    });
+    // `from` has no fingerprint of the file as it was read, so changes made to the file since
+    // aren't checked here
+    let mpp_base = from
+        .filter(|(src, _)| {
+            src.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"))
+        })
+        .map(|(src, b)| (src, b, None));
     let what = crate::files::save_any(p, out, mpp_base)?;
     let _ = crate::history::record(out, p);
     Ok(format!("Saved {} ({what}{note})", out.display()))

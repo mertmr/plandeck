@@ -33,6 +33,27 @@ const IGNORED_KEYS: &[&str] = &["cost", "totalcost", "fixedcost", "status"];
 /// with this suffix, so it opens again as a custom column; the suffix is taken off then.
 pub const CUSTOM_SUFFIX: &str = " (custom)";
 
+/// A text that a spreadsheet would run as a formula (it starts with '=', '+', '-', '@', a tab
+/// or a carriage return) gets a leading `'`, which spreadsheets show as text. Numbers such as
+/// "-5" are left as they are. A text that already starts with `'` before such a character
+/// gets one more, so `unguard` gives back exactly what was written.
+pub fn guard(s: &str) -> std::borrow::Cow<'_, str> {
+    let risky = s.trim_start_matches('\'').starts_with(['=', '+', '-', '@', '\t', '\r']);
+    if risky && !s.trim().parse::<f64>().is_ok_and(|v| v.is_finite()) {
+        format!("'{s}").into()
+    } else {
+        s.into()
+    }
+}
+
+/// Undo `guard`: take off the `'` put before a text a spreadsheet would run as a formula.
+fn unguard(s: String) -> String {
+    match s.strip_prefix('\'') {
+        Some(rest) if rest.trim_start_matches('\'').starts_with(['=', '+', '-', '@', '\t', '\r']) => rest.to_string(),
+        _ => s,
+    }
+}
+
 /// Whether a column heading is one PlanDeck reads into a built-in field (or ignores).
 pub fn is_known_heading(h: &str) -> bool {
     let n = normalize(h);
@@ -48,7 +69,7 @@ pub fn read_csv(text: &str, fallback_name: &str) -> Result<Project, String> {
         return Err("This CSV file is empty.".into());
     }
     let delim = detect_delimiter(text);
-    let mut rows = parse_records(text, delim);
+    let mut rows = parse_records(text, delim)?;
     while rows.last().is_some_and(|r| r.iter().all(|f| f.trim().is_empty())) {
         rows.pop();
     }
@@ -478,14 +499,20 @@ fn detect_delimiter(text: &str) -> char {
 }
 
 /// Split text into records and fields following RFC 4180: quoted fields may hold the delimiter,
-/// doubled quotes and line breaks.
-fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
+/// doubled quotes and line breaks. A quote that is never closed is an error, as it would
+/// otherwise take in the rest of the file. Fields lose the `'` that `guard` put before them.
+fn parse_records(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
+    // the line the open quote is on
+    let (mut line, mut quote_line) = (1, 1);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == '\n' {
+            line += 1;
+        }
         if quoted {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
@@ -499,27 +526,34 @@ fn parse_records(text: &str, delim: char) -> Vec<Vec<String>> {
             }
         } else {
             match c {
-                '"' if field.is_empty() => quoted = true,
+                '"' if field.is_empty() => {
+                    quoted = true;
+                    quote_line = line;
+                }
                 '"' => field.push('"'),
                 c if c == delim => {
-                    row.push(std::mem::take(&mut field));
+                    row.push(unguard(std::mem::take(&mut field)));
                 }
                 '\r' | '\n' => {
                     if c == '\r' && chars.peek() == Some(&'\n') {
                         chars.next();
+                        line += 1;
                     }
-                    row.push(std::mem::take(&mut field));
+                    row.push(unguard(std::mem::take(&mut field)));
                     rows.push(std::mem::take(&mut row));
                 }
                 _ => field.push(c),
             }
         }
     }
+    if quoted {
+        return Err(format!("This CSV file can't be read: a quoted value on line {quote_line} has no closing quote (\")."));
+    }
     if !field.is_empty() || !row.is_empty() {
-        row.push(field);
+        row.push(unguard(field));
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -586,5 +620,36 @@ mod tests {
         assert_eq!(back.tasks[leaf].duration, 45);
         assert_eq!(back.custom_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Status"]);
         assert_eq!(back.custom_value(leaf, 0), "On hold");
+    }
+
+    #[test]
+    fn formulas_are_kept_from_spreadsheets_and_come_back_as_text() {
+        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+        let leaf = p.tasks.iter().position(|t| !t.summary && t.level == 1).unwrap_or(0);
+        p.tasks[leaf].name = "=HYPERLINK(\"http://x\",\"y\")".into();
+        p.custom_fields.push(CustomField { name: "Note".into(), field: "Text1".into(), field_id: 0x0B40_0000 + 51, numeric: false });
+        p.custom_fields.push(CustomField { name: "Score".into(), field: "Number1".into(), field_id: 0x0B40_0000 + 87, numeric: true });
+        let values = ["@SUM(A1)", "'=already quoted", "+1+2", "\tcmd", "'plain", "-x"];
+        for (i, v) in values.iter().enumerate() {
+            p.set_custom_value(i, 0, v.to_string());
+        }
+        p.set_custom_value(0, 1, "-5".into());
+        p.schedule();
+        let csv = crate::xmlio::write_csv(&p);
+        assert!(csv.contains("\"'=HYPERLINK("));
+        assert!(csv.contains("\"'@SUM(A1)\""));
+        assert!(csv.contains("\"-5\""), "numbers keep their sign: {csv}");
+        let back = read_csv(&csv, "x").unwrap();
+        assert_eq!(back.tasks[leaf].name, p.tasks[leaf].name);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(back.custom_value(i, 0), v.trim(), "{v}");
+        }
+        assert_eq!(back.custom_value(0, 1), "-5");
+    }
+
+    #[test]
+    fn an_unclosed_quote_is_an_error() {
+        let e = read_csv("Task,Duration\nDesign,2 days\n\"Build,3 days\nTest,1 day\n", "x").unwrap_err();
+        assert!(e.contains("line 3"), "{e}");
     }
 }

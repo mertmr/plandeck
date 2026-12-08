@@ -664,6 +664,8 @@ pub struct PlanApp {
     /// The .mpp file the project came from and the project as it was read; saving back to
     /// .mpp updates a copy of that file with the changes.
     pub mpp_base: Option<(PathBuf, Project)>,
+    /// The fingerprint of that file when it was read, to tell whether it changed since.
+    pub mpp_base_print: Option<u64>,
     pub prefs: Prefs,
     /// User order of the task table columns (Timeline / Sheet views).
     pub table_order: Vec<Col>,
@@ -793,6 +795,7 @@ impl PlanApp {
             board_people: BoardPeople::Everyone,
             col_drag: None,
             mpp_base: None,
+            mpp_base_print: None,
             prefs: Prefs::default(),
             table_order: vec![],
             table_col_drag: None,
@@ -1106,6 +1109,9 @@ impl PlanApp {
     // ------------------------------------------------------------------
 
     pub fn open_path(&mut self, path: PathBuf) {
+        // taken before reading: a change in between then shows as one when saving
+        let mpp = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"));
+        let print = if mpp { crate::files::file_fingerprint(&path) } else { None };
         match crate::files::open_any(&path) {
             Ok(p) => {
                 let n = p.tasks.len();
@@ -1117,6 +1123,7 @@ impl PlanApp {
                 self.path = if ext == crate::files::NATIVE_EXT || ext == "xml" || ext == "mpp" || ext == "mpx" { Some(path.clone()) } else { None };
                 self.apply_column_prefs();
                 self.mpp_base = if ext == "mpp" || template { Some((path.clone(), self.proj.clone())) } else { None };
+                self.mpp_base_print = print;
                 if self.proj.name.is_empty() {
                     self.proj.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 }
@@ -1213,11 +1220,12 @@ impl PlanApp {
             }
         }
         let base = self.mpp_base.clone().filter(|(src, _)| crate::storage::exists(src));
-        let result = crate::files::save_mpp(&self.proj, &path, base.as_ref().map(|(src, b)| (src.as_path(), b)));
+        let result = crate::files::save_mpp(&self.proj, &path, base.as_ref().map(|(src, b)| (src.as_path(), b, self.mpp_base_print)));
         match result {
             Ok(what) => {
                 self.status = format!("Saved {} ({what}).{backup_note}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.mpp_base = Some((path.clone(), self.proj.clone()));
+                self.mpp_base_print = crate::files::file_fingerprint(&path);
                 self.clear_recovery();
                 self.remember_recent(&path);
                 self.keep_version(&path);

@@ -5,8 +5,8 @@
 //! record number: 10 currency, 11 defaults, 12 date and time settings, 20/25/26 base calendars
 //! with their hours and exceptions, 30 the project header, 40/41 the resource field list, 50
 //! resources (55/56/57 their calendars), 60/61 the task field list, 70 tasks (71 notes) and
-//! 75 assignments. Files are ANSI (Windows-1252): use `read_mpx_bytes` / `write_mpx_bytes`
-//! for the bytes of a file.
+//! 75 assignments. Files are ANSI (Windows-1252) or another code page the first line names:
+//! use `read_mpx_bytes` / `write_mpx_bytes` for the bytes of a file.
 //!
 //! MPX has no deadlines, task calendars, effort driven or manual tasks, fixed work, material
 //! or cost resources, status date or days per month; those are not written and come back as
@@ -15,6 +15,7 @@
 
 use crate::calendar::{at, normalize, standard_day};
 use crate::model::*;
+use crate::xmlio::span;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -93,28 +94,40 @@ const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£�
 const CP850: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u{ad}±‗¾¶§÷¸°¨·¹³²■\u{a0}";
 const MAC_ROMAN: &str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{a0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{f8ff}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ";
 
+/// Characters of bytes 0x80..=0xFF in a code page an MPX header names (ANSI = 1252, RU = 1251,
+/// 437, 850, MAC); None for one that isn't known.
+fn high_chars(code_page: &str) -> Option<Vec<char>> {
+    Some(match code_page {
+        "ANSI" => CP1252.chars().chain((0xA0u8..=0xFF).map(char::from)).collect(),
+        "RU" => CP1251.chars().collect(),
+        "437" => CP437.chars().collect(),
+        "850" => CP850.chars().collect(),
+        "MAC" => MAC_ROMAN.chars().collect(),
+        _ => return None,
+    })
+}
+
 /// Text of an MPX file from its bytes, in the code page its first line names (ANSI = 1252,
 /// 1251 for RU, 437, 850, MAC). UTF-8 text (with or without a byte order mark) is taken as
-/// it is; Chinese (GB2312) files are not decoded.
+/// it is, as is UTF-16 with a byte order mark; Chinese (GB2312) files are not decoded.
 fn decode(data: &[u8]) -> String {
+    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+        return crate::files::decode_text(data);
+    }
     if let Some(rest) = data.strip_prefix(b"\xEF\xBB\xBF") {
         return String::from_utf8_lossy(rest).into_owned();
     }
     if let Ok(s) = std::str::from_utf8(data) {
         return s.to_string();
     }
-    let first: Vec<u8> = data.iter().take_while(|b| **b != b'\r' && **b != b'\n').copied().collect();
+    // the first line is the one with "MPX", after any blank lines
+    let from = data.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+    let first: Vec<u8> = data[from..].iter().take_while(|b| **b != b'\r' && **b != b'\n').copied().collect();
     let code_page = match first.get(3) {
         Some(&d) => first.split(|b| *b == d).nth(3).map(|f| String::from_utf8_lossy(f).trim().to_uppercase()).unwrap_or_default(),
         None => String::new(),
     };
-    let high: Vec<char> = match code_page.as_str() {
-        "RU" => CP1251.chars().collect(),
-        "437" => CP437.chars().collect(),
-        "850" => CP850.chars().collect(),
-        "MAC" => MAC_ROMAN.chars().collect(),
-        _ => CP1252.chars().chain((0xA0u8..=0xFF).map(char::from)).collect(),
-    };
+    let high = high_chars(&code_page).or_else(|| high_chars("ANSI")).unwrap_or_default();
     data.iter().map(|&b| if b < 0x80 { b as char } else { high[(b - 0x80) as usize] }).collect()
 }
 
@@ -124,14 +137,24 @@ pub fn decode_1252(data: &[u8]) -> String {
     data.iter().map(|&b| if b < 0x80 { b as char } else { high[(b - 0x80) as usize] }).collect()
 }
 
-/// Windows-1252 bytes of a text; characters it lacks become '?'.
-fn encode_1252(s: &str) -> Vec<u8> {
-    s.chars()
-        .map(|c| match c as u32 {
-            0..=0x7F | 0xA0..=0xFF => c as u32 as u8,
-            _ => CP1252.chars().position(|x| x == c).map(|i| 0x80 + i as u8).unwrap_or(b'?'),
-        })
-        .collect()
+/// Bytes of a text in a code page (see `high_chars`), or the characters it lacks.
+fn encode(s: &str, code_page: &str) -> Result<Vec<u8>, Vec<char>> {
+    let high: HashMap<char, u8> = high_chars(code_page).unwrap_or_default().into_iter().enumerate().map(|(i, c)| (c, 0x80 + i as u8)).collect();
+    let mut out = Vec::with_capacity(s.len());
+    let mut missing: Vec<char> = vec![];
+    for c in s.chars() {
+        match high.get(&c) {
+            _ if c.is_ascii() => out.push(c as u8),
+            Some(&b) => out.push(b),
+            None if !missing.contains(&c) => missing.push(c),
+            None => {}
+        }
+    }
+    if missing.is_empty() {
+        Ok(out)
+    } else {
+        Err(missing)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +233,7 @@ impl Fmt {
                 }
             }
         }
-        let v: f64 = t.parse().ok()?;
+        let v: f64 = t.parse().ok().filter(|v: &f64| v.is_finite())?;
         Some(if s.contains('-') || s.starts_with('(') { -v } else { v })
     }
     fn int(&self, s: &str) -> Option<i64> {
@@ -283,7 +306,7 @@ impl Fmt {
         let min = v * per;
         // elapsed time runs through nights and weekends: count only its working share
         let min = if elapsed { min * self.mpw as f64 / 10080.0 } else { min };
-        Some(Dur::Min(min.round() as i64))
+        Some(Dur::Min(span(min)))
     }
     fn minutes(&self, s: &str) -> Option<i64> {
         match self.dur(s)? {
@@ -309,7 +332,10 @@ impl Fmt {
             Some(false) => h % 12,
             None => h,
         };
-        (m < 60 && h * 60 + m <= 1440).then_some(h * 60 + m)
+        if m >= 60 || h > 24 {
+            return None;
+        }
+        (h * 60 + m <= 1440).then_some(h * 60 + m)
     }
     /// A date with an optional time, in the date order, separators and formats of the file.
     fn date(&self, s: &str) -> Option<(NaiveDate, Option<u16>)> {
@@ -478,7 +504,7 @@ pub fn read_mpx_bytes(data: &[u8], fallback_name: &str) -> Result<Project, Strin
 /// baselines, Text1-10 and Number1-5 values, resources, assignments and calendars (base and
 /// resource calendars) are read; the result is scheduled the way `read_mspdi` schedules.
 pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
-    let text = text.trim_start_matches('\u{feff}');
+    let text = text.trim_start_matches('\u{feff}').trim_start();
     if !text.starts_with("MPX") {
         return Err("This is not an MPX file (it does not start with \"MPX\").".into());
     }
@@ -662,8 +688,9 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
     let mut baselines: Vec<(usize, (NaiveDate, Option<u16>), (NaiveDate, Option<u16>), Option<i64>)> = vec![];
     let mut raw_of: Vec<usize> = vec![];
     let mut used: HashSet<u32> = HashSet::new();
-    // tasks without a usable unique id get new ones
-    let mut fresh = tasks.iter().filter_map(|t| fmt.int(&tf(t, 98))).max().unwrap_or(0).max(0) as u32 + 1;
+    // tasks without a usable unique id (from 1 to 2^31 - 1, as Microsoft Project's) get new ones
+    let valid_uid = |u: &i64| (1..=i32::MAX as i64).contains(u);
+    let mut fresh = tasks.iter().filter_map(|t| fmt.int(&tf(t, 98))).filter(valid_uid).max().unwrap_or(0) as u32 + 1;
     let mut next_id = if tasks.first().is_some_and(|t| is_task0(t)) { 0 } else { 1 };
     for (k, t) in tasks.iter().enumerate() {
         let id = fmt.int(&tf(t, 90)).unwrap_or(next_id);
@@ -675,7 +702,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
         if name.is_empty() && tf(t, 40).is_empty() && tf(t, 50).is_empty() {
             continue; // a blank row
         }
-        let uid = match fmt.int(&tf(t, 98)).filter(|u| *u > 0 && !used.contains(&(*u as u32))) {
+        let uid = match fmt.int(&tf(t, 98)).filter(|u| valid_uid(u) && !used.contains(&(*u as u32))) {
             Some(u) => u as u32,
             None => {
                 fresh += 1;
@@ -755,7 +782,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
             let pred = if by_uid { u32::try_from(n).ok().filter(|u| uid_set.contains(u)) } else { id_uid.get(&n).copied() };
             let Some(pred) = pred else { continue };
             let rest = &r[digits..];
-            let (kind, rest) = match rest.get(..2).map(|k| k.to_uppercase()) {
+            let (kind, rest) = match rest.get(..2).map(|k| k.to_ascii_uppercase()) {
                 Some(k) if ["FS", "SS", "FF", "SF"].contains(&k.as_str()) => {
                     (LinkType::ALL.into_iter().find(|t| t.label() == k).unwrap_or(LinkType::FS), &rest[2..])
                 }
@@ -780,7 +807,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
     let durs: HashMap<u32, i64> = proj.tasks.iter().map(|t| (t.uid, t.duration)).collect();
     for (ti, li, pct) in pct_lags {
         let link = &mut proj.tasks[ti].preds[li];
-        link.lag = (durs.get(&link.pred).copied().unwrap_or(0) as f64 * pct / 100.0).round() as i64;
+        link.lag = span(durs.get(&link.pred).copied().unwrap_or(0) as f64 * pct / 100.0);
     }
     proj.normalize_levels();
     for t in proj.tasks.iter_mut() {
@@ -797,7 +824,7 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
         next_res = id + 1;
         let uid = fmt.int(&rf(r, 49)).unwrap_or(id);
         let name = rf(r, 1);
-        if uid < 1 || name.is_empty() || proj.resources.iter().any(|x| x.uid == uid as u32) {
+        if !valid_uid(&uid) || name.is_empty() || proj.resources.iter().any(|x| x.uid == uid as u32) {
             continue;
         }
         let mut res = Resource::new(uid as u32, &name);
@@ -823,14 +850,14 @@ pub fn read_mpx(text: &str, fallback_name: &str) -> Result<Project, String> {
     for (row, &k) in raw_of.iter().enumerate() {
         for a in &tasks[k].assignments {
             let get = |i: usize| a.get(i).map(|s| s.trim()).unwrap_or("");
-            let by_uid = fmt.int(get(12)).map(|u| u as u32).filter(|u| res_uids.contains(u));
+            let by_uid = fmt.int(get(12)).and_then(|u| u32::try_from(u).ok()).filter(|u| res_uids.contains(u));
             let Some(ru) = by_uid.or_else(|| fmt.int(get(0)).and_then(|id| res_id.get(&id).copied())) else { continue };
             let t = &mut proj.tasks[row];
             if t.has_resource(ru) {
                 continue;
             }
             let units = fmt.units(get(1)).unwrap_or(1.0).max(0.0);
-            let work = fmt.minutes(get(2)).unwrap_or((t.duration as f64 * units).round() as i64);
+            let work = fmt.minutes(get(2)).unwrap_or_else(|| span(t.duration as f64 * units));
             t.assignments.push(Assignment::new(ru, units, work));
         }
     }
@@ -1039,9 +1066,32 @@ fn flatten(cals: &[WorkCalendar], uid: u32, stop: &dyn Fn(u32) -> bool) -> ([Opt
     (week, exceptions, anchor)
 }
 
-/// Windows-1252 bytes of `write_mpx`, which is what an MPX file holds.
-pub fn write_mpx_bytes(p: &Project) -> Vec<u8> {
-    encode_1252(&write_mpx(p))
+/// The bytes of an MPX file: `write_mpx` in Windows-1252 (ANSI), or in the first other code
+/// page MPX knows that has every character of the plan (Cyrillic text is written as RU). A
+/// plan with characters no code page has (say Cyrillic and Greek together) is not written, as
+/// they would be lost; the error names them.
+pub fn write_mpx_bytes(p: &Project) -> Result<Vec<u8>, String> {
+    let text = write_mpx(p);
+    let body = text.split_once('\n').map_or("", |(_, b)| b);
+    let mut missing: Vec<char> = vec![];
+    for code_page in ["ANSI", "RU", "850", "437", "MAC"] {
+        match encode(body, code_page) {
+            Ok(mut b) => {
+                let mut out = format!("MPX,Microsoft Project for Windows,4.0,{code_page}\r\n").into_bytes();
+                out.append(&mut b);
+                return Ok(out);
+            }
+            // the code page that lacks the fewest characters names them
+            Err(m) if missing.is_empty() || m.len() < missing.len() => missing = m,
+            Err(_) => {}
+        }
+    }
+    let shown: String = missing.iter().take(10).map(|c| format!(" {c}")).collect();
+    Err(format!(
+        "This plan can't be saved as MPX: an MPX file can't hold some of its characters ({}{}). Save it as a PlanDeck file or Project XML (.xml) instead, or change those characters.",
+        shown.trim_start(),
+        if missing.len() > 10 { " ..." } else { "" }
+    ))
 }
 
 /// The project as an MPX 4.0 file, in the formats MPXJ's MPXWriter uses (English, dates as
@@ -1358,7 +1408,7 @@ mod tests {
         assert_eq!(back.tasks[19].deadline, None);
         assert!(p.tasks[19].deadline.is_some());
         // and the bytes of a file
-        assert_eq!(read_mpx_bytes(&write_mpx_bytes(&back), "x").unwrap().tasks[5].notes, p.tasks[5].notes);
+        assert_eq!(read_mpx_bytes(&write_mpx_bytes(&back).unwrap(), "x").unwrap().tasks[5].notes, p.tasks[5].notes);
     }
 
     #[test]
@@ -1388,5 +1438,108 @@ mod tests {
             .collect();
         assert!(done);
         assert!(read_mpx(&edited.join("\r\n"), "x").is_ok());
+    }
+
+    /// The sample as MPX with field `field` (61 number) of the task records `pick` chooses
+    /// set by `set` (given the old value).
+    fn edit_tasks(pick: impl Fn(usize) -> bool, field: &str, set: impl Fn(&str) -> String) -> (Project, String) {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.schedule();
+        let text = write_mpx(&p);
+        let lines: Vec<&str> = text.lines().collect();
+        let defs: Vec<&str> = lines.iter().find(|l| l.starts_with("61,")).unwrap().split(',').collect();
+        let col = defs.iter().position(|f| f.trim() == field).unwrap();
+        let mut row = 0;
+        let edited: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                if !l.starts_with("70,") || l.contains('"') {
+                    return l.to_string();
+                }
+                row += 1;
+                let mut f: Vec<String> = l.split(',').map(String::from).collect();
+                // row 1 is the project summary task
+                if row > 1 && pick(row - 2) {
+                    while f.len() <= col {
+                        f.push(String::new());
+                    }
+                    f[col] = set(&f[col]);
+                }
+                f.join(",")
+            })
+            .collect();
+        (p, edited.join("\r\n"))
+    }
+
+    #[test]
+    fn huge_lags_are_kept_in_range() {
+        let pct = format!("FF+{}%", "9".repeat(30));
+        for lag in ["FS+99999999999999999999999d", "SS-99999999999999999999999ed", &pct] {
+            let (_, text) = edit_tasks(|i| i == 2, "70", |v| format!("{v}{lag}"));
+            let back = read_mpx(&text, "x").unwrap();
+            assert!(back.tasks.iter().flat_map(|t| &t.preds).all(|l| l.lag.abs() <= crate::xmlio::MAX_SPAN), "{lag}");
+        }
+        let (_, text) = edit_tasks(|i| i == 2, "40", |_| format!("{}d", "9".repeat(400)));
+        assert!(read_mpx(&text, "x").unwrap().tasks.iter().all(|t| t.duration.abs() <= crate::xmlio::MAX_SPAN));
+    }
+
+    #[test]
+    fn a_link_type_is_read_in_ascii_only() {
+        // "ß" upper-cases to "SS" in Unicode, which must not make an SS link
+        let (p, text) = edit_tasks(|i| i == 2, "70", |v| format!("{v}ß"));
+        let back = read_mpx(&text, "x").unwrap();
+        assert_eq!(back.tasks[2].preds.len(), p.tasks[2].preds.len());
+        assert!(back.tasks[2].preds.iter().all(|l| l.kind == LinkType::FS));
+    }
+
+    #[test]
+    fn times_out_of_range_are_rejected() {
+        let fmt = Fmt { order: 1, date_sep: '/', time_sep: ':', am: "am".into(), pm: "pm".into(), dec: '.', base_year: 1950, year: 2026, mpd: DAY_MIN, mpw: WEEK_MIN };
+        assert_eq!(fmt.time("1093:00"), None);
+        assert_eq!(fmt.time("08:60"), None);
+        assert_eq!(fmt.time("24:00"), Some(1440));
+        assert_eq!(fmt.time("05:30 pm"), Some(1050));
+    }
+
+    #[test]
+    fn out_of_range_uids_get_new_ones() {
+        let (p, text) = edit_tasks(|i| i < 2, "98", |v| if v == "1" { "4294967296".into() } else { "4294967295".into() });
+        let back = read_mpx(&text, "x").unwrap();
+        assert_eq!(back.tasks.len(), p.tasks.len());
+        let uids: HashSet<u32> = back.tasks.iter().map(|t| t.uid).collect();
+        assert_eq!(uids.len(), back.tasks.len());
+        assert!(!uids.contains(&0) && uids.iter().all(|u| *u < back.next_uid));
+    }
+
+    #[test]
+    fn text_is_written_in_a_code_page_that_holds_it() {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.tasks[1].name = "Переезд офиса".into();
+        p.schedule();
+        let bytes = write_mpx_bytes(&p).unwrap();
+        assert!(bytes.starts_with(b"MPX,Microsoft Project for Windows,4.0,RU\r\n"));
+        assert_eq!(read_mpx_bytes(&bytes, "x").unwrap().tasks[1].name, p.tasks[1].name);
+        // the sample itself stays ANSI
+        assert!(write_mpx_bytes(&Project::sample(d(2026, 12, 4))).unwrap().starts_with(b"MPX,Microsoft Project for Windows,4.0,ANSI\r\n"));
+        // nothing is lost silently
+        p.tasks[2].name = "Ωμέγα".into();
+        let e = write_mpx_bytes(&p).unwrap_err();
+        assert!(e.contains('Ω') || e.contains('П'), "{e}");
+    }
+
+    #[test]
+    fn blank_lines_and_byte_order_marks_before_the_header() {
+        let p = Project::sample(d(2026, 12, 4));
+        let text = write_mpx(&p);
+        let n = p.tasks.len();
+        assert_eq!(read_mpx_bytes(format!("\r\n  {text}").as_bytes(), "x").unwrap().tasks.len(), n);
+        assert_eq!(read_mpx_bytes(format!("\u{feff}\n{text}").as_bytes(), "x").unwrap().tasks.len(), n);
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(read_mpx_bytes(&le, "x").unwrap().tasks.len(), n);
+        // a code page named on a header after a blank line is still found
+        let mut ru = b"\r\n".to_vec();
+        ru.extend(write_mpx_bytes(&Project { name: "Проект".into(), ..p.clone() }).unwrap());
+        assert_eq!(read_mpx_bytes(&ru, "x").unwrap().name, "Проект");
     }
 }

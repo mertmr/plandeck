@@ -3,9 +3,9 @@
 //!
 //! Times are written as floating local times, without a time zone: a task that starts at 9:00
 //! in the plan shows at 9:00 in every calendar, wherever the person opening it is. Milestones
-//! become all-day events on their finish date. Event UIDs are built from the project and the
-//! task's UID, so importing a newer copy of the same plan updates its events instead of
-//! duplicating them.
+//! become all-day events on their finish date. Event UIDs are built from the project's name and
+//! the task's UID, so importing a newer copy of the same plan (even with a new start date or
+//! manager) updates its events instead of duplicating them.
 
 use crate::model::{fmt_datetime, Project};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -110,15 +110,12 @@ fn next_day(d: NaiveDate) -> NaiveDate {
     d.succ_opt().unwrap_or_else(|| d + Duration::days(1))
 }
 
-/// A stable fingerprint of the plan, so each project's events get their own UIDs.
+/// A stable fingerprint of the plan, so each project's events get their own UIDs. Only the
+/// name is used: the start date and manager change as a plan is worked on, and a changed tag
+/// would give every event a new UID, duplicating them in a calendar that imports it again.
 fn project_tag(p: &Project) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    fn mix(h: u64, bytes: &[u8]) -> u64 {
-        bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-    }
-    let h = mix(OFFSET, p.name.as_bytes());
-    let h = mix(h ^ 0xff, p.manager.as_bytes());
-    mix(h ^ 0xfe, p.start.format("%Y-%m-%d").to_string().as_bytes())
+    p.name.trim().bytes().fold(OFFSET, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Escape a text value as RFC 5545 section 3.3.11 asks, and write it as real UTF-8 (UTF-8 is
@@ -132,6 +129,8 @@ fn esc(s: &str) -> String {
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
+            // other control characters aren't allowed in a text value (RFC 5545 section 3.3.11)
+            c if c.is_control() && c != '\t' => {}
             _ => out.push(c),
         }
     }
@@ -258,5 +257,21 @@ mod tests {
         uids.sort_unstable();
         uids.dedup();
         assert_eq!(uids.len(), events.len(), "UIDs are unique");
+    }
+
+    #[test]
+    fn uids_stay_when_the_plan_moves() {
+        let uids = |p: &Project| -> Vec<String> { events(&unfold(&export_at(p, stamp()))).iter().filter_map(|e| value(e, "UID:").map(String::from)).collect() };
+        let mut p = sample();
+        let before = uids(&p);
+        p.start += Duration::days(14);
+        p.manager = "Someone else".into();
+        p.schedule();
+        assert_eq!(uids(&p), before);
+    }
+
+    #[test]
+    fn control_characters_are_left_out() {
+        assert_eq!(esc("a\u{1}b\tc\u{7f}d\r\ne"), "ab\tcd\\ne");
     }
 }

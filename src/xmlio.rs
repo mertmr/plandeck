@@ -22,12 +22,34 @@ impl Node {
     pub fn txt(&self, n: &str) -> String {
         self.child(n).map(|c| c.text.trim().to_string()).unwrap_or_default()
     }
+    /// Text as written, with its leading and trailing spaces (names and notes).
+    pub fn txt_as_is(&self, n: &str) -> String {
+        self.child(n).map(|c| c.text.clone()).unwrap_or_default()
+    }
     pub fn int(&self, n: &str) -> Option<i64> {
         let t = self.txt(n);
         t.parse::<i64>().ok().or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
     }
+    /// A unique id (UID) as Microsoft Project keeps them, 0 to 2^31 - 1; None when missing or
+    /// out of that range, as a larger one wouldn't fit or would leave no room for new ones.
+    pub fn uid(&self, n: &str) -> Option<u32> {
+        self.int(n).filter(|u| (0..=i32::MAX as i64).contains(u)).map(|u| u as u32)
+    }
     pub fn num(&self, n: &str) -> Option<f64> {
-        self.txt(n).parse().ok()
+        self.txt(n).parse().ok().filter(|v: &f64| v.is_finite())
+    }
+}
+
+/// Longest duration or lag read from a file, in minutes: the 300 years dates can span. Larger
+/// values (or ones too large to count) would only break the schedule.
+pub(crate) const MAX_SPAN: i64 = 300 * 366 * 1440;
+
+/// Minutes read from a file, rounded and kept within `MAX_SPAN`.
+pub(crate) fn span(min: f64) -> i64 {
+    if min.is_nan() {
+        0
+    } else {
+        min.round().clamp(-MAX_SPAN as f64, MAX_SPAN as f64) as i64
     }
 }
 
@@ -40,7 +62,8 @@ fn unescape(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        if let Some(j) = rest.find(';') {
+        // the longest entity is "&#x10FFFF;": look no further for its ';'
+        if let Some(j) = rest.bytes().take(12).position(|b| b == b';') {
             let ent = &rest[1..j];
             let rep = match ent {
                 "amp" => Some('&'),
@@ -75,7 +98,9 @@ pub fn escape(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            '\t' | '\n' | '\r' => out.push(c),
+            // a raw CR would be read back as a line feed
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(c),
             c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => out.push(c),
         }
@@ -88,6 +113,9 @@ fn parse_time(s: &str, end: bool) -> Option<u16> {
     let mut it = s.trim().split(':');
     let h: u16 = it.next()?.trim().parse().ok()?;
     let m: u16 = it.next().unwrap_or("0").trim().parse().ok()?;
+    if h > 24 || m >= 60 {
+        return None;
+    }
     let v = h * 60 + m;
     Some(if end && v == 0 { 1440 } else { v.min(1440) })
 }
@@ -124,11 +152,11 @@ fn read_calendars(p: &Node) -> Vec<WorkCalendar> {
     let Some(cals) = p.child("Calendars") else { return vec![] };
     let mut out = vec![];
     for c in cals.all("Calendar") {
-        let Some(uid) = c.int("UID").filter(|u| *u >= 0) else { continue };
-        let base = c.int("BaseCalendarUID").filter(|b| *b >= 0 && *b != uid).map(|b| b as u32);
+        let Some(uid) = c.uid("UID") else { continue };
+        let base = c.uid("BaseCalendarUID").filter(|b| *b != uid);
         let is_base = c.int("IsBaseCalendar").map(|v| v == 1).unwrap_or(base.is_none());
         let mut cal = WorkCalendar {
-            uid: uid as u32,
+            uid,
             name: c.txt("Name"),
             base: if is_base { None } else { base },
             week: Default::default(),
@@ -247,6 +275,10 @@ fn exception_days(e: &Node) -> Vec<NaiveDate> {
     out
 }
 
+/// Elements nested deeper than this make a file unreadable (Project XML needs about 8); a
+/// deeper tree would overflow the stack when it is dropped.
+const MAX_DEPTH: usize = 256;
+
 pub fn parse_xml(src: &str) -> Result<Node, String> {
     let mut stack: Vec<Node> = vec![Node { name: "#root".into(), ..Default::default() }];
     let b = src.as_bytes();
@@ -283,6 +315,8 @@ pub fn parse_xml(src: &str) -> Result<Node, String> {
                 let node = Node { name, ..Default::default() };
                 if self_close {
                     stack.last_mut().unwrap().children.push(node);
+                } else if stack.len() > MAX_DEPTH {
+                    return Err("This XML file is nested too deeply to be a project file.".into());
                 } else {
                     stack.push(node);
                 }
@@ -351,7 +385,7 @@ pub(crate) fn parse_iso_dur(s: &str) -> Option<i64> {
             };
         }
     }
-    Some(total.round() as i64)
+    Some(span(total))
 }
 
 /// A custom field's value as Project XML keeps it, read into the form its column shows: costs
@@ -385,6 +419,15 @@ fn custom_to_xml(p: &Project, kind: CustomKind, v: &str) -> Option<(String, Opti
         CustomKind::Date => parse_datetime(v).map(|(d, t)| (xdt(d.and_time(t.unwrap_or_default())), None)),
         CustomKind::Duration => p.parse_dur(v).map(|m| (iso_dur(m), Some(duration_unit(m, p.minutes_per_day)))),
         CustomKind::Flag => flag_is_set(v).then(|| ("1".to_string(), None)),
+    }
+}
+
+/// A number as `short` writes it when that reads back exactly, else in full (1/3 stays 1/3).
+fn exact(short: String, v: f64) -> String {
+    if short.parse::<f64>() == Ok(v) {
+        short
+    } else {
+        v.to_string()
     }
 }
 
@@ -445,8 +488,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
     if !cals.is_empty() {
         proj.calendars = cals;
         proj.calendar_uid = p
-            .int("CalendarUID")
-            .map(|u| u as u32)
+            .uid("CalendarUID")
             .filter(|u| proj.calendars.iter().any(|c| c.uid == *u && c.is_base()))
             .or_else(|| proj.calendars.iter().find(|c| c.is_base()).map(|c| c.uid))
             .unwrap_or(proj.calendars[0].uid);
@@ -462,7 +504,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
     proj.days_per_month = p.int("DaysPerMonth").filter(|m| (1..=31).contains(m)).unwrap_or(20);
     let mpw = proj.minutes_per_week;
     let cal_uids: HashSet<u32> = proj.calendars.iter().map(|c| c.uid).collect();
-    let cal_ref = |n: &Node| n.int("CalendarUID").filter(|u| *u >= 0 && cal_uids.contains(&(*u as u32))).map(|u| u as u32);
+    let cal_ref = |n: &Node| n.uid("CalendarUID").filter(|u| cal_uids.contains(u));
     // custom task fields (extended attributes) with their names
     let mut ext_ids: Vec<u32> = vec![];
     if let Some(ea) = p.child("ExtendedAttributes") {
@@ -490,14 +532,24 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
     }
     let mut pct_lags: Vec<(usize, usize, f64)> = vec![];
     let mut file_starts: HashMap<u32, NaiveDateTime> = HashMap::new();
+    // tasks with a UID out of range or taken by an earlier task get new ones
+    let mut fresh = raw.iter().filter_map(|t| t.uid("UID")).max().unwrap_or(0) + 1;
+    let mut used: HashSet<u32> = HashSet::new();
     for t in &raw {
-        let uid = t.int("UID").unwrap_or(0) as u32;
-        if uid == 0 {
-            if proj.name.is_empty() {
-                proj.name = t.txt("Name");
+        let uid = match t.uid("UID") {
+            Some(0) => {
+                if proj.name.is_empty() {
+                    proj.name = t.txt("Name");
+                }
+                continue;
             }
-            continue;
-        }
+            Some(u) if used.insert(u) => u,
+            _ => {
+                fresh += 1;
+                used.insert(fresh - 1);
+                fresh - 1
+            }
+        };
         let dur = parse_iso_dur(&t.txt("Duration")).unwrap_or(0);
         // an elapsed duration ("2 edays" is PT48H) runs through nights and weekends: count only
         // its working share, as for elapsed lags below
@@ -506,11 +558,11 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
         } else {
             dur
         };
-        let mut task = Task::new(uid, &t.txt("Name"), dur);
+        let mut task = Task::new(uid, &t.txt_as_is("Name"), dur);
         task.level = t.int("OutlineLevel").unwrap_or(1).max(1) as u32;
         task.percent = t.int("PercentComplete").unwrap_or(0).clamp(0, 100) as u8;
         task.milestone = t.int("Milestone") == Some(1);
-        task.notes = t.txt("Notes");
+        task.notes = t.txt_as_is("Notes");
         task.task_type = TaskType::from_ms(t.int("Type").unwrap_or(0));
         task.effort_driven = t.int("EffortDriven") == Some(1);
         task.calendar = cal_ref(t);
@@ -532,10 +584,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
             file_starts.insert(uid, st);
         }
         for l in t.all("PredecessorLink") {
-            let pu = l.int("PredecessorUID").unwrap_or(-1);
-            if pu < 1 {
-                continue;
-            }
+            let Some(pu) = l.uid("PredecessorUID").filter(|u| *u > 0) else { continue };
             // LinkLag is in tenths of a minute (tenths of a percent for % lags).
             let raw_lag = l.num("LinkLag").unwrap_or(0.0) / 10.0;
             let lag = match l.int("LagFormat").unwrap_or(7) {
@@ -544,10 +593,10 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
                     0
                 }
                 // elapsed time runs through nights and weekends: count only its working share
-                4 | 6 | 8 | 10 | 12 | 36 | 38 | 40 | 42 | 44 => (raw_lag * mpw as f64 / (7.0 * 1440.0)).round() as i64,
-                _ => raw_lag.round() as i64,
+                4 | 6 | 8 | 10 | 12 | 36 | 38 | 40 | 42 | 44 => span(raw_lag * mpw as f64 / (7.0 * 1440.0)),
+                _ => span(raw_lag),
             };
-            task.preds.push(Link { pred: pu as u32, kind: LinkType::from_ms(l.int("Type").unwrap_or(1)), lag });
+            task.preds.push(Link { pred: pu, kind: LinkType::from_ms(l.int("Type").unwrap_or(1)), lag });
         }
         if let (Some(bs), Some(bf)) = t
             .all("Baseline")
@@ -560,7 +609,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
         if !ext_ids.is_empty() {
             task.custom = vec![String::new(); ext_ids.len()];
             for a in t.all("ExtendedAttribute") {
-                let id = a.int("FieldID").unwrap_or(0).max(0) as u32;
+                let id = a.int("FieldID").and_then(|i| u32::try_from(i).ok()).unwrap_or(0);
                 if let Some(k) = ext_ids.iter().position(|&x| x == id) {
                     task.custom[k] = custom_from_xml(proj.custom_fields[k].kind(), &a.txt("Value"), proj.minutes_per_day);
                 }
@@ -572,7 +621,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
     let durs: HashMap<u32, i64> = proj.tasks.iter().map(|t| (t.uid, t.duration)).collect();
     for (ti, li, pct) in pct_lags {
         let link = &mut proj.tasks[ti].preds[li];
-        link.lag = (durs.get(&link.pred).copied().unwrap_or(0) as f64 * pct / 100.0).round() as i64;
+        link.lag = span(durs.get(&link.pred).copied().unwrap_or(0) as f64 * pct / 100.0);
     }
     proj.normalize_levels();
     let uids: HashSet<u32> = proj.tasks.iter().map(|t| t.uid).collect();
@@ -583,12 +632,12 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
     proj.drop_direct_cycles();
     if let Some(rn) = p.child("Resources") {
         for r in rn.all("Resource") {
-            let uid = r.int("UID").unwrap_or(0);
+            let uid = r.uid("UID").unwrap_or(0);
             let name = r.txt("Name");
             if uid < 1 || name.is_empty() || r.int("IsNull") == Some(1) {
                 continue;
             }
-            let mut res = Resource::new(uid as u32, &name);
+            let mut res = Resource::new(uid, &name);
             let ini = r.txt("Initials");
             if !ini.is_empty() {
                 res.initials = ini;
@@ -610,24 +659,24 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
     if let Some(an) = p.child("Assignments") {
         let idx: HashMap<u32, usize> = proj.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
         for a in an.all("Assignment") {
-            let tu = a.int("TaskUID").unwrap_or(-1);
-            let ru = a.int("ResourceUID").unwrap_or(-1);
-            let Some(&kind) = kinds.get(&(ru.max(0) as u32)) else { continue };
+            let tu = a.uid("TaskUID").unwrap_or(0);
+            let ru = a.uid("ResourceUID").unwrap_or(0);
+            let Some(&kind) = kinds.get(&ru) else { continue };
             if tu < 1 || ru < 1 {
                 continue;
             }
-            if let Some(&i) = idx.get(&(tu as u32)) {
+            if let Some(&i) = idx.get(&tu) {
                 let t = &mut proj.tasks[i];
-                if t.has_resource(ru as u32) {
+                if t.has_resource(ru) {
                     continue;
                 }
                 let units = a.num("Units").unwrap_or(1.0).max(0.0);
                 let work = if kind == ResKind::Work {
-                    parse_iso_dur(&a.txt("Work")).unwrap_or((t.duration as f64 * units).round() as i64)
+                    parse_iso_dur(&a.txt("Work")).unwrap_or_else(|| span(t.duration as f64 * units))
                 } else {
                     0
                 };
-                t.assignments.push(Assignment::new(ru as u32, units, work));
+                t.assignments.push(Assignment::new(ru, units, work));
             }
         }
     }
@@ -842,7 +891,7 @@ pub fn write_mspdi(p: &Project) -> String {
     for (i, r) in p.resources.iter().enumerate() {
         let _ = write!(
             s,
-            "<Resource><UID>{}</UID><ID>{}</ID><Name>{}</Name><Type>{}</Type><IsNull>0</IsNull><Initials>{}</Initials><Group>{}</Group><MaxUnits>{:.2}</MaxUnits><StandardRate>{:.2}</StandardRate><StandardRateFormat>2</StandardRateFormat><CostPerUse>{:.2}</CostPerUse>",
+            "<Resource><UID>{}</UID><ID>{}</ID><Name>{}</Name><Type>{}</Type><IsNull>0</IsNull><Initials>{}</Initials><Group>{}</Group><MaxUnits>{}</MaxUnits><StandardRate>{:.2}</StandardRate><StandardRateFormat>2</StandardRateFormat><CostPerUse>{:.2}</CostPerUse>",
             r.uid,
             i + 1,
             escape(&r.name),
@@ -853,7 +902,7 @@ pub fn write_mspdi(p: &Project) -> String {
             },
             escape(&r.initials),
             escape(&r.group),
-            r.max_units,
+            exact(format!("{:.2}", r.max_units), r.max_units),
             r.rate,
             r.cost_per_use
         );
@@ -884,7 +933,7 @@ pub fn write_mspdi(p: &Project) -> String {
             if let Some(w) = work {
                 let _ = write!(s, "<RemainingWork>{}</RemainingWork>", iso_dur(w - w * pct / 100));
             }
-            let _ = write!(s, "<Start>{}</Start><Units>{}</Units>", xdt(t.start), fmt_num(a.units));
+            let _ = write!(s, "<Start>{}</Start><Units>{}</Units>", xdt(t.start), exact(fmt_num(a.units), a.units));
             if let Some(w) = work {
                 let _ = write!(s, "<Work>{}</Work>", iso_dur(w));
             }
@@ -899,7 +948,7 @@ pub fn write_mspdi(p: &Project) -> String {
 
 /// Export the task list as CSV (opens in any spreadsheet).
 pub fn write_csv(p: &Project) -> String {
-    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let q = |s: &str| format!("\"{}\"", crate::csv::guard(s).replace('"', "\"\""));
     let mut out = String::from("ID,WBS,Task Name,Duration,Start,Finish,Predecessors,Resource Names,% Complete,Cost");
     for f in &p.custom_fields {
         out.push(',');
@@ -1126,5 +1175,81 @@ pub(crate) mod tests {
         }
         bad.push_str(rest);
         assert!(read_mspdi(&bad, "x").is_ok());
+    }
+
+    /// The first `<tag>` value of a file replaced by `v`.
+    fn set_first(xml: &str, tag: &str, v: &str) -> String {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let i = xml.find(&open).unwrap() + open.len();
+        let j = xml[i..].find(&close).unwrap() + i;
+        format!("{}{v}{}", &xml[..i], &xml[j..])
+    }
+
+    #[test]
+    fn huge_lags_and_durations_are_kept_in_range() {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.schedule();
+        let xml = write_mspdi(&p);
+        for (lag, format) in [("1e30", "7"), ("-1e30", "7"), ("1e30", "20"), ("-99999999999999999999", "8")] {
+            let bad = set_first(&set_first(&xml, "LinkLag", lag), "LagFormat", format);
+            let back = read_mspdi(&bad, "x").unwrap();
+            assert!(back.tasks.iter().flat_map(|t| &t.preds).all(|l| l.lag.abs() <= MAX_SPAN), "{lag} {format}");
+        }
+        let back = read_mspdi(&xml.replace("<Duration>PT", "<Duration>PT99999999999999999999999H"), "x").unwrap();
+        assert!(back.tasks.iter().filter(|t| !t.summary).all(|t| t.duration == MAX_SPAN));
+    }
+
+    #[test]
+    fn deep_nesting_and_many_ampersands_dont_crash_or_hang() {
+        assert!(parse_xml(&"<a>".repeat(100_000)).is_err());
+        let amps = "&".repeat(2_000_000);
+        let n = parse_xml(&format!("<a>{amps}</a>")).unwrap();
+        assert_eq!(n.children[0].text.len(), amps.len());
+        assert_eq!(unescape("&amp;&#x41;&#66;&bogus;&"), "&AB&bogus;&");
+    }
+
+    #[test]
+    fn times_out_of_range_are_rejected() {
+        assert_eq!(parse_time("1093:00:00", false), None);
+        assert_eq!(parse_time("08:75:00", false), None);
+        assert_eq!(parse_time("24:00:00", true), Some(1440));
+        assert_eq!(parse_time("00:00:00", true), Some(1440));
+        assert_eq!(parse_time("17:30:00", true), Some(1050));
+    }
+
+    #[test]
+    fn out_of_range_uids_get_new_ones() {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.schedule();
+        let (a, b) = (p.tasks[0].uid, p.tasks[1].uid);
+        let xml = write_mspdi(&p)
+            .replace(&format!("<Task><UID>{a}</UID>"), "<Task><UID>4294967296</UID>")
+            .replace(&format!("<Task><UID>{b}</UID>"), "<Task><UID>4294967295</UID>");
+        let back = read_mspdi(&xml, "x").unwrap();
+        assert_eq!(back.tasks.len(), p.tasks.len());
+        assert_eq!(back.tasks[0].name, p.tasks[0].name);
+        let uids: HashSet<u32> = back.tasks.iter().map(|t| t.uid).collect();
+        assert_eq!(uids.len(), back.tasks.len());
+        assert!(!uids.contains(&0));
+        assert!(back.next_uid > *uids.iter().max().unwrap());
+    }
+
+    #[test]
+    fn names_notes_and_units_come_back_exactly() {
+        let mut p = Project::sample(d(2026, 12, 4));
+        p.tasks[1].name = "  Indented name ".into();
+        p.tasks[1].notes = " first\r\nsecond\rthird \n".into();
+        p.resources[0].max_units = 1.0 / 3.0;
+        p.tasks[3].assignments[0].units = 2.0 / 3.0;
+        p.schedule();
+        let xml = write_mspdi(&p);
+        assert!(xml.contains("first&#13;\nsecond&#13;third"));
+        assert!(xml.contains("<MaxUnits>0.3333333333333333</MaxUnits>"));
+        assert!(xml.contains("<MaxUnits>1.00</MaxUnits>"), "exact values are written as before");
+        let back = read_mspdi(&xml, "x").unwrap();
+        assert_eq!(back.tasks[1].name, p.tasks[1].name);
+        assert_eq!(back.tasks[1].notes, p.tasks[1].notes);
+        assert_eq!(back.resources[0].max_units, p.resources[0].max_units);
+        assert_eq!(back.tasks[3].assignments[0].units, p.tasks[3].assignments[0].units);
     }
 }
