@@ -276,6 +276,18 @@ pub struct Task {
     pub slack: i64,
     #[serde(skip)]
     pub overallocated: bool,
+    /// The task's own type, duration and % complete from before it became a summary task (whose
+    /// values the scheduler rolls up from its subtasks), for when it is a normal task again.
+    #[serde(skip)]
+    pub own: Option<OwnValues>,
+}
+
+/// What a summary task keeps of its own (see `Task::own`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnValues {
+    pub task_type: TaskType,
+    pub duration: i64,
+    pub percent: u8,
 }
 
 impl Task {
@@ -313,6 +325,7 @@ impl Task {
             critical: false,
             slack: 0,
             overallocated: false,
+            own: None,
         }
     }
     pub fn is_milestone(&self) -> bool {
@@ -630,7 +643,8 @@ pub fn fmt_custom_date(d: NaiveDateTime) -> String {
 /// so that reading it back gives the same number of minutes.
 pub fn fmt_custom_duration(min: i64, mpd: i64) -> String {
     let mpd = mpd.max(1);
-    let exact = |unit: i64| (min * 100) % unit == 0;
+    // i128 so a huge duration can't overflow
+    let exact = |unit: i64| (min as i128 * 100) % unit as i128 == 0;
     if exact(mpd) {
         fmt_duration_in(min, mpd)
     } else if exact(60) {
@@ -644,9 +658,10 @@ pub fn fmt_custom_duration(min: i64, mpd: i64) -> String {
 /// The unit Microsoft Project shows a custom duration in, as its files code units (7 days,
 /// 5 hours, 3 minutes): the one `fmt_custom_duration` uses.
 pub fn duration_unit(min: i64, mpd: i64) -> u16 {
-    if (min * 100) % mpd.max(1) == 0 {
+    let min = min as i128 * 100;
+    if min % mpd.max(1) as i128 == 0 {
         7
-    } else if (min * 100) % 60 == 0 {
+    } else if min % 60 == 0 {
         5
     } else {
         3
@@ -699,7 +714,7 @@ pub fn fmt_lag_in(min: i64, mpd: i64, mpw: i64) -> String {
         return String::new();
     }
     let sign = if min > 0 { "+" } else { "-" };
-    let a = min.abs();
+    let a = min.saturating_abs();
     let mpd = mpd.max(1);
     if mpw > 0 && a % mpw == 0 {
         let w = a / mpw;
@@ -781,7 +796,7 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
     ];
     for f in fmts {
         if let Ok(d) = NaiveDate::parse_from_str(s, f) {
-            return Some(d);
+            return Some(two_digit_year(d));
         }
     }
     // try ISO datetime ("2026-12-07T08:00:00", "2026-12-07 08:00"), but not a date followed by
@@ -797,6 +812,16 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
     None
 }
 
+/// `%Y` also takes a year of one or two digits ("12/5/25"): read it the way `%y` does, as
+/// 2000–2069 or 1970–1999, not as the year 25.
+fn two_digit_year(d: NaiveDate) -> NaiveDate {
+    match d.year() {
+        y @ 0..=69 => d.with_year(2000 + y).unwrap_or(d),
+        y @ 70..=99 => d.with_year(1900 + y).unwrap_or(d),
+        _ => d,
+    }
+}
+
 /// A date with an optional time ("2026-12-07 13:30", "Mon 07 Dec 2026 13:30"). Without a time
 /// the result has none (`None` in the second place).
 pub fn parse_datetime(s: &str) -> Option<(NaiveDate, Option<chrono::NaiveTime>)> {
@@ -809,8 +834,12 @@ pub fn parse_datetime(s: &str) -> Option<(NaiveDate, Option<chrono::NaiveTime>)>
         }
     }
     if let Some((d, t)) = s.split_once('T') {
-        if let (Some(date), Ok(time)) = (parse_date(d), chrono::NaiveTime::parse_from_str(&t[..t.len().min(5)], "%H:%M")) {
-            return Some((date, Some(time)));
+        if let Some(date) = parse_date(d) {
+            // the first five characters ("08:00" of "08:00:00"), never cutting one in half
+            let hm = t.char_indices().nth(5).map_or(t, |(k, _)| &t[..k]);
+            if let Ok(time) = chrono::NaiveTime::parse_from_str(hm, "%H:%M") {
+                return Some((date, Some(time)));
+            }
         }
     }
     parse_date(s).map(|d| (d, None))
@@ -1535,10 +1564,20 @@ impl Project {
     pub fn schedule(&mut self) {
         let n = self.tasks.len();
         for i in 0..n {
-            self.tasks[i].summary = i + 1 < n && self.tasks[i + 1].level > self.tasks[i].level;
-            if self.tasks[i].summary {
+            let summary = i + 1 < n && self.tasks[i + 1].level > self.tasks[i].level;
+            let t = &mut self.tasks[i];
+            t.summary = summary;
+            if summary {
+                // the rollups below replace the task's own values: keep those for later
+                if t.own.is_none() {
+                    t.own = Some(OwnValues { task_type: t.task_type, duration: t.duration, percent: t.percent });
+                }
                 // Project treats every summary task as fixed duration
-                self.tasks[i].task_type = TaskType::FixedDuration;
+                t.task_type = TaskType::FixedDuration;
+            } else if let Some(o) = t.own.take() {
+                t.task_type = o.task_type;
+                t.duration = o.duration;
+                t.percent = o.percent;
             }
         }
         let mut plan = Plan::new(self);
@@ -1567,19 +1606,30 @@ impl Project {
                 let mut sl = i64::MAX;
                 let mut work_done = 0.0;
                 let mut work_total = 0.0;
+                let (mut leaves, mut pct_sum) = (0.0, 0.0);
                 for j in i + 1..end {
                     if !self.tasks[j].summary {
                         crit |= self.tasks[j].critical;
                         sl = sl.min(self.tasks[j].slack);
-                        let d = self.tasks[j].duration.max(1) as f64;
+                        // weighted by duration, so milestones count for nothing, as in Project
+                        let d = self.tasks[j].duration.max(0) as f64;
                         work_total += d;
                         work_done += d * self.tasks[j].percent as f64 / 100.0;
+                        leaves += 1.0;
+                        pct_sum += self.tasks[j].percent as f64;
                     }
                 }
                 let t = &mut self.tasks[i];
                 t.critical = crit;
                 t.slack = if sl == i64::MAX { 0 } else { sl };
-                t.percent = if work_total > 0.0 { (work_done / work_total * 100.0).round() as u8 } else { 0 };
+                t.percent = if work_total > 0.0 {
+                    (work_done / work_total * 100.0).round() as u8
+                } else if leaves > 0.0 {
+                    // only milestones: their plain average
+                    (pct_sum / leaves).round() as u8
+                } else {
+                    0
+                };
             }
         }
         self.compute_overallocation();
@@ -1739,6 +1789,11 @@ impl Project {
             let pred_uid = self.tasks[id - 1].uid;
             if id - 1 == ti {
                 return Err("A task can't be linked to itself".into());
+            }
+            // as in Microsoft Project: a summary task's finish comes from its subtasks
+            let is_summary = ti + 1 < self.tasks.len() && self.tasks[ti + 1].level > self.tasks[ti].level;
+            if is_summary && matches!(kind, LinkType::FF | LinkType::SF) {
+                return Err("A summary task can't have a finish-to-finish or start-to-finish predecessor".into());
             }
             out.push(Link { pred: pred_uid, kind, lag });
         }
@@ -2052,11 +2107,13 @@ impl Project {
         let at = at.min(self.tasks.len());
         let shift = level.max(1) as i64 - 1;
 
-        let mut new_uids: HashMap<u32, u32> = HashMap::new();
-        for t in &clip.tasks {
-            let uid = self.alloc_uid();
-            new_uids.insert(t.uid, uid);
+        // new uids in a row after the highest one in use, found once
+        let first = self.alloc_uid();
+        let mut new_uids: HashMap<u32, u32> = HashMap::with_capacity(clip.tasks.len());
+        for (k, t) in clip.tasks.iter().enumerate() {
+            new_uids.insert(t.uid, first + k as u32);
         }
+        self.next_uid = first + clip.tasks.len() as u32;
 
         // People are matched by name; someone missing from this plan is added so work and costs
         // aren't lost. Their own calendar from the other plan isn't carried over.
@@ -2121,7 +2178,11 @@ impl Project {
             pasted.push(t);
         }
 
-        for t in pasted.iter_mut() {
+        // links to tasks outside the copy, by pasted row and place among its links; they are
+        // checked for loops once the copies are in place
+        let rows = self.rows_by_uid();
+        let mut outside: Vec<(usize, usize, Link)> = vec![];
+        for (k, t) in pasted.iter_mut().enumerate() {
             let mut preds = Vec::with_capacity(t.preds.len());
             for l in &t.preds {
                 let mut l = l.clone();
@@ -2134,21 +2195,33 @@ impl Project {
                     // Keep a link to a task that is still here, but only if it is the same task
                     // the copy came from (same uid and name), never a coincidence in another plan.
                     let same = clip.linked.get(&l.pred).is_some_and(|name| {
-                        self.index_of_uid(l.pred).is_some_and(|j| &self.tasks[j].name == name)
+                        rows.get(&l.pred).is_some_and(|&j| &self.tasks[j].name == name)
                     });
-                    if !same {
-                        continue;
+                    if same {
+                        outside.push((at + k, preds.len(), l));
                     }
+                    continue;
                 }
                 preds.push(l);
             }
             t.preds = preds;
         }
 
-        for (k, t) in pasted.into_iter().enumerate() {
-            self.tasks.insert(at + k, t);
-        }
+        self.tasks.splice(at..at, pasted);
         self.normalize_levels();
+        // A copy pasted inside the task it was linked to, or after its own successors, would be
+        // linked to its own summary task or make a loop: such a link isn't kept.
+        let mut added = (usize::MAX, 0);
+        for (row, pos, l) in outside {
+            if added.0 != row {
+                added = (row, 0);
+            }
+            let uid = self.tasks[row].uid;
+            if !self.creates_cycle(l.pred, uid) {
+                self.tasks[row].preds.insert(pos + added.1, l);
+                added.1 += 1;
+            }
+        }
         clip.roots().into_iter().map(|k| at + k).collect()
     }
 }
@@ -2237,6 +2310,7 @@ struct Plan<'a> {
     eff: Vec<Vec<(usize, LinkType, i64)>>,
     /// Earliest start set by the constraints of a leaf's summary tasks.
     floor: Vec<Option<NaiveDateTime>>,
+    parents: Vec<Option<usize>>,
     children: Vec<Vec<usize>>,
     order: Vec<usize>,
     cycle: bool,
@@ -2253,7 +2327,8 @@ impl<'a> Plan<'a> {
     fn new(p: &'a Project) -> Plan<'a> {
         let n = p.tasks.len();
         let parents = p.parents();
-        let uid_idx: HashMap<u32, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
+        // with the same UID twice, the first task, as `index_of_uid` finds it
+        let uid_idx = p.rows_by_uid();
         let cal_exists = |u: u32| p.calendars.iter().any(|c| c.uid == u);
 
         // calendars
@@ -2321,6 +2396,11 @@ impl<'a> Plan<'a> {
             let mut j = Some(i);
             while let Some(k) = j {
                 for l in &p.tasks[k].preds {
+                    // Project allows no finish-to-finish or start-to-finish link to a summary
+                    // task (its finish comes from its subtasks); one read from a file is ignored
+                    if k != i && matches!(l.kind, LinkType::FF | LinkType::SF) {
+                        continue;
+                    }
                     if let Some(&pi) = uid_idx.get(&l.pred) {
                         eff[i].push((pi, l.kind, l.lag));
                     }
@@ -2373,6 +2453,7 @@ impl<'a> Plan<'a> {
             own,
             eff,
             floor,
+            parents,
             children,
             order,
             cycle,
@@ -2483,25 +2564,36 @@ impl<'a> Plan<'a> {
     fn backward(&mut self) {
         let n = self.p.tasks.len();
         let pf = (0..n).map(|i| self.finish[i]).max().unwrap_or(self.proj_start);
-        // successors of each leaf (links to or from summary tasks apply to all their leaves)
+        // successors of each task (a link from a summary task stays on the summary task)
         let mut succ: Vec<Vec<(usize, LinkType, i64)>> = vec![vec![]; n];
         for s in 0..n {
             for &(p, kind, lag) in &self.eff[s] {
-                if self.p.tasks[p].summary {
-                    for q in p + 1..self.p.subtree_end(p) {
-                        if !self.p.tasks[q].summary {
-                            succ[q].push((s, kind, lag));
-                        }
-                    }
-                } else {
-                    succ[p].push((s, kind, lag));
-                }
+                succ[p].push((s, kind, lag));
             }
         }
+        // What links from a summary task (or one above it) allow: the latest finish, which holds
+        // for all its subtasks, and the latest start, which holds for the subtasks it starts with.
+        let mut sum_lf: Vec<Option<NaiveDateTime>> = vec![None; n];
+        let mut sum_ls: Vec<Option<NaiveDateTime>> = vec![None; n];
+        let min = |a: Option<NaiveDateTime>, b: NaiveDateTime| Some(a.map_or(b, |a| a.min(b)));
         for k in (0..self.order.len()).rev() {
             let i = self.order[k];
             let t = &self.p.tasks[i];
+            let parent = self.parents[i];
             if t.summary {
+                let mut f = parent.and_then(|q| sum_lf[q]);
+                let mut st = parent.filter(|&q| self.start[q] == self.start[i]).and_then(|q| sum_ls[q]);
+                for &(s, kind, lag) in &succ[i] {
+                    let lc = &self.pool[self.own[s]];
+                    match kind {
+                        LinkType::FS => f = min(f, lc.add(self.ls[s], -lag)),
+                        LinkType::FF => f = min(f, lc.add(self.lf[s], -lag)),
+                        LinkType::SS => st = min(st, lc.add(self.ls[s], -lag)),
+                        LinkType::SF => st = min(st, lc.add(self.lf[s], -lag)),
+                    }
+                }
+                sum_lf[i] = f;
+                sum_ls[i] = st;
                 continue;
             }
             let dur = t.duration.max(0);
@@ -2515,6 +2607,14 @@ impl<'a> Plan<'a> {
                     LinkType::SF => self.finish_of(i, lc.add(self.lf[s], -lag), dur),
                 };
                 lf = lf.min(c);
+            }
+            if let Some(q) = parent {
+                if let Some(f) = sum_lf[q] {
+                    lf = lf.min(f);
+                }
+                if let (Some(st), true) = (sum_ls[q], self.start[q] == self.start[i]) {
+                    lf = lf.min(self.finish_of(i, st, dur));
+                }
             }
             match (t.constraint_kind(), t.constraint) {
                 (ConstraintType::Mso | ConstraintType::Mfo, Some(_)) => lf = lf.min(self.finish[i]),
@@ -2765,5 +2865,163 @@ mod tests {
             assert_eq!(ok(k, "  "), "");
             assert!(p.custom_input(k, "banana").is_err(), "column {k}");
         }
+    }
+
+    /// Tasks from (name, outline level, days), with uids 1, 2, 3 ... in row order.
+    fn outline(rows: &[(&str, u32, i64)]) -> Project {
+        let mut p = Project::new_blank(d(2026, 12, 7));
+        for &(name, level, days) in rows {
+            let uid = p.alloc_uid();
+            let mut t = Task::new(uid, name, days * DAY_MIN);
+            t.level = level;
+            p.tasks.push(t);
+        }
+        p
+    }
+
+    #[test]
+    fn dates_with_odd_text_or_short_years() {
+        // a non-ASCII character where the time would be cut doesn't panic
+        assert_eq!(parse_datetime("Tür öffnen"), None);
+        assert_eq!(parse_datetime("TBD – next sprint"), None);
+        assert_eq!(parse_datetime("2026-12-07T08:00:00"), Some((d(2026, 12, 7), chrono::NaiveTime::from_hms_opt(8, 0, 0))));
+        // two-digit years are this century (or the last), four-digit ones stay as typed
+        assert_eq!(parse_date("12/5/25"), Some(d(2025, 12, 5)));
+        assert_eq!(parse_date("5 Dec 25"), Some(d(2025, 12, 5)));
+        assert_eq!(parse_date("Dec 5 25"), Some(d(2025, 12, 5)));
+        assert_eq!(parse_date("31.12.99"), Some(d(1999, 12, 31)));
+        assert_eq!(parse_date("5 Dec 2025"), Some(d(2025, 12, 5)));
+        assert_eq!(parse_date("12/05/2025"), Some(d(2025, 12, 5)));
+        assert_eq!(parse_date("Fri 05 Dec 1975"), Some(d(1975, 12, 5)));
+    }
+
+    #[test]
+    fn huge_lengths_do_not_overflow() {
+        assert!(!fmt_custom_duration(i64::MAX, DAY_MIN).is_empty());
+        assert_eq!(duration_unit(i64::MAX, DAY_MIN), 3);
+        assert!(!fmt_lag_in(i64::MIN, DAY_MIN, 5 * DAY_MIN).is_empty());
+        let p = chain();
+        let big = p.parse_dur("99999999999999999999d").unwrap();
+        assert!(!fmt_custom_duration(big, DAY_MIN).is_empty());
+    }
+
+    #[test]
+    fn a_start_link_from_a_summary_holds_only_the_subtasks_it_starts_with() {
+        // Phase { A 2d, B 2d after A }, C 10d starting with Phase
+        let mut p = outline(&[("Phase", 1, 0), ("A", 2, 2), ("B", 2, 2), ("C", 1, 10)]);
+        p.tasks[2].preds.push(Link { pred: 2, kind: LinkType::FS, lag: 0 });
+        p.tasks[3].preds.push(Link { pred: 1, kind: LinkType::SS, lag: 0 });
+        p.schedule();
+        assert!(p.tasks[1].critical, "A starts the phase that C starts with");
+        assert_eq!(p.tasks[2].slack, 6 * DAY_MIN);
+        assert!(!p.tasks[2].critical);
+        // a link from the phase's finish still holds every subtask
+        p.tasks[3].preds[0].kind = LinkType::FS;
+        p.schedule();
+        assert!(p.tasks[1].critical && p.tasks[2].critical);
+        assert_eq!(p.tasks[2].slack, 0);
+    }
+
+    #[test]
+    fn a_summary_task_has_no_finish_links_into_it() {
+        // Phase { A 1d, B 1d }, X 5d
+        let mut p = outline(&[("Phase", 1, 0), ("A", 2, 1), ("B", 2, 1), ("X", 1, 5)]);
+        p.schedule();
+        assert!(p.parse_preds(0, "4FF").is_err());
+        assert!(p.parse_preds(0, "4SF").is_err());
+        assert!(p.parse_preds(0, "4SS").is_ok());
+        assert!(p.parse_preds(1, "4FF").is_ok());
+        // one read from a file is ignored, as Microsoft Project does
+        p.tasks[0].preds.push(Link { pred: 4, kind: LinkType::FF, lag: 0 });
+        p.schedule();
+        assert_eq!(p.tasks[1].start, dt(2026, 12, 7, 8));
+        assert_eq!(p.tasks[2].start, dt(2026, 12, 7, 8));
+    }
+
+    #[test]
+    fn links_from_summaries_scale_with_the_tasks() {
+        // ten phases of 300 tasks, each phase after the one before
+        let mut rows = vec![];
+        for _ in 0..10 {
+            rows.push(("Phase", 1, 0));
+            for _ in 0..300 {
+                rows.push(("Task", 2, 1));
+            }
+        }
+        let mut p = outline(&rows);
+        for k in 1..10 {
+            let prev = p.tasks[(k - 1) * 301].uid;
+            p.tasks[k * 301].preds.push(Link { pred: prev, kind: LinkType::FS, lag: 0 });
+        }
+        p.schedule();
+        let last = &p.tasks[9 * 301 + 1];
+        assert_eq!(last.start, p.tasks[8 * 301].finish + Duration::hours(15));
+        assert!(p.tasks.iter().filter(|t| !t.summary).all(|t| t.critical));
+    }
+
+    #[test]
+    fn a_task_gets_its_own_values_back_when_it_stops_being_a_summary() {
+        let mut p = outline(&[("X", 1, 5), ("Y", 1, 2)]);
+        p.tasks[0].task_type = TaskType::FixedUnits;
+        p.tasks[1].percent = 40;
+        p.tasks[1].actual_start = Some(dt(2026, 12, 7, 8));
+        p.schedule();
+        // indent Y under X
+        p.tasks[1].level = 2;
+        p.schedule();
+        assert_eq!((p.tasks[0].task_type, p.tasks[0].duration, p.tasks[0].percent), (TaskType::FixedDuration, 2 * DAY_MIN, 40));
+        // and outdent it again
+        p.tasks[1].level = 1;
+        p.schedule();
+        assert_eq!((p.tasks[0].task_type, p.tasks[0].duration, p.tasks[0].percent), (TaskType::FixedUnits, 5 * DAY_MIN, 0));
+        assert!(!p.tasks[0].summary && p.tasks[0].own.is_none());
+    }
+
+    #[test]
+    fn milestones_do_not_count_toward_a_summary_percent_complete() {
+        let mut p = outline(&[("Phase", 1, 0), ("A", 2, 0), ("Done", 2, 0)]);
+        p.tasks[1].duration = 60;
+        p.tasks[1].percent = 100;
+        p.tasks[2].milestone = true;
+        p.schedule();
+        assert_eq!(p.tasks[0].percent, 100);
+        // only milestones: their average
+        p.tasks[1].duration = 0;
+        p.schedule();
+        assert_eq!(p.tasks[0].percent, 50);
+    }
+
+    #[test]
+    fn a_repeated_uid_links_to_the_first_task_with_it() {
+        let mut p = outline(&[("A", 1, 2), ("A again", 1, 5), ("B", 1, 1)]);
+        p.tasks[1].uid = 1;
+        p.tasks[2].preds.push(Link { pred: 1, kind: LinkType::FS, lag: 0 });
+        p.schedule();
+        assert_eq!(p.index_of_uid(1), Some(0));
+        assert_eq!(p.tasks[2].start, dt(2026, 12, 9, 8));
+    }
+
+    #[test]
+    fn a_pasted_copy_is_not_linked_to_its_own_summary() {
+        // Design { A }, Review after Design
+        let mut p = outline(&[("Design", 1, 0), ("A", 2, 1), ("Review", 1, 1)]);
+        p.tasks[2].preds.push(Link { pred: 1, kind: LinkType::FS, lag: 0 });
+        p.schedule();
+        let clip = p.copy_rows(&[2]);
+        // pasted inside Design, the copy would follow its own summary task
+        let rows = p.paste_rows(&clip, 2, 2);
+        assert_eq!(rows, vec![2]);
+        assert_eq!(p.tasks[2].level, 2);
+        assert!(p.tasks[2].preds.is_empty());
+        // pasted after it, the link stays
+        let rows = p.paste_rows(&clip, p.tasks.len(), 1);
+        assert_eq!(p.tasks[rows[0]].preds, vec![Link { pred: 1, kind: LinkType::FS, lag: 0 }]);
+        p.schedule();
+        assert!(!p.cycle_warning);
+        // every copy got its own uid
+        let mut uids: Vec<u32> = p.tasks.iter().map(|t| t.uid).collect();
+        uids.sort_unstable();
+        uids.dedup();
+        assert_eq!(uids.len(), p.tasks.len());
     }
 }
