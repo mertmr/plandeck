@@ -307,7 +307,8 @@ fn parse_dt(s: &str) -> Option<NaiveDateTime> {
     let s = s.trim();
     NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
         .ok()
-        .or_else(|| NaiveDateTime::parse_from_str(&s[..s.len().min(16)], "%Y-%m-%dT%H:%M").ok())
+        .or_else(|| NaiveDateTime::parse_from_str(s.get(..16).unwrap_or(s), "%Y-%m-%dT%H:%M").ok())
+        .filter(|d| crate::model::date_in_range(d.date()))
 }
 
 /// "PT8H0M0S" -> minutes
@@ -464,6 +465,13 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
             continue;
         }
         let dur = parse_iso_dur(&t.txt("Duration")).unwrap_or(0);
+        // an elapsed duration ("2 edays" is PT48H) runs through nights and weekends: count only
+        // its working share, as for elapsed lags below
+        let dur = if matches!(t.int("DurationFormat"), Some(4 | 6 | 8 | 10 | 12 | 36 | 38 | 40 | 42 | 44)) {
+            (dur as f64 * mpw as f64 / (7.0 * 1440.0)).round() as i64
+        } else {
+            dur
+        };
         let mut task = Task::new(uid, &t.txt("Name"), dur);
         task.level = t.int("OutlineLevel").unwrap_or(1).max(1) as u32;
         task.percent = t.int("PercentComplete").unwrap_or(0).clamp(0, 100) as u8;
@@ -546,7 +554,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
         let links = std::mem::take(&mut proj.tasks[k].preds);
         for l in links {
             let su = proj.tasks[k].uid;
-            if !proj.creates_cycle(l.pred, su) {
+            if !proj.creates_direct_cycle(l.pred, su) {
                 proj.tasks[k].preds.push(l);
             }
         }
@@ -870,9 +878,22 @@ pub fn write_csv(p: &Project) -> String {
     let mut out = String::from("ID,WBS,Task Name,Duration,Start,Finish,Predecessors,Resource Names,% Complete,Cost");
     for f in &p.custom_fields {
         out.push(',');
-        out.push_str(&q(&f.name));
+        let suffix = if crate::csv::is_known_heading(&f.name) { crate::csv::CUSTOM_SUFFIX } else { "" };
+        out.push_str(&q(&format!("{}{suffix}", f.name)));
     }
     out.push('\n');
+    // durations in the plan's own day length, as the grid and the lags show them, and in hours
+    // or minutes when a number of days with two decimals wouldn't read back exactly
+    let dur = |min: i64| {
+        let days = p.fmt_dur(min);
+        if p.parse_dur(&days) == Some(min) {
+            days
+        } else if min % 60 == 0 || p.parse_dur(&format!("{} hrs", fmt_num(min as f64 / 60.0))) == Some(min) {
+            format!("{} hrs", fmt_num(min as f64 / 60.0))
+        } else {
+            format!("{min} mins")
+        }
+    };
     let wbs = p.wbs_numbers();
     let roll = p.rollup_cost_work();
     for (i, t) in p.tasks.iter().enumerate() {
@@ -882,7 +903,7 @@ pub fn write_csv(p: &Project) -> String {
             i + 1,
             q(&wbs[i]),
             q(&format!("{}{}", "  ".repeat(t.level as usize - 1), t.name)),
-            q(&fmt_duration(t.duration)),
+            q(&dur(t.duration)),
             t.start.format("%Y-%m-%d %H:%M"),
             t.finish.format("%Y-%m-%d %H:%M"),
             q(&p.pred_text(t)),
@@ -1064,5 +1085,20 @@ pub(crate) mod tests {
                 assert_eq!(x.constraint, y.constraint, "{}", x.name);
             }
         }
+    }
+
+    #[test]
+    fn a_malformed_date_is_ignored() {
+        let xml = write_mspdi(&Project::sample(d(2026, 12, 4)));
+        let mut bad = String::new();
+        let mut rest = xml.as_str();
+        while let Some(i) = rest.find("<Start>") {
+            let j = rest[i..].find("</Start>").unwrap() + i;
+            bad.push_str(&rest[..i + 7]);
+            bad.push_str("2026年12月15日");
+            rest = &rest[j..];
+        }
+        bad.push_str(rest);
+        assert!(read_mspdi(&bad, "x").is_ok());
     }
 }

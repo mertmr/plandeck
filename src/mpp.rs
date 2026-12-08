@@ -55,6 +55,7 @@ const PROP_PROJECT_START: u32 = 37748738;
 /// The default working hours (seven 60-byte day blocks) used by base calendar days left at default.
 const PROP_DEFAULT_WEEK: u32 = 37753736;
 const PROP_STATUS_DATE: u32 = 37748805;
+const PROP_MANAGER: u32 = 37748737;
 
 // Calendar variable data keys (Project 2000-2003 keeps the calendar data under key 3).
 const CAL_NAME: u16 = 1;
@@ -572,6 +573,8 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         proj.currency = c;
     }
     proj.status_date = props.get(&PROP_STATUS_DATE).and_then(|b| timestamp_at(b, 0)).map(|d| d.date());
+    // read so that saving the file again (which writes it) keeps it
+    proj.manager = props.get(&PROP_MANAGER).map(|b| utf16_string(b)).unwrap_or_default();
     for r in &list {
         let mut t = Task::new(r.uid, if r.name.is_empty() { "(unnamed task)" } else { &r.name }, r.dur);
         t.level = r.level;
@@ -697,7 +700,7 @@ pub fn read_mpp_bytes(bytes: Vec<u8>, stem: &str) -> Result<Project, String> {
         let links = std::mem::take(&mut proj.tasks[k].preds);
         for l in links {
             let succ_uid = proj.tasks[k].uid;
-            if !proj.creates_cycle(l.pred, succ_uid) {
+            if !proj.creates_direct_cycle(l.pred, succ_uid) {
                 proj.tasks[k].preds.push(l);
             }
         }
@@ -853,6 +856,7 @@ pub fn rtf_to_text(b: &[u8]) -> String {
         return src.trim_matches(char::from(0)).trim().to_string();
     }
     let turkish = src.contains("\\fcharset162");
+    let cyrillic = src.contains("\\ansicpg1251");
     let byte_char = |v: u8| -> char {
         if turkish {
             match v {
@@ -866,10 +870,11 @@ pub fn rtf_to_text(b: &[u8]) -> String {
             }
         }
         match v {
-            0x80 => '€',
             0x91 | 0x92 => '\'',
             0x93 | 0x94 => '"',
             0x96 | 0x97 => '-',
+            0x80.. if cyrillic => crate::mpx::CP1251.chars().nth((v - 0x80) as usize).unwrap_or('?'),
+            0x80..=0x9F => crate::mpx::CP1252.chars().nth((v - 0x80) as usize).unwrap_or('?'),
             _ => v as char,
         }
     };

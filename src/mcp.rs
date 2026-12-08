@@ -18,6 +18,13 @@ struct Open {
     plan: Project,
     read: Project,
     changed: bool,
+    /// When the file was last modified as it was read or saved here, to notice edits made
+    /// elsewhere (in PlanDeck or Project) since.
+    stamp: Option<std::time::SystemTime>,
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 #[derive(Default)]
@@ -159,7 +166,10 @@ impl Server {
             .ok_or(format!("`{key}` is required"))?;
         let path = PathBuf::from(raw);
         let key = std::fs::canonicalize(&path).unwrap_or(path.clone());
-        if !self.plans.contains_key(&key) {
+        // a plan without changes here is read again when the file was saved elsewhere since
+        let stale = self.plans.get(&key).is_some_and(|o| !o.changed && o.stamp != modified(&path));
+        if stale || !self.plans.contains_key(&key) {
+            let stamp = modified(&path);
             let p = cli::open(&path)?;
             self.plans.insert(
                 key.clone(),
@@ -167,6 +177,7 @@ impl Server {
                     read: p.clone(),
                     plan: p,
                     changed: false,
+                    stamp,
                 },
             );
         }
@@ -266,10 +277,18 @@ impl Server {
                 let to = s("to")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(&raw));
+                let in_place = cli_same(&to, &key);
+                if in_place && o.stamp != modified(&key) {
+                    return Err(format!(
+                        "{} was changed elsewhere since it was opened here, and saving would overwrite those changes. Save these changes to another file with `to`.",
+                        key.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
                 let msg = cli::save(&o.plan, &to, Some((Path::new(&raw), &o.read)))?;
-                if cli_same(&to, &key) {
+                if in_place {
                     o.read = o.plan.clone();
                     o.changed = false;
+                    o.stamp = modified(&key);
                 }
                 Ok(json!({"saved": to.to_string_lossy(), "message": msg}))
             }

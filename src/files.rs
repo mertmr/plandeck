@@ -35,7 +35,8 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
     Err("This file type isn't supported. Open .mpp, .mpt, .mpx, project .xml, .csv or .plandeck files.".into())
 }
 
-/// File text as UTF-8 or UTF-16 (Project XML can be saved either way).
+/// File text as UTF-8 or UTF-16 (Project XML can be saved either way), or Windows-1252 when it
+/// isn't valid UTF-8 (a CSV from Excel on Windows).
 fn decode_text(b: &[u8]) -> String {
     let utf16 = |big: bool, body: &[u8]| {
         let units: Vec<u16> = body.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
@@ -46,13 +47,13 @@ fn decode_text(b: &[u8]) -> String {
         [0xFE, 0xFF, rest @ ..] => utf16(true, rest),
         [b'<', 0, ..] => utf16(false, b),
         [0, b'<', ..] => utf16(true, b),
-        _ => String::from_utf8_lossy(b).to_string(),
+        _ => std::str::from_utf8(b).map(str::to_string).unwrap_or_else(|_| crate::mpx::decode_1252(b)),
     }
 }
 
 pub fn save_native(p: &Project, path: &Path) -> Result<(), String> {
     let s = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
-    crate::storage::write(path, s.as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write_replacing(path, s.as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// Save as .mpp (or a .mpt template, which is the same format). With `base` (the .mpp file the
@@ -76,6 +77,7 @@ pub fn save_mpp(
                         .map_err(|e| format!("Couldn't save: {e}"))
                 })
                 .map(|(t, r)| match (t, r) {
+                (0, 0) if base.name != p.name => "project name updated".to_string(),
                 (0, 0) => "no changes to write".to_string(),
                 (t, 0) => format!("{t} task{} updated", if t == 1 { "" } else { "s" }),
                 (t, r) => format!(
@@ -87,10 +89,13 @@ pub fn save_mpp(
         }
         _ => {
             use crate::mppbuild::{build_mpp, BuildError, Template};
-            let from_original = base.map(|(src, base)| match crate::storage::read(src) {
-                Ok(b) => build_mpp(Template::Original(&b, base), p),
-                Err(e) => Err(BuildError::Template(e.to_string())),
-            });
+            // an original that can't be read is reported: a new file in its place would drop
+            // what PlanDeck doesn't show
+            let original = match base.map(|(src, _)| crate::storage::read(src)).transpose() {
+                Ok(b) => b,
+                Err(e) => return Err(format!("Couldn't read the original .mpp file to save into it: {e}")),
+            };
+            let from_original = base.zip(original.as_deref()).map(|((_, base), b)| build_mpp(Template::Original(b, base), p));
             let (bytes, note) = match from_original {
                 Some(Ok(b)) => (Ok(b), "rebuilt from the original file"),
                 // an original that can't be rebuilt (from before Project 2010, or a layout PlanDeck
@@ -138,23 +143,23 @@ pub fn save_any(
 }
 
 pub fn save_xml(p: &Project, path: &Path) -> Result<(), String> {
-    crate::storage::write(path, crate::xmlio::write_mspdi(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write_replacing(path, crate::xmlio::write_mspdi(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// MPX, the exchange format of Project 98 and earlier. It can't hold everything a project has
 /// (deadlines, task calendars, manual scheduling and material or cost resources are left out).
 pub fn save_mpx(p: &Project, path: &Path) -> Result<(), String> {
-    crate::storage::write(path, &crate::mpx::write_mpx_bytes(p)).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write_replacing(path, &crate::mpx::write_mpx_bytes(p)).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 pub fn save_csv(p: &Project, path: &Path) -> Result<(), String> {
-    crate::storage::write(path, crate::xmlio::write_csv(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write_replacing(path, crate::xmlio::write_csv(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// Export the tasks and milestones as a calendar file that Apple Calendar, Outlook and Google
 /// Calendar can import.
 pub fn save_ics(p: &Project, path: &Path) -> Result<(), String> {
-    crate::storage::write(path, crate::ical::export(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
+    crate::storage::write_replacing(path, crate::ical::export(p).as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// Text dump used for checking imports from the command line.

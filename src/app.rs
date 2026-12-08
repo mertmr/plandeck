@@ -943,7 +943,7 @@ impl PlanApp {
                 crate::storage::create_dir_all(dir);
             }
             if let Ok(t) = serde_json::to_string_pretty(&self.prefs) {
-                let _ = crate::storage::write(&p, t.as_bytes());
+                let _ = crate::storage::write_replacing(&p, t.as_bytes());
             }
         }
     }
@@ -983,6 +983,10 @@ impl PlanApp {
         if self.sel.iter().any(|&i| i >= self.proj.tasks.len()) {
             self.sel.clear();
         }
+        // an open dialog (Task Information, Merge…) still holds the old plan's tasks, matched by
+        // IDs that repeat across files
+        self.dialog = None;
+        self.assistant_plan_replaced();
     }
 
     // ------------------------------------------------------------------
@@ -1158,6 +1162,16 @@ impl PlanApp {
         if ext == "mpp" || ext == "mpt" {
             return self.save_mpp(path);
         }
+        // a CSV or calendar name gets that export; it keeps only part of the plan, so the plan
+        // itself stays unsaved and keeps its own file
+        if ext == "csv" || ext == "ics" {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            match crate::files::save_any(&self.proj, &path, None) {
+                Ok(_) => self.status = format!("Exported {name}. The plan itself isn't saved: CSV and calendar files keep only part of it."),
+                Err(e) => self.dialog = Some(Dialog::Message { title: "Couldn't save".into(), text: e }),
+            }
+            return false;
+        }
         let res = if ext == "xml" {
             crate::files::save_xml(&self.proj, &path)
         } else if ext == "mpx" {
@@ -1278,7 +1292,7 @@ impl PlanApp {
     #[cfg(target_arch = "wasm32")]
     pub fn save_as(&mut self) -> bool {
         let (name, ext) = self.save_as_default();
-        self.dialog = Some(Dialog::SaveAs { name, ext });
+        self.dialog = Some(Dialog::SaveAs { name, ext, then: None });
         false
     }
 

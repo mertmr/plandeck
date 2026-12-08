@@ -500,8 +500,8 @@ pub fn set_fields(
             "best" | "bestcase" | "best_case" | "optimistic" | "worst" | "worstcase"
             | "worst_case" | "pessimistic" => {
                 let best = matches!(
-                    k.to_lowercase().as_str(),
-                    "best" | "bestcase" | "best_case" | "optimistic"
+                    k.to_lowercase().replace(['_', ' ', '-'], "").as_str(),
+                    "best" | "bestcase" | "optimistic"
                 );
                 let days: Option<f64> = if v.is_empty() || v == "none" {
                     None

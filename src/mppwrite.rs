@@ -125,8 +125,14 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
     if base.custom_fields != cur.custom_fields {
         out.push("custom columns were changed".into());
     }
-    if base.manager != cur.manager || base.status_date != cur.status_date || base.currency != cur.currency {
-        out.push("project information (manager, status date or currency) was changed".into());
+    // the start (and a cleared name) are written when the file is rebuilt, not in place
+    if base.start != cur.start
+        || base.manager != cur.manager
+        || base.status_date != cur.status_date
+        || base.currency != cur.currency
+        || (base.name != cur.name && cur.name.trim().is_empty())
+    {
+        out.push("project information (start, name, manager, status date or currency) was changed".into());
     }
     out
 }

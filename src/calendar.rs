@@ -196,10 +196,13 @@ impl Cal {
             for e in &c.exceptions {
                 let mut p = e.periods.clone();
                 normalize(&mut p);
+                // at most 60 years, and never past the last date chrono can hold
+                let to = e.to.min(e.from.checked_add_signed(Duration::days(366 * 60)).unwrap_or(NaiveDate::MAX));
                 let mut d = e.from;
-                while d <= e.to {
+                while d <= to {
                     ex.insert(d, p.clone());
-                    d += Duration::days(1);
+                    let Some(next) = d.succ_opt() else { break };
+                    d = next;
                 }
             }
         }
@@ -382,5 +385,13 @@ mod tests {
         assert_eq!(c.prev_end(dt(2026, 12, 7, 8, 0)), dt(2026, 12, 4, 17, 0));
         assert_eq!(c.work_between(dt(2026, 12, 4, 8, 0), dt(2026, 12, 7, 17, 0)), 960);
         assert_eq!(c.work_between(dt(2026, 12, 7, 17, 0), dt(2026, 12, 4, 8, 0)), -960);
+    }
+
+    #[test]
+    fn an_exception_at_the_end_of_time_does_not_overflow() {
+        let mut c = WorkCalendar::standard(1);
+        c.exceptions.push(CalException { name: "x".into(), from: NaiveDate::MAX, to: NaiveDate::MAX, periods: vec![] });
+        let cal = Cal::resolve(&[c], 1);
+        assert!(!cal.is_work_day(NaiveDate::MAX));
     }
 }

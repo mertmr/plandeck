@@ -256,6 +256,29 @@ impl PlanApp {
         }
     }
 
+    /// A different plan was opened: an answer being written and suggestions not yet applied
+    /// were made for the old one, whose task IDs would match other tasks in this one.
+    pub fn assistant_plan_replaced(&mut self) {
+        if let Some(t) = self.assistant.turn.take() {
+            t.stop();
+        }
+        let a = &mut self.assistant;
+        let was_busy = a.asked.is_some();
+        a.reset_turn();
+        a.asked = None;
+        a.session = None;
+        let mut retired = false;
+        for p in a.msgs.iter_mut().filter_map(|m| m.proposal.as_mut()) {
+            if matches!(p.state, PState::Open) {
+                p.state = PState::Failed(vec!["This was suggested for a plan that is no longer open.".into()]);
+                retired = true;
+            }
+        }
+        if (was_busy || retired) && !a.msgs.is_empty() {
+            a.msgs.push(Msg::note("A different plan was opened. Ask again to work on this one."));
+        }
+    }
+
     pub fn assistant_new_chat(&mut self) {
         if let Some(t) = self.assistant.turn.take() {
             t.stop();

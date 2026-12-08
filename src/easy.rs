@@ -179,7 +179,9 @@ fn tail_duration(p: &Project, words: &[&str]) -> Option<(usize, i64)> {
     }
     if n >= 2 {
         let (a, u) = (low(words[n - 2]), low(words[n - 1]));
-        if DUR_UNITS.contains(&u.as_str()) {
+        // "once a week", "twice a month", "every two weeks" tell how often, not how long
+        let how_often = n >= 3 && ["once", "twice", "every", "per", "each"].contains(&low(words[n - 3]).as_str());
+        if DUR_UNITS.contains(&u.as_str()) && !how_often && !["every", "per", "each"].contains(&a.as_str()) {
             let num = match a.as_str() {
                 "a" | "an" | "one" => Some("1".to_string()),
                 "two" => Some("2".into()),
@@ -307,7 +309,11 @@ pub fn parse_quick_add(p: &Project, text: &str, today: NaiveDate, skip: Option<u
                 })
             };
             let mut found: Option<(usize, NaiveDate)> = None;
-            if n >= 2 && last2 == "next week" {
+            // "Plan for tomorrow", "Prepare for next week": the day is part of the name
+            let before = |k: usize| if n > k { ws[n - k - 1].to_lowercase() } else { String::new() };
+            if (last2 == "next week" && before(2) == "for") || ((last == "today" || last == "tomorrow") && before(1) == "for") {
+                // leave it
+            } else if n >= 2 && last2 == "next week" {
                 found = Some((2, next_weekday(today, Weekday::Mon, false)));
             } else if n >= 2 && (last == "today" || last == "tomorrow") {
                 found = Some((1, if last == "today" { today } else { today + Duration::days(1) }));
@@ -597,13 +603,29 @@ pub fn explain_dates(p: &Project, i: usize, today: NaiveDate) -> Vec<String> {
             out.push(format!("It's a group of tasks: it runs from the first one inside it ({}) to the last one ({}).", fd(t.start), fd(t.finish)));
             return out;
         }
-        let constraint_rules = t.constraint.filter(|_| !matches!(t.constraint_kind(), ConstraintType::Asap | ConstraintType::Alap)).filter(|c| c.date() == t.start.date() || c.date() == t.finish.date());
+        // a constraint decides the dates when it falls on them, or on a day off just before or
+        // after them ("not before Saturday" starts on Monday)
+        let cal = p.task_calendar(t);
+        let constraint_rules = t
+            .constraint
+            .filter(|_| !matches!(t.constraint_kind(), ConstraintType::Asap | ConstraintType::Alap))
+            .filter(|c| {
+                c.date() == t.start.date()
+                    || c.date() == t.finish.date()
+                    || cal.next_start(*c).date() == t.start.date()
+                    || cal.prev_end(*c).date() == t.finish.date()
+            });
+        let moved = |c: NaiveDateTime| c.date() != t.start.date() && !cal.is_work_day(c.date());
         if let Some(a) = t.actual_start {
             out.push(format!("It really started on {}.", fd(a)));
         } else if t.mode == TaskMode::Manual {
             out.push(format!("You put it on {} yourself, so it stays there (scheduled manually).", fd(t.start)));
         } else if let (Some(c), ConstraintType::Snet) = (constraint_rules, t.constraint_kind()) {
-            out.push(format!("You picked its start: not before {}.", fd(c)));
+            if moved(c) {
+                out.push(format!("You picked its start: not before {}, a day off, so it starts on the next working day.", fd(c)));
+            } else {
+                out.push(format!("You picked its start: not before {}.", fd(c)));
+            }
         } else if let Some(c) = constraint_rules {
             out.push(format!("It's pinned to a date: \"{}\" {}.", t.constraint_kind().label().to_lowercase(), fd(c)));
         } else if let Some(line) = driver_text(p, i, today) {
@@ -1213,5 +1235,15 @@ mod tests {
         assert_eq!(q.duration, Some(2 * p.minutes_per_day));
         assert_eq!(q.after, vec![0]);
         assert_eq!(q.people, vec!["Sam Rivera".to_string()]);
+    }
+
+    #[test]
+    fn plain_names_stay_names() {
+        let p = proj();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        for name in ["Work on my résumé", "Water plants once a week", "Pay rent once a month", "Plan for tomorrow", "Prepare for next week", "Work on 2026-11-30 outage report"] {
+            let q = parse_quick_add(&p, name, today, None);
+            assert_eq!((q.name.as_str(), q.duration, q.start), (name, None, None), "{name}");
+        }
     }
 }
