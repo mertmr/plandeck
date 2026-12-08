@@ -762,7 +762,13 @@ impl PlanApp {
             }
         }
         for r in p.resources.iter().filter(|r| r.overallocated && r.kind == ResKind::Work) {
-            let mine: Vec<usize> = (0..p.tasks.len()).filter(|&i| !p.tasks[i].summary && p.tasks[i].duration > 0 && p.tasks[i].has_resource(r.uid)).collect();
+            // finished work can't clash with anything any more
+            let mine: Vec<usize> = (0..p.tasks.len())
+                .filter(|&i| {
+                    let t = &p.tasks[i];
+                    !t.summary && t.duration > 0 && t.percent < 100 && t.has_resource(r.uid)
+                })
+                .collect();
             'pairs: for (x, &a) in mine.iter().enumerate() {
                 for &b in &mine[x + 1..] {
                     let (ta, tb) = (&p.tasks[a], &p.tasks[b]);
@@ -1461,6 +1467,25 @@ pub(crate) mod tests {
         }
         p.next_uid = 3;
         p
+    }
+
+    #[test]
+    fn finished_work_is_not_a_clash() {
+        let mut p = two_at_once();
+        let sam = p.alloc_res_uid();
+        p.resources.push(Resource::new(sam, "Sam Rivera"));
+        let dur = p.minutes_per_day;
+        for t in p.tasks.iter_mut() {
+            t.assignments.push(crate::model::Assignment::new(sam, 1.0, dur));
+        }
+        let mut app = test_app(p);
+        let clashes = |app: &PlanApp| app.issues().iter().filter(|i| matches!(i, Issue::Overbooked { .. })).count();
+        assert_eq!(clashes(&app), 1);
+        // one of the two is done: Sam has only one thing left
+        app.proj.set_percent(0, 100);
+        app.proj.schedule();
+        assert!(app.proj.resources[0].overallocated);
+        assert_eq!(clashes(&app), 0);
     }
 
     #[test]
