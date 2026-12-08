@@ -21,8 +21,6 @@ pub const TOPBAR_H_COMPACT: f32 = 64.0;
 pub const COMPACT_W: f32 = 700.0;
 /// Shorter than this (a phone on its side) the layout is compact too.
 pub const COMPACT_H: f32 = 500.0;
-/// The height the sidebar needs; a shorter drawer scrolls.
-const SIDEBAR_FULL_H: f32 = 640.0;
 pub const TOOLBAR_H: f32 = 52.0;
 pub const SUMMARY_H: f32 = 104.0;
 /// Space between the window edge and the content card.
@@ -562,6 +560,20 @@ pub fn view_title(v: View) -> (&'static str, Icon) {
     }
 }
 
+/// Remembers where a sidebar item is for the first-run tips, but only while it can be seen
+/// in the scrolling list; the item the current tip points at is scrolled into view instead.
+fn nav_anchor(ui: &Ui, anchors: &mut std::collections::HashMap<&'static str, Rect>, tip: Option<&str>, key: &'static str, r: Rect) {
+    let visible = ui.clip_rect().contains_rect(r);
+    if tip == Some(key) {
+        if !visible {
+            ui.scroll_to_rect(r, None);
+        }
+        anchors.insert(key, r);
+    } else if visible {
+        anchors.insert(key, r);
+    }
+}
+
 impl PlanApp {
     /// The sidebar shows only icons (never in the phone drawer, which has room for names).
     pub fn sidebar_collapsed(&self) -> bool {
@@ -685,115 +697,146 @@ impl PlanApp {
         y += 52.0;
         let simple = self.simple();
 
-        let n_tasks = self.proj.tasks.iter().filter(|t| !t.summary).count();
-        let over = self.proj.resources.iter().any(|r| r.overallocated);
-        let nav_item = |ui: &mut Ui, y: &mut f32, id: &str, ic: Icon, label: &str, selected: bool, badge: Option<String>, dot: Option<Color32>, tip: &str| -> bool {
-            let r = Rect::from_min_max(pos2(x0, *y), pos2(x1, *y + 34.0));
-            *y += 36.0;
-            let resp = ui.interact(r, Id::new(("nav", id)), Sense::click());
-            let pp = ui.painter();
-            if selected {
-                pp.rect_filled(r, 8.0, t.accent_soft);
-            } else if resp.hovered() {
-                pp.rect_filled(r, 8.0, t.hover);
-            }
-            let ink = if selected { t.accent_ink } else if resp.hovered() { t.ink } else { t.ink2 };
-            let ic_c = if collapsed { r.center() } else { pos2(r.left() + 18.0, r.center().y) };
-            icon(pp, ic, ic_c, 16.0, if selected { t.accent } else { ink });
+        // The views and project links scroll between the fixed header and footer when the
+        // window is too short for them (with Simple mode off there are many more of them).
+        let foot = rect.bottom() - 56.0;
+        // collapsed, the footer's buttons stack upwards above its line
+        let nav_bottom = if collapsed { foot - 35.0 } else { foot };
+        let nav_rect = Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right() - 1.0, nav_bottom.max(y)));
+        let mut nui = ui.new_child(UiBuilder::new().max_rect(nav_rect).id_salt("sidebar_nav"));
+        nui.set_clip_rect(nav_rect.intersect(ui.clip_rect()));
+        let tip_key = if self.prefs.tips_done { None } else { crate::easy::TIPS.get(self.tip_step).map(|t| t.0) };
+        let out = ScrollArea::vertical().id_salt("sidebar_nav_scroll").auto_shrink([false, false]).show(&mut nui, |ui| {
+            let p = ui.painter().clone();
+            let y0 = ui.max_rect().top();
+            let mut y = y0;
+            let n_tasks = self.proj.tasks.iter().filter(|t| !t.summary).count();
+            let over = self.proj.resources.iter().any(|r| r.overallocated);
+            let nav_item = |ui: &mut Ui, y: &mut f32, id: &str, ic: Icon, label: &str, selected: bool, badge: Option<String>, dot: Option<Color32>, tip: &str| -> bool {
+                let r = Rect::from_min_max(pos2(x0, *y), pos2(x1, *y + 34.0));
+                *y += 36.0;
+                let resp = ui.interact(r, Id::new(("nav", id)), Sense::click());
+                let pp = ui.painter();
+                if selected {
+                    pp.rect_filled(r, 8.0, t.accent_soft);
+                } else if resp.hovered() {
+                    pp.rect_filled(r, 8.0, t.hover);
+                }
+                let ink = if selected { t.accent_ink } else if resp.hovered() { t.ink } else { t.ink2 };
+                let ic_c = if collapsed { r.center() } else { pos2(r.left() + 18.0, r.center().y) };
+                icon(pp, ic, ic_c, 16.0, if selected { t.accent } else { ink });
+                if !collapsed {
+                    pp.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, label, if selected { sb(13.5) } else { md(13.5) }, ink);
+                    if let Some(b) = badge {
+                        let g = pp.layout_no_wrap(b, md(11.5), if selected { t.accent_ink } else { t.ink3 });
+                        let br = Rect::from_min_size(pos2(r.right() - 10.0 - g.size().x - 12.0, r.center().y - 9.0), vec2(g.size().x + 12.0, 18.0));
+                        pp.rect_filled(br, 9.0, if selected { t.surface } else { t.chip });
+                        pp.galley(pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, t.ink3);
+                    }
+                }
+                if let Some(dc) = dot {
+                    let c = if collapsed { r.center() + vec2(9.0, -8.0) } else { pos2(r.left() + 27.0, r.top() + 9.0) };
+                    pp.circle_filled(c, 4.0, t.sidebar);
+                    pp.circle_filled(c, 3.0, dc);
+                }
+                let resp = if collapsed { resp.on_hover_text(keys(tip)) } else { resp };
+                resp.clicked()
+            };
+
             if !collapsed {
-                pp.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, label, if selected { sb(13.5) } else { md(13.5) }, ink);
-                if let Some(b) = badge {
-                    let g = pp.layout_no_wrap(b, md(11.5), if selected { t.accent_ink } else { t.ink3 });
-                    let br = Rect::from_min_size(pos2(r.right() - 10.0 - g.size().x - 12.0, r.center().y - 9.0), vec2(g.size().x + 12.0, 18.0));
-                    pp.rect_filled(br, 9.0, if selected { t.surface } else { t.chip });
-                    pp.galley(pos2(br.left() + 6.0, br.center().y - g.size().y / 2.0), g, t.ink3);
+                caps(&p, pos2(x0 + 6.0, y + 8.0), "VIEWS", t.ink3);
+                y += 22.0;
+            }
+            for (k, (v, label, ic)) in NAV.iter().enumerate() {
+                if simple && !view_in_simple(*v) {
+                    continue;
+                }
+                let badge = if *v == View::Grid { Some(n_tasks.to_string()) } else { None };
+                let tip = format!("{label}  (⌘{})", k + 1);
+                let item_rect = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 34.0));
+                match v {
+                    View::Board => nav_anchor(ui, &mut self.anchors, tip_key, "nav_board", item_rect),
+                    View::Gantt => nav_anchor(ui, &mut self.anchors, tip_key, "nav_timeline", item_rect),
+                    _ => {}
+                }
+                if nav_item(ui, &mut y, label, *ic, label, self.view == *v, badge, None, &tip) {
+                    self.actions.push(Action::SetView(*v));
                 }
             }
-            if let Some(dc) = dot {
-                let c = if collapsed { r.center() + vec2(9.0, -8.0) } else { pos2(r.left() + 27.0, r.top() + 9.0) };
-                pp.circle_filled(c, 4.0, t.sidebar);
-                pp.circle_filled(c, 3.0, dc);
+            let ai_dot = if self.assistant.busy() { Some(t.accent) } else { None };
+            // the Assistant runs Claude Code on this computer, which a web page can't do
+            if !ON_WEB && nav_item(ui, &mut y, "assistant", Icon::Chat, "Assistant", self.view == View::Assistant, None, ai_dot, "Assistant  (⌘9)") {
+                self.actions.push(Action::SetView(View::Assistant));
             }
-            let resp = if collapsed { resp.on_hover_text(keys(tip)) } else { resp };
-            resp.clicked()
-        };
-
-        if !collapsed {
-            caps(&p, pos2(x0 + 6.0, y + 8.0), "VIEWS", t.ink3);
-            y += 22.0;
-        }
-        for (k, (v, label, ic)) in NAV.iter().enumerate() {
-            if simple && !view_in_simple(*v) {
-                continue;
+            y += 10.0;
+            if !collapsed {
+                caps(&p, pos2(x0 + 6.0, y + 8.0), "TEAM", t.ink3);
+                y += 22.0;
             }
-            let badge = if *v == View::Grid { Some(n_tasks.to_string()) } else { None };
-            let tip = format!("{label}  (⌘{})", k + 1);
-            let item_rect = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 34.0));
-            match v {
-                View::Board => _ = self.anchors.insert("nav_board", item_rect),
-                View::Gantt => _ = self.anchors.insert("nav_timeline", item_rect),
-                _ => {}
+            let people = self.proj.resources.len();
+            if nav_item(ui, &mut y, "people", Icon::People, "People", self.view == View::Resources, Some(people.to_string()), if over { Some(t.danger) } else { None }, "People  (⌘8)") {
+                self.actions.push(Action::SetView(View::Resources));
             }
-            if nav_item(ui, &mut y, label, *ic, label, self.view == *v, badge, None, &tip) {
-                self.actions.push(Action::SetView(*v));
+            if nav_item(ui, &mut y, "workload", Icon::Chart, "Workload", self.view == View::Workload, None, if over { Some(t.danger) } else { None }, "Workload  ·  Who is busy when") {
+                self.actions.push(Action::SetView(View::Workload));
             }
-        }
-        let ai_dot = if self.assistant.busy() { Some(t.accent) } else { None };
-        // the Assistant runs Claude Code on this computer, which a web page can't do
-        if !ON_WEB && nav_item(ui, &mut y, "assistant", Icon::Chat, "Assistant", self.view == View::Assistant, None, ai_dot, "Assistant  (⌘9)") {
-            self.actions.push(Action::SetView(View::Assistant));
-        }
-        y += 10.0;
-        if !collapsed {
-            caps(&p, pos2(x0 + 6.0, y + 8.0), "TEAM", t.ink3);
-            y += 22.0;
-        }
-        let people = self.proj.resources.len();
-        if nav_item(ui, &mut y, "people", Icon::People, "People", self.view == View::Resources, Some(people.to_string()), if over { Some(t.danger) } else { None }, "People  (⌘8)") {
-            self.actions.push(Action::SetView(View::Resources));
-        }
-        if nav_item(ui, &mut y, "workload", Icon::Chart, "Workload", self.view == View::Workload, None, if over { Some(t.danger) } else { None }, "Workload  ·  Who is busy when") {
-            self.actions.push(Action::SetView(View::Workload));
-        }
-        y += 10.0;
-        if !collapsed {
-            caps(&p, pos2(x0 + 6.0, y + 8.0), "PROJECT", t.ink3);
-            y += 22.0;
-        }
-        if nav_item(ui, &mut y, "pinfo", Icon::Info, "Project details", false, None, None, "Project details") {
-            self.actions.push(Action::ProjectInfo);
-        }
-        let (wt_label, wt_tip) = if simple { ("Days off", "Working days, hours and holidays (Working time)") } else { ("Working time", "Working time and holidays") };
-        if nav_item(ui, &mut y, "wtime", Icon::Clock, wt_label, false, None, None, wt_tip) {
-            self.actions.push(Action::WorkingTime);
-        }
-        if !simple && nav_item(ui, &mut y, "base", Icon::Flag, "Save baseline", false, None, None, "Save the current plan as the baseline") {
-            self.actions.push(Action::SetBaseline);
-        }
-        // Simple mode switch
-        if !collapsed {
-            y += 6.0;
-            let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 34.0));
-            y += 36.0;
-            let resp = ui.interact(r, Id::new("simple_switch"), Sense::click());
-            if resp.hovered() {
-                p.rect_filled(r, 8.0, t.hover);
+            y += 10.0;
+            if !collapsed {
+                caps(&p, pos2(x0 + 6.0, y + 8.0), "PROJECT", t.ink3);
+                y += 22.0;
             }
-            icon(&p, Icon::Sparkle, pos2(r.left() + 18.0, r.center().y), 16.0, if simple { t.accent } else { t.ink2 });
-            p.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, "Simple mode", md(13.5), t.ink2);
-            let sw = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), vec2(28.0, 16.0));
-            p.rect_filled(sw, 8.0, if simple { t.accent } else { t.line_strong });
-            let kx = if simple { sw.right() - 8.0 } else { sw.left() + 8.0 };
-            p.circle_filled(pos2(kx, sw.center().y), 6.0, Color32::WHITE);
-            let tip = if simple { "On: just the basics, in everyday words. Turn off to see every Microsoft Project tool." } else { "Off: every tool is showing. Turn on for just the basics, in everyday words." };
-            if resp.on_hover_text(tip).clicked() {
-                self.actions.push(Action::ToggleSimple);
+            if nav_item(ui, &mut y, "pinfo", Icon::Info, "Project details", false, None, None, "Project details") {
+                self.actions.push(Action::ProjectInfo);
             }
-            self.anchors.insert("simple_toggle", r);
+            let (wt_label, wt_tip) = if simple { ("Days off", "Working days, hours and holidays (Working time)") } else { ("Working time", "Working time and holidays") };
+            if nav_item(ui, &mut y, "wtime", Icon::Clock, wt_label, false, None, None, wt_tip) {
+                self.actions.push(Action::WorkingTime);
+            }
+            if !simple && nav_item(ui, &mut y, "base", Icon::Flag, "Save baseline", false, None, None, "Save the current plan as the baseline") {
+                self.actions.push(Action::SetBaseline);
+            }
+            // Simple mode switch
+            if !collapsed {
+                y += 6.0;
+                let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 34.0));
+                y += 36.0;
+                let resp = ui.interact(r, Id::new("simple_switch"), Sense::click());
+                if resp.hovered() {
+                    p.rect_filled(r, 8.0, t.hover);
+                }
+                icon(&p, Icon::Sparkle, pos2(r.left() + 18.0, r.center().y), 16.0, if simple { t.accent } else { t.ink2 });
+                p.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, "Simple mode", md(13.5), t.ink2);
+                let sw = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), vec2(28.0, 16.0));
+                p.rect_filled(sw, 8.0, if simple { t.accent } else { t.line_strong });
+                let kx = if simple { sw.right() - 8.0 } else { sw.left() + 8.0 };
+                p.circle_filled(pos2(kx, sw.center().y), 6.0, Color32::WHITE);
+                let tip = if simple { "On: just the basics, in everyday words. Turn off to see every Microsoft Project tool." } else { "Off: every tool is showing. Turn on for just the basics, in everyday words." };
+                if resp.on_hover_text(tip).clicked() {
+                    self.actions.push(Action::ToggleSimple);
+                }
+                nav_anchor(ui, &mut self.anchors, tip_key, "simple_toggle", r);
+            }
+            ui.advance_cursor_after_rect(Rect::from_min_max(pos2(x0, y0), pos2(x1, y)));
+            y - y0
+        });
+        let y = nav_rect.top() + out.inner;
+        // a hairline once scrolled, and a fade where the list goes on below
+        let off = out.state.offset.y;
+        if off > 0.5 {
+            p.line_segment([nav_rect.left_top(), nav_rect.right_top()], Stroke::new(1.0, t.line));
+        }
+        if off + out.inner_rect.height() < out.content_size.y - 0.5 {
+            let h = 28.0f32.min(nav_rect.height());
+            let steps = 14;
+            for i in 0..steps {
+                let a = (i + 1) as f32 / steps as f32;
+                let y0 = nav_rect.bottom() - h + h * i as f32 / steps as f32;
+                let strip = Rect::from_min_max(pos2(nav_rect.left(), y0), pos2(nav_rect.right(), y0 + h / steps as f32 + 0.5));
+                p.rect_filled(strip, 0.0, t.sidebar.gamma_multiply(a * a));
+            }
         }
 
         // footer: progress card and settings
-        let foot = rect.bottom() - 56.0;
         let st = self.stats();
         if !collapsed {
             let card = Rect::from_min_max(pos2(x0, foot - 104.0), pos2(x1, foot - 8.0));
@@ -900,17 +943,8 @@ impl PlanApp {
             shadow(ui.painter(), rect, 0.0, 24, 0);
             let mut dui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("drawer_sidebar"));
             dui.set_clip_rect(rect);
-            if rect.height() >= SIDEBAR_FULL_H {
-                self.sidebar(&mut dui);
-            } else {
-                // a phone on its side: the drawer scrolls
-                dui.painter().rect_filled(rect, 0.0, t.sidebar);
-                ScrollArea::vertical().id_salt("drawer_scroll").auto_shrink([false, false]).show(&mut dui, |ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(w, SIDEBAR_FULL_H), Sense::hover());
-                    let mut sui = ui.new_child(UiBuilder::new().max_rect(r).id_salt("drawer_inner"));
-                    self.sidebar(&mut sui);
-                });
-            }
+            // a short drawer (a phone on its side) scrolls its list like the sidebar does
+            self.sidebar(&mut dui);
         });
         // going somewhere closes the drawer; switches (theme, simple mode) leave it open
         let went = self.actions[before..].iter().any(|a| !matches!(a, Action::SetTheme(_) | Action::ToggleSimple | Action::ToggleSidebar));
