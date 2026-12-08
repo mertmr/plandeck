@@ -75,6 +75,23 @@ fn day(d: NaiveDateTime) -> String {
     d.format("%a %-d %b").to_string()
 }
 
+/// The day a task finishes on. A finish at midnight (a 24-hour calendar) ends the day
+/// before, unless the task is a moment at that midnight.
+pub fn finish_day(start: NaiveDateTime, finish: NaiveDateTime) -> NaiveDate {
+    if finish > start {
+        (finish - Duration::minutes(1)).date()
+    } else {
+        finish.date()
+    }
+}
+
+/// `finish_day` of a task, written like `day`.
+fn finish_text(t: &Task) -> String {
+    finish_day(t.start, t.finish)
+        .format("%a %-d %b")
+        .to_string()
+}
+
 impl Report {
     /// Build the report for `p` on `today`. `since` is an earlier version and how to call it
     /// ("last week"); `fc` a forecast to quote.
@@ -127,12 +144,18 @@ impl Report {
         let overdue: Vec<usize> = leaves
             .iter()
             .copied()
-            .filter(|&i| p.tasks[i].percent < 100 && p.tasks[i].finish.date() < today)
+            .filter(|&i| {
+                p.tasks[i].percent < 100 && finish_day(p.tasks[i].start, p.tasks[i].finish) < today
+            })
             .collect();
+        // an overdue task is listed once, as overdue, even when it is past its deadline too
         let missed: Vec<usize> = leaves
             .iter()
             .copied()
-            .filter(|&i| p.tasks[i].deadline_missed() && p.tasks[i].percent < 100)
+            .filter(|&i| {
+                let t = &p.tasks[i];
+                t.deadline_missed() && t.percent < 100 && finish_day(t.start, t.finish) >= today
+            })
             .collect();
         let late_by = finish_vs.as_ref().map(|x| x.0).unwrap_or(0.0);
         let health = if !leaves.is_empty() && done == leaves.len() {
@@ -152,12 +175,12 @@ impl Report {
         let mut attention = vec![];
         for &i in &overdue {
             let t = &p.tasks[i];
-            let days = (today - t.finish.date()).num_days();
+            let days = (today - finish_day(t.start, t.finish)).num_days();
             attention.push(Line {
                 task: t.name.clone(),
                 note: format!(
                     "should have finished {} ({} day{} ago){}",
-                    day(t.finish),
+                    finish_text(t),
                     days,
                     if days == 1 { "" } else { "s" },
                     if t.critical {
@@ -174,7 +197,7 @@ impl Report {
                 task: t.name.clone(),
                 note: format!(
                     "finishes {} but the deadline is {}",
-                    day(t.finish),
+                    finish_text(t),
                     t.deadline.map(day).unwrap_or_default()
                 ),
             });
@@ -206,15 +229,15 @@ impl Report {
         let mut upcoming: Vec<(NaiveDateTime, Line)> = leaves
             .iter()
             .map(|&i| &p.tasks[i])
-            .filter(|t| t.percent < 100 && t.finish.date() >= today)
+            .filter(|t| t.percent < 100 && finish_day(t.start, t.finish) >= today)
             .filter(|t| t.start.date() <= horizon)
             .map(|t| {
                 let note = if t.start <= now {
-                    format!("due {}", day(t.finish))
+                    format!("due {}", finish_text(t))
                 } else if t.is_milestone() {
                     format!("milestone {}", day(t.start))
                 } else {
-                    format!("starts {}, due {}", day(t.start), day(t.finish))
+                    format!("starts {}, due {}", day(t.start), finish_text(t))
                 };
                 let people = p.resource_names(t);
                 let note = if people.is_empty() {
@@ -364,7 +387,7 @@ impl Report {
                 finish: t.finish,
                 percent: t.percent,
                 milestone: false,
-                late: t.percent < 100 && t.finish.date() < today,
+                late: t.percent < 100 && finish_day(t.start, t.finish) < today,
             })
             .collect();
         if bars.len() > 14 {
@@ -382,7 +405,7 @@ impl Report {
                 finish: t.finish,
                 percent: t.percent,
                 milestone: true,
-                late: t.percent < 100 && t.finish.date() < today,
+                late: t.percent < 100 && finish_day(t.start, t.finish) < today,
             });
         }
 
@@ -830,6 +853,32 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_task_is_listed_once_and_on_the_right_day() {
+        // Mon 5 to Tue 6 on a 24-hour calendar: it ends at midnight, Wednesday 00:00
+        let mut p = crate::chart::round_the_clock(&[("Pour", 2)]);
+        let t = &p.tasks[0];
+        assert_eq!(
+            finish_day(t.start, t.finish),
+            NaiveDate::from_ymd_opt(2026, 1, 6).unwrap()
+        );
+        let tue = NaiveDate::from_ymd_opt(2026, 1, 6).unwrap();
+        let r = Report::build(&p, None, tue, None);
+        assert_eq!(r.attention_total, 0, "{:?}", r.attention);
+        // overdue on Wednesday, and past its Tuesday deadline: one line
+        p.tasks[0].deadline = Some(tue.and_hms_opt(0, 0, 0).unwrap());
+        let r = Report::build(&p, None, tue + Duration::days(1), None);
+        assert_eq!(r.attention_total, 1, "{:?}", r.attention);
+        assert!(
+            r.attention[0].note.contains("Tue 6 Jan"),
+            "{:?}",
+            r.attention
+        );
+        // a milestone at midnight is on that day
+        let m = tue.and_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(finish_day(m, m), tue);
+    }
 
     #[test]
     fn report_tells_what_happened_since_an_earlier_version() {

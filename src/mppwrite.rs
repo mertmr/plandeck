@@ -10,7 +10,7 @@
 //! in newer files isn't known for sure) are reported so the person can save in another format.
 
 use crate::model::*;
-use crate::mpp::{epoch, fixed_items, fixed_ranges, i32_at, min_to_tenths, parse_field_map, parse_props, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK};
+use crate::mpp::{epoch, fixed_items, fixed_ranges, i32_at, is_elapsed_unit, min_to_tenths, parse_field_map, parse_props, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK};
 use chrono::NaiveDateTime;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -22,6 +22,7 @@ const F_CONSTRAINT_TYPE: u16 = 17;
 const F_CONSTRAINT_DATE: u16 = 18;
 const F_ACTUAL_DURATION: u16 = 28;
 const F_DURATION: u16 = 29;
+const F_DURATION_UNITS: u16 = 181;
 const F_REMAINING_DURATION: u16 = 31;
 const F_PERCENT: u16 = 32;
 const F_PERCENT_WORK: u16 = 33;
@@ -145,6 +146,47 @@ pub fn unsupported_changes(base: &Project, cur: &Project) -> Vec<String> {
         out.push("project information (start, name, manager, status date or currency) was changed".into());
     }
     out
+}
+
+/// The dates a .mpp file can hold: days 100 to 65534 after its epoch (1983-12-31); the reader
+/// takes anything earlier for "no date".
+pub(crate) fn date_range() -> (chrono::NaiveDate, chrono::NaiveDate) {
+    let e = epoch().date();
+    (e + chrono::Duration::days(100), e + chrono::Duration::days(65534))
+}
+
+/// An error naming the first date of the plan a .mpp file can't hold, so the save is refused with
+/// a clear reason rather than because the file didn't read back.
+pub(crate) fn check_dates(p: &Project) -> Result<(), String> {
+    let (lo, hi) = date_range();
+    let bad = |d: chrono::NaiveDate| d < lo || d > hi;
+    let mut dates: Vec<(String, chrono::NaiveDate)> = vec![("the project start".into(), p.start)];
+    dates.extend(p.status_date.map(|d| ("the status date".to_string(), d)));
+    for t in &p.tasks {
+        let mut add = |what: &str, d: Option<NaiveDateTime>| dates.extend(d.map(|d| (format!("the {what} of \"{}\"", t.name), d.date())));
+        add("start", Some(t.start));
+        add("finish", Some(t.finish));
+        add("constraint date", if t.constraint_type.needs_date() { t.constraint } else { None });
+        add("deadline", t.deadline);
+        add("actual start", t.actual_start);
+        add("actual finish", t.actual_finish);
+        add("baseline start", t.baseline.map(|b| b.0));
+        add("baseline finish", t.baseline.map(|b| b.1));
+    }
+    for c in &p.calendars {
+        for e in &c.exceptions {
+            dates.push((format!("the exception \"{}\" of calendar \"{}\"", e.name, c.name), e.from));
+            dates.push((format!("the exception \"{}\" of calendar \"{}\"", e.name, c.name), e.to));
+        }
+    }
+    match dates.into_iter().find(|(_, d)| bad(*d)) {
+        Some((what, d)) => Err(format!(
+            "A .mpp file can only hold dates from {} to {}, so {what} ({d}) can't be saved in one. Use \"Save as\" and pick PlanDeck or Project XML instead.",
+            lo.format("%-d %B %Y"),
+            hi.format("%-d %B %Y")
+        )),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn timestamp_bytes(d: Option<NaiveDateTime>) -> [u8; 4] {
@@ -339,6 +381,19 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
             problems.join("; ")
         ));
     }
+    check_dates(cur)?;
+    // values the reader would leave out, refused here with a clear reason
+    for (a, b) in base.resources.iter().zip(&cur.resources) {
+        if a.name != b.name && b.name.trim().is_empty() {
+            return Err("A person without a name can't be saved into a .mpp file. Give them a name, or use \"Save as\" and pick Project XML.".into());
+        }
+        if a.initials != b.initials && b.initials.chars().count() > 10 {
+            return Err(format!("The initials of {} are longer than the 10 characters a .mpp file holds.", b.name));
+        }
+        if a.group != b.group && b.group.chars().count() > 60 {
+            return Err(format!("The group of {} is longer than the 60 characters a .mpp file holds.", b.name));
+        }
+    }
     (|| -> Result<(Vec<u8>, usize, usize), String> {
         let mut f = cfb::CompoundFile::open(std::io::Cursor::new(src)).map_err(|e| format!("The original .mpp file can't be updated ({e})."))?;
         let dir = f
@@ -357,11 +412,15 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
         // ---- tasks: fixed data ----
         let fmeta = read_stream(&mut f, &p("TBkndTask/FixedMeta"))?;
         let mut fdata = read_stream(&mut f, &p("TBkndTask/FixedData"))?;
+        // the record the reader takes for each task: the last one with its UID that isn't deleted
         let mut rec_at: HashMap<i32, (usize, usize)> = HashMap::new();
-        for (a, b) in fixed_ranges(&fmeta, &fdata) {
+        for (meta, (a, b)) in fixed_items(&fmeta, &fdata) {
+            if u32_at(&meta, 0).is_some_and(|m| m & 2 != 0) {
+                continue; // deleted
+            }
             if b - a >= uid_off + 4 {
                 if let Some(u) = i32_at(&fdata, a + uid_off) {
-                    rec_at.entry(u).or_insert((a, b));
+                    rec_at.insert(u, (a, b));
                 }
             }
         }
@@ -432,6 +491,12 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
                     if dur_ch {
                         let dur = min_to_tenths(b.duration).clamp(0, i32::MAX as i64) as i32;
                         c |= put(&mut fdata, rec, F_DURATION, &dur.to_le_bytes());
+                        // the duration written is working time: an elapsed unit becomes its plain one
+                        if let Some(o) = off(F_DURATION_UNITS) {
+                            if let Some(u) = fdata.get(rec.0 + o..rec.0 + o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).filter(|u| is_elapsed_unit(*u)) {
+                                c |= put(&mut fdata, rec, F_DURATION_UNITS, &(u - 1).to_le_bytes());
+                            }
+                        }
                     }
                     if start_ch {
                         c |= put(&mut fdata, rec, F_START, &timestamp_bytes(Some(b.start)));
@@ -639,8 +704,15 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
                 }
             }
         }
+        if back.resources.len() != cur.resources.len() {
+            diff.push(format!("{} people instead of {}", back.resources.len(), cur.resources.len()));
+        }
         for (x, y) in back.resources.iter().zip(&cur.resources) {
-            if (x.name != y.name || x.rate != y.rate || (x.max_units - y.max_units).abs() > 1e-9 || x.cost_per_use != y.cost_per_use) && diff.len() < 3 {
+            // (a person without initials reads back with ones made from the name)
+            let initials = !y.initials.is_empty() && x.initials != y.initials;
+            if (x.uid != y.uid || x.name != y.name || initials || x.group != y.group || x.rate != y.rate || (x.max_units - y.max_units).abs() > 1e-9 || x.cost_per_use != y.cost_per_use)
+                && diff.len() < 3
+            {
                 diff.push(format!("details of {}", y.name));
             }
         }
@@ -730,5 +802,87 @@ mod tests {
             }
         }
         assert!(silent.is_empty(), "a .mpp save drops these changes without reporting them:\n{}", silent.join("\n"));
+    }
+
+    /// A stream of the project storage of `bytes`, changed by `f`.
+    fn patch(bytes: Vec<u8>, stream: &str, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+        let path = format!("/   114/{stream}");
+        let v = {
+            let mut v = vec![];
+            cf.open_stream(&path).unwrap().read_to_end(&mut v).unwrap();
+            f(&mut v);
+            v
+        };
+        write_stream(&mut cf, &path, &v).unwrap();
+        cf.flush().unwrap();
+        cf.into_inner().into_inner()
+    }
+
+    /// When a task's record is there twice, once marked deleted, the live one (which is what the
+    /// file reads as) is the one updated.
+    #[test]
+    fn deleted_task_records_are_not_written_to() {
+        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let built = build_mpp(Template::Seed, &p).unwrap();
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        let uid = p.tasks[leaf].uid as i32;
+        let (meta, data) = {
+            let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(built.clone())).unwrap();
+            (read_stream(&mut cf, "/   114/TBkndTask/FixedMeta").unwrap(), read_stream(&mut cf, "/   114/TBkndTask/FixedData").unwrap())
+        };
+        let (isz, offs) = crate::mpp::fixed_layout(&meta, &data).unwrap();
+        let k = offs.iter().position(|&o| i32_at(&data, o) == Some(uid)).unwrap();
+        let (a, b) = fixed_ranges(&meta, &data)[k];
+        let rec = data[a..b].to_vec();
+        let at = data.len() as u32;
+        // the record again at the end, and the first one marked deleted
+        let file = patch(built, "TBkndTask/FixedData", |d| d.extend(&rec));
+        let file = patch(file, "TBkndTask/FixedMeta", |m| {
+            let mut item = m[16 + k * isz..16 + (k + 1) * isz].to_vec();
+            item[4..8].copy_from_slice(&at.to_le_bytes());
+            m[16 + k * isz] |= 2;
+            m.extend(item);
+            let n = u32_at(m, 8).unwrap() + 1;
+            m[8..12].copy_from_slice(&n.to_le_bytes());
+            m[12..16].copy_from_slice(&(at + rec.len() as u32).to_le_bytes());
+        });
+        let file = patch(file, "TBkndTask/Fixed2Meta", |m| {
+            let isz2 = (m.len() - 16) / offs.len();
+            let item = m[16 + k * isz2..16 + (k + 1) * isz2].to_vec();
+            m.extend(item);
+            let n = u32_at(m, 8).unwrap() + 1;
+            m[8..12].copy_from_slice(&n.to_le_bytes());
+        });
+        let base = read_mpp_bytes(file.clone(), "x").unwrap();
+        let mut cur = base.clone();
+        cur.tasks[leaf].duration += cur.minutes_per_day;
+        cur.schedule();
+        let (saved, _, _) = write_mpp_bytes(file, &base, &cur).unwrap();
+        assert_eq!(read_mpp_bytes(saved, "y").unwrap().tasks[leaf].duration, cur.tasks[leaf].duration);
+    }
+
+    /// Initials, groups and names that a .mpp file can't hold are refused rather than lost, and
+    /// those it can hold are written.
+    #[test]
+    fn people_details_the_file_cant_hold_are_refused() {
+        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        let built = build_mpp(Template::Seed, &p).unwrap();
+        let base = read_mpp_bytes(built.clone(), "x").unwrap();
+        let try_save = |f: &dyn Fn(&mut Resource)| {
+            let mut cur = base.clone();
+            f(&mut cur.resources[0]);
+            write_mpp_bytes(built.clone(), &base, &cur).map(|(b, _, _)| read_mpp_bytes(b, "y").unwrap().resources[0].clone())
+        };
+        assert!(try_save(&|r| r.initials = "ABCDEFGHIJK".into()).unwrap_err().contains("initials"));
+        assert!(try_save(&|r| r.group = "G".repeat(61)).unwrap_err().contains("group"));
+        assert!(try_save(&|r| r.name = "  ".into()).unwrap_err().contains("name"));
+        let r = try_save(&|r| {
+            r.initials = "XY".into();
+            r.group = "Crew".into();
+            r.name = " Spaced ".into();
+        })
+        .unwrap();
+        assert_eq!((r.initials.as_str(), r.group.as_str(), r.name.as_str()), ("XY", "Crew", " Spaced "));
     }
 }

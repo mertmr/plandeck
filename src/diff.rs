@@ -177,7 +177,7 @@ fn value(p: &Project, parents: &[Option<usize>], i: usize, f: &Field) -> Value {
 }
 
 /// A field's value in words, for showing a change.
-fn show(p: &Project, i: usize, f: &Field) -> String {
+fn show(p: &Project, parents: &[Option<usize>], i: usize, f: &Field) -> String {
     let t = &p.tasks[i];
     let date = |d: Option<NaiveDateTime>| d.map(fmt_date).unwrap_or_else(|| "none".into());
     match f {
@@ -243,7 +243,6 @@ fn show(p: &Project, i: usize, f: &Field) -> String {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "empty".into()),
         Field::Outline => {
-            let parents = p.parents();
             match parents[i] {
                 Some(k) => format!("under \"{}\"", p.tasks[k].name),
                 None => "top level".into(),
@@ -442,7 +441,11 @@ pub fn shift_words(days: f64) -> String {
 
 /// Working days from `a` to `b` on the project calendar (negative when `b` is earlier).
 pub fn work_days(p: &Project, a: NaiveDateTime, b: NaiveDateTime) -> f64 {
-    let cal = p.calendar();
+    days_on(&p.calendar(), p, a, b)
+}
+
+/// `work_days` on a calendar already built (building it for every task is slow).
+fn days_on(cal: &crate::calendar::Cal, p: &Project, a: NaiveDateTime, b: NaiveDateTime) -> f64 {
     let mpd = p.minutes_per_day.max(1) as f64;
     if b >= a {
         cal.work_between(a, b) as f64 / mpd
@@ -467,6 +470,7 @@ pub fn compare(old: &Project, new: &Project) -> Comparison {
         .map(|(i, t)| (t.uid, i))
         .collect();
     let (op, np) = (old.parents(), new.parents());
+    let cal = new.calendar();
     for (j, t) in new.tasks.iter().enumerate() {
         let Some(&i) = old_idx.get(&t.uid) else {
             out.tasks.push(TaskChange {
@@ -497,14 +501,14 @@ pub fn compare(old: &Project, new: &Project) -> Comparison {
             if value(old, &op, i, &f) != value(new, &np, j, &f) {
                 fields.push(FieldChange {
                     label: f.label_in(new),
-                    before: show(old, i, &f),
-                    after: show(new, j, &f),
+                    before: show(old, &op, i, &f),
+                    after: show(new, &np, j, &f),
                     field: f,
                 });
             }
         }
-        let finish_shift = work_days(new, o.finish, t.finish);
-        let start_shift = work_days(new, o.start, t.start);
+        let finish_shift = days_on(&cal, new, o.finish, t.finish);
+        let start_shift = days_on(&cal, new, o.start, t.start);
         if o.percent < 100 && t.percent >= 100 && !t.summary {
             out.completed.push(t.uid);
         }
@@ -555,7 +559,7 @@ pub fn compare(old: &Project, new: &Project) -> Comparison {
         out.finish_after = Some(new.finish_date());
     }
     if let (Some(a), Some(b)) = (out.finish_before, out.finish_after) {
-        out.finish_shift = work_days(new, a, b);
+        out.finish_shift = days_on(&cal, new, a, b);
     }
     out
 }
@@ -660,8 +664,15 @@ impl MergePlan {
 /// UID, so they stay separate. Resources with the same name are taken to be the same person.
 fn renumber(base: Option<&Project>, mine: &Project, theirs: &Project) -> Project {
     let mut t = theirs.clone();
-    let in_base_task = |uid: u32| base.is_some_and(|b| b.tasks.iter().any(|x| x.uid == uid));
-    let in_base_res = |uid: u32| base.is_some_and(|b| b.resources.iter().any(|x| x.uid == uid));
+    let base_tasks: HashSet<u32> = base.map(|b| b.tasks.iter().map(|x| x.uid).collect()).unwrap_or_default();
+    let base_res: HashSet<u32> = base.map(|b| b.resources.iter().map(|x| x.uid).collect()).unwrap_or_default();
+    // your people by name (the first one with each name) and by UID
+    let mut mine_by_name: HashMap<String, u32> = HashMap::new();
+    for m in &mine.resources {
+        mine_by_name.entry(m.name.trim().to_ascii_lowercase()).or_insert(m.uid);
+    }
+    let mine_res: HashSet<u32> = mine.resources.iter().map(|m| m.uid).collect();
+    let mine_tasks: HashMap<u32, &str> = mine.tasks.iter().map(|m| (m.uid, m.name.trim())).collect();
     // resources
     let mut res_map: HashMap<u32, u32> = HashMap::new();
     let mut next_res = mine.next_res_uid.max(theirs.next_res_uid).max(
@@ -673,18 +684,13 @@ fn renumber(base: Option<&Project>, mine: &Project, theirs: &Project) -> Project
             .unwrap_or(1),
     );
     for r in &theirs.resources {
-        if let Some(m) = mine
-            .resources
-            .iter()
-            .find(|m| m.name.trim().eq_ignore_ascii_case(r.name.trim()))
-        {
-            if m.uid != r.uid {
-                res_map.insert(r.uid, m.uid);
+        if let Some(&m) = mine_by_name.get(&r.name.trim().to_ascii_lowercase()) {
+            if m != r.uid {
+                res_map.insert(r.uid, m);
             }
-        } else if base.is_some()
-            && !in_base_res(r.uid)
-            && mine.resources.iter().any(|m| m.uid == r.uid)
-        {
+        } else if !base_res.contains(&r.uid) && mine_res.contains(&r.uid) {
+            // a different person under one of your UIDs (added in both copies, or no shared
+            // version to tell): give them a new one
             res_map.insert(r.uid, next_res);
             next_res += 1;
         }
@@ -700,12 +706,12 @@ fn renumber(base: Option<&Project>, mine: &Project, theirs: &Project) -> Project
             .unwrap_or(1),
     );
     for x in &theirs.tasks {
-        if base.is_none() || in_base_task(x.uid) {
+        if base.is_none() || base_tasks.contains(&x.uid) {
             continue;
         }
-        if let Some(m) = mine.tasks.iter().find(|m| m.uid == x.uid) {
+        if let Some(&m) = mine_tasks.get(&x.uid) {
             // both added a task with this UID: the same task only if it has the same name
-            if m.name.trim() != x.name.trim() {
+            if m != x.name.trim() {
                 task_map.insert(x.uid, next);
                 next += 1;
             }
@@ -843,8 +849,8 @@ pub fn plan_merge(base: Option<&Project>, mine: &Project, theirs: &Project) -> M
                         kind,
                         t,
                         Some(f.clone()),
-                        show(mine_v, i, &f),
-                        show(&theirs, j, &f),
+                        show(mine_v, &mp, i, &f),
+                        show(&theirs, &tp, j, &f),
                         take,
                     ));
                 }
@@ -917,10 +923,11 @@ pub fn plan_merge(base: Option<&Project>, mine: &Project, theirs: &Project) -> M
             )),
         }
     }
+    let mine_res: HashSet<u32> = mine.resources.iter().map(|r| r.uid).collect();
     let new_people = theirs
         .resources
         .iter()
-        .filter(|r| !mine.resources.iter().any(|m| m.uid == r.uid))
+        .filter(|r| !mine_res.contains(&r.uid))
         .map(|r| r.uid)
         .collect();
     MergePlan {
@@ -1001,11 +1008,14 @@ pub fn apply_merge(mine: &Project, plan: &MergePlan) -> Project {
     delete_keeping_others(&mut out, &del);
     // tasks they added (and deleted ones of yours they kept), in their order
     let tp = theirs.parents();
+    let to_add: HashSet<u32> = taken
+        .iter()
+        .filter(|i| i.kind == ItemKind::Added || i.kind == ItemKind::RemoveConflict)
+        .map(|i| i.uid)
+        .collect();
+    let mut in_out: HashSet<u32> = out.tasks.iter().map(|t| t.uid).collect();
     for (j, t) in theirs.tasks.iter().enumerate() {
-        let add = taken.iter().any(|i| {
-            i.uid == t.uid && (i.kind == ItemKind::Added || i.kind == ItemKind::RemoveConflict)
-        }) && out.index_of_uid(t.uid).is_none();
-        if !add {
+        if !to_add.contains(&t.uid) || in_out.contains(&t.uid) {
             continue;
         }
         // after the nearest row above it in their copy that the merged plan has
@@ -1013,6 +1023,9 @@ pub fn apply_merge(mine: &Project, plan: &MergePlan) -> Project {
         let mut at = 0;
         while k > 0 {
             k -= 1;
+            if !in_out.contains(&theirs.tasks[k].uid) {
+                continue;
+            }
             if let Some(x) = out.index_of_uid(theirs.tasks[k].uid) {
                 // after that row's subtree unless this task belongs inside it
                 at = if tp[j].is_some_and(|pp| theirs.tasks[pp].uid == theirs.tasks[k].uid)
@@ -1028,21 +1041,33 @@ pub fn apply_merge(mine: &Project, plan: &MergePlan) -> Project {
         let mut nt = t.clone();
         nt.assignments
             .retain(|a| out.resources.iter().any(|r| r.uid == a.res));
+        in_out.insert(nt.uid);
         out.tasks.insert(at, nt);
     }
-    // field changes
+    // field changes (rows don't move until the moves at the end)
+    let out_ix: HashMap<u32, usize> = out.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
+    let their_ix: HashMap<u32, usize> = theirs.tasks.iter().enumerate().map(|(i, t)| (t.uid, i)).collect();
     let mut moves = vec![];
     for it in &taken {
         let Some(f) = &it.field else { continue };
-        let (Some(i), Some(j)) = (out.index_of_uid(it.uid), theirs.index_of_uid(it.uid)) else {
+        let (Some(&i), Some(&j)) = (out_ix.get(&it.uid), their_ix.get(&it.uid)) else {
             continue;
         };
         if *f == Field::Outline {
             let after = (0..j)
                 .rev()
                 .map(|k| theirs.tasks[k].uid)
-                .find(|u| out.index_of_uid(*u).is_some() && *u != it.uid);
+                .find(|u| out_ix.contains_key(u) && *u != it.uid);
             moves.push((it.uid, after, theirs.tasks[j].level));
+            continue;
+        }
+        if matches!(f, Field::Percent | Field::ActualStart | Field::ActualFinish) {
+            // progress comes as a whole: their % complete with their actual dates, so a task
+            // isn't left at 60% with no actual start
+            let (o, th) = (&mut out.tasks[i], &theirs.tasks[j]);
+            o.percent = th.percent;
+            o.actual_start = th.actual_start;
+            o.actual_finish = th.actual_finish;
             continue;
         }
         let v = value(theirs, &tp, j, f);
@@ -1102,13 +1127,9 @@ pub fn guess_base<'a>(
         .map(|c| (distance(c, mine) + distance(c, theirs), c))
         .min_by_key(|x| x.0)?;
     // the copies must share tasks with it at all
-    let shared = best
-        .1
-        .tasks
-        .iter()
-        .filter(|t| theirs.tasks.iter().any(|x| x.uid == t.uid))
-        .count();
-    if shared == 0 && !best.1.tasks.is_empty() {
+    let their_uids: HashSet<u32> = theirs.tasks.iter().map(|x| x.uid).collect();
+    let shared = best.1.tasks.iter().any(|t| their_uids.contains(&t.uid));
+    if !shared && !best.1.tasks.is_empty() {
         return None;
     }
     Some(best.1)
@@ -1189,5 +1210,54 @@ mod tests {
         assert!(out.index_of_uid(s_uid).is_none(), "the summary they deleted goes");
         assert!(out.index_of_uid(child_uid).is_some(), "the subtask you changed stays (a conflict, kept by default)");
         assert!(out.tasks.iter().any(|t| t.name == "My new subtask"));
+    }
+
+    #[test]
+    fn different_people_under_one_uid_stay_apart_without_a_base() {
+        let start = plan();
+        let mut mine = start.clone();
+        let u = mine.alloc_res_uid();
+        mine.resources.push(Resource::new(u, "Alex"));
+        let mut theirs = start.clone();
+        let v = theirs.alloc_res_uid();
+        assert_eq!(u, v);
+        theirs.resources.push(Resource::new(v, "Sam"));
+        let tu = theirs.alloc_uid();
+        theirs.tasks.push(Task::new(tu, "Sam's task", 480));
+        let k = theirs.tasks.len() - 1;
+        theirs.set_assignments(k, &[(v, 1.0)]);
+        theirs.schedule();
+        let mut mp = plan_merge(None, &mine, &theirs);
+        for it in mp.items.iter_mut() {
+            it.take = it.kind == ItemKind::Added;
+        }
+        let out = apply_merge(&mine, &mp);
+        let alex = out.resources.iter().find(|r| r.name == "Alex").unwrap().uid;
+        let sam = out.resources.iter().find(|r| r.name == "Sam").expect("Sam is added").uid;
+        assert_ne!(alex, sam);
+        let t = out.tasks.iter().find(|t| t.name == "Sam's task").unwrap();
+        assert_eq!(t.assignments.iter().map(|a| a.res).collect::<Vec<_>>(), vec![sam]);
+    }
+
+    #[test]
+    fn taking_their_progress_brings_its_actual_start() {
+        let base = plan();
+        let k = (0..base.tasks.len())
+            .find(|&i| !base.tasks[i].summary && base.tasks[i].actual_start.is_none())
+            .unwrap();
+        let mine = base.clone();
+        let mut theirs = base.clone();
+        theirs.set_percent(k, 60);
+        theirs.schedule();
+        assert!(theirs.tasks[k].actual_start.is_some());
+        let mut mp = plan_merge(Some(&base), &mine, &theirs);
+        // take their % complete but not the actual start
+        for it in mp.items.iter_mut() {
+            it.take = it.field == Some(Field::Percent);
+        }
+        let out = apply_merge(&mine, &mp);
+        let t = &out.tasks[out.index_of_uid(base.tasks[k].uid).unwrap()];
+        assert_eq!(t.percent, 60);
+        assert_eq!(t.actual_start, theirs.tasks[k].actual_start);
     }
 }

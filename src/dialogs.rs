@@ -11,7 +11,8 @@ pub enum Dialog {
     ProjectInfo(ProjectInfoState),
     WorkingTime(WorkingTimeState),
     Message { title: String, text: String },
-    ConfirmDiscard { then: Action },
+    /// `why`: why it couldn't be saved on its own (a failed save on the way out).
+    ConfirmDiscard { then: Action, why: Option<String> },
     About,
     /// The browser version suggests the desktop app (on its first launch, or from the menu).
     GetDesktop,
@@ -919,11 +920,17 @@ impl PlanApp {
                     keep = false;
                 }
             }
-            Dialog::ConfirmDiscard { then } => {
+            Dialog::ConfirmDiscard { then, why } => {
                 let name = self.display_name();
+                let why = why.clone();
                 let mut choice = 0;
                 let r = dialog(ctx, "confirm", 440.0, "Save changes?", None, |ui| {
-                    body(ui, |ui| para(ui, &format!("Do you want to save the changes you made to “{name}”? Your changes will be lost if you don't save them.")));
+                    body(ui, |ui| {
+                        if let Some(why) = &why {
+                            para(ui, why);
+                        }
+                        para(ui, &format!("Do you want to save the changes you made to “{name}”? Your changes will be lost if you don't save them."))
+                    });
                     footer(ui, |ui| {
                         if btn(ui, "Save", Btn::Primary).clicked() {
                             choice = 1;
@@ -1575,17 +1582,22 @@ impl PlanApp {
             }
             p.tasks[i].mode = mode;
             let (o_dur, o_start, o_finish, o_pct, o_as, o_af, _, _) = &st.orig;
+            // a duration typed here counts too when the milestone box changes
+            let new_dur = if st.dur.trim() != o_dur.trim() { Some(p.parse_dur(&st.dur).ok_or("The duration isn't valid (try 3d, 2w or 4h).")?) } else { None };
             if st.milestone != p.tasks[i].is_milestone() {
                 if st.milestone {
-                    p.set_duration(i, 0);
+                    // a length typed with it is kept (a milestone can have one, as in Project)
+                    p.set_duration(i, new_dur.unwrap_or(0));
                     p.tasks[i].milestone = true;
                 } else if p.tasks[i].duration == 0 {
-                    p.set_duration(i, p.minutes_per_day);
+                    p.set_duration(i, new_dur.filter(|&d| d > 0).unwrap_or(p.minutes_per_day));
                 } else {
                     p.tasks[i].milestone = false;
+                    if let Some(d) = new_dur {
+                        p.set_duration(i, d);
+                    }
                 }
-            } else if st.dur.trim() != o_dur.trim() {
-                let d = p.parse_dur(&st.dur).ok_or("The duration isn't valid (try 3d, 2w or 4h).")?;
+            } else if let Some(d) = new_dur {
                 p.set_duration(i, d);
             }
             if st.start.trim() != o_start.trim() {
@@ -1628,5 +1640,32 @@ impl PlanApp {
         self.proj = p;
         self.changed();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::easy::tests::{test_app, two_at_once};
+
+    #[test]
+    fn milestone_box_keeps_a_typed_duration() {
+        let mut p = two_at_once();
+        p.set_duration(0, 0);
+        let mut app = test_app(p);
+        let mpd = app.proj.minutes_per_day;
+        // unticking a milestone and typing 3 days at once gives 3 days, not 1
+        let mut st = TaskInfoState::from_task(&app.proj, 0);
+        st.milestone = false;
+        st.dur = "3d".into();
+        app.apply_task_info(&st).unwrap();
+        assert_eq!(app.proj.tasks[0].duration, 3 * mpd);
+        assert!(!app.proj.tasks[0].is_milestone());
+        // unticking alone gives a day
+        app.proj.set_duration(0, 0);
+        let mut st = TaskInfoState::from_task(&app.proj, 0);
+        st.milestone = false;
+        app.apply_task_info(&st).unwrap();
+        assert_eq!(app.proj.tasks[0].duration, mpd);
     }
 }

@@ -97,6 +97,19 @@ pub enum Issue {
 // Typing a task as a sentence
 // ---------------------------------------------------------------------------
 
+/// A duration one day longer or shorter (`sign` ±1). Shorter never goes below a day, or
+/// below what it is when that is less (use 0 days for a milestone).
+fn day_step(base: i64, sign: i64, mpd: i64) -> i64 {
+    let mpd = mpd.max(1);
+    if sign > 0 {
+        base + mpd
+    } else if base > mpd {
+        (base - mpd).max(mpd)
+    } else {
+        base
+    }
+}
+
 /// What was understood in a sentence like "Bake cake 2 days after Buy flour @Sam".
 #[derive(Debug, Default, PartialEq)]
 pub struct QuickAdd {
@@ -130,13 +143,15 @@ fn known_person(p: &Project, s: &str) -> Option<String> {
     None
 }
 
-/// A task by "#3" / "3" (row number) or by its name (exact, or an unambiguous start of it).
+/// A task by "#3" (row number) or by its name: exact, or the start of just one task's name
+/// that is at least two whole words ("after Buy flour" for "Buy flour and sugar"). Looser
+/// matches would read ordinary words as a task ("Clean up after the party").
 fn find_task(p: &Project, s: &str, skip: Option<usize>) -> Option<usize> {
     let s = s.trim().trim_end_matches(['.', '!', ',']).trim();
     if s.is_empty() {
         return None;
     }
-    if let Ok(n) = s.trim_start_matches('#').parse::<usize>() {
+    if let Some(n) = s.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
         return (n >= 1 && n <= p.tasks.len() && Some(n - 1) != skip).then_some(n - 1);
     }
     let low = s.to_lowercase();
@@ -145,16 +160,10 @@ fn find_task(p: &Project, s: &str, skip: Option<usize>) -> Option<usize> {
     if let Some(&i) = exact.first() {
         return Some(i);
     }
-    if low.chars().count() >= 3 {
-        let pre = cands(&|n| n.starts_with(&low));
+    if low.split_whitespace().count() >= 2 {
+        let pre = cands(&|n| n.strip_prefix(low.as_str()).is_some_and(|rest| rest.starts_with(' ')));
         if pre.len() == 1 {
             return Some(pre[0]);
-        }
-    }
-    if low.chars().count() >= 4 {
-        let has = cands(&|n| n.contains(&low));
-        if has.len() == 1 {
-            return Some(has[0]);
         }
     }
     None
@@ -166,12 +175,17 @@ const DUR_UNITS: [&str; 17] = ["day", "days", "d", "week", "weeks", "wk", "wks",
 fn tail_duration(p: &Project, words: &[&str]) -> Option<(usize, i64)> {
     let n = words.len();
     let low = |w: &str| w.to_lowercase();
-    // "3d", "2w", "4h"
+    // "Print in 3d", "Call back in 2h": not how long it takes
+    if n >= 2 && ["in", "within", "at"].contains(&low(words[n - 2]).as_str()) {
+        return None;
+    }
+    // "3d", "2w", "4h" (but not "3D")
     if n >= 1 {
-        let w = low(words[n - 1]);
+        let w = words[n - 1];
         let digits = w.trim_end_matches(|c: char| c.is_alphabetic());
         let unit = &w[digits.len()..];
         if !digits.is_empty() && digits.parse::<f64>().is_ok() && DUR_UNITS.contains(&unit) {
+            let w = low(w);
             if let Some(m) = p.parse_dur(&w) {
                 return Some((1, m));
             }
@@ -218,7 +232,8 @@ pub fn parse_quick_add(p: &Project, text: &str, today: NaiveDate, skip: Option<u
                         .to_string()
                 };
                 let n = clean(n);
-                if n.is_empty() {
+                // "@5pm" is a time, not a person
+                if !n.starts_with(char::is_alphabetic) {
                     words.push(w.to_string());
                     continue;
                 }
@@ -252,16 +267,14 @@ pub fn parse_quick_add(p: &Project, text: &str, today: NaiveDate, skip: Option<u
     for _ in 0..8 {
         s = s.trim().trim_end_matches([',', ';', '.']).trim().to_string();
         let lower = s.to_ascii_lowercase();
-        // ", Sam" / " for Sam" / " with Sam" (people already in the project)
+        // ", Sam" (someone already in the project); "for Sam" and "with Sam" are often part of
+        // the name ("Buy present for Alex"), so only "@Sam" or a comma says who does it
         let mut hit = false;
-        for sep in [", ", " for ", " with ", " by "] {
-            if let Some(pos) = lower.rfind(sep) {
-                if let Some(name) = known_person(p, &s[pos + sep.len()..]) {
-                    q.people.insert(0, name);
-                    s.truncate(pos);
-                    hit = true;
-                    break;
-                }
+        if let Some(pos) = lower.rfind(", ") {
+            if let Some(name) = known_person(p, &s[pos + 2..]) {
+                q.people.insert(0, name);
+                s.truncate(pos);
+                hit = true;
             }
         }
         if hit {
@@ -330,13 +343,8 @@ pub fn parse_quick_add(p: &Project, text: &str, today: NaiveDate, skip: Option<u
                 if let Some(pos) = lower.rfind(" on ") {
                     let cand = s[pos + 4..].trim().trim_end_matches(['.', ',']);
                     let with_year = format!("{cand} {}", today.year());
-                    let d = parse_date(cand).or_else(|| parse_date(&with_year)).map(|d| {
-                        if d < today - Duration::days(60) && cand.chars().filter(|c| c.is_ascii_digit()).count() < 4 {
-                            d.with_year(d.year() + 1).unwrap_or(d)
-                        } else {
-                            d
-                        }
-                    });
+                    // a year that was typed is kept; without one, a day well past means next year's
+                    let d = parse_date(cand).or_else(|| parse_date(&with_year).map(|d| if d < today - Duration::days(60) { d.with_year(d.year() + 1).unwrap_or(d) } else { d }));
                     if let Some(d) = d {
                         q.start = Some(d);
                         s.truncate(pos);
@@ -517,8 +525,34 @@ pub const TIPS: [(&str, &str, &str); 4] = [
 // Recovery copy of unsaved work
 // ---------------------------------------------------------------------------
 
-pub fn recovery_path() -> Option<PathBuf> {
-    prefs_path().map(|p| p.with_file_name("recovery.plandeck"))
+/// How many copies of unsaved work can be kept at once (one per open window, plus ones from
+/// last time that haven't been picked up yet).
+const RECOVERY_SLOTS: usize = 4;
+
+/// Where copies of unsaved work can go: `recovery.plandeck`, `recovery-2.plandeck`, …
+pub fn recovery_slots() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = tests::RECOVERY_DIR.with_borrow(|d| d.clone()) {
+        return slots_in(&d);
+    }
+    prefs_path().and_then(|p| p.parent().map(slots_in)).unwrap_or_default()
+}
+
+fn slots_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    (1..=RECOVERY_SLOTS).map(|k| dir.join(if k == 1 { "recovery.plandeck".to_string() } else { format!("recovery-{k}.plandeck") })).collect()
+}
+
+/// A slot no copy is using yet (and that isn't the copy from last time still on offer).
+fn free_slot(slots: &[PathBuf], keep: Option<&std::path::Path>) -> Option<PathBuf> {
+    slots.iter().find(|s| Some(s.as_path()) != keep && !crate::storage::exists(s)).cloned()
+}
+
+/// The first copy of unsaved work in `slots` other than `skip`, with its plan's name.
+fn first_copy(slots: &[PathBuf], skip: Option<&std::path::Path>) -> Option<(PathBuf, String)> {
+    slots
+        .iter()
+        .filter(|s| Some(s.as_path()) != skip && crate::storage::exists(s))
+        .find_map(|s| crate::files::open_any(s).ok().filter(|p| !p.tasks.is_empty()).map(|p| (s.clone(), p.name)))
 }
 
 impl PlanApp {
@@ -723,7 +757,7 @@ impl PlanApp {
             }
             if t.deadline_missed() {
                 out.push(Issue::Deadline(i));
-            } else if t.percent < 100 && t.finish.date() < self.today {
+            } else if t.percent < 100 && crate::report::finish_day(t.start, t.finish) < self.today {
                 out.push(Issue::Overdue(i));
             }
         }
@@ -744,12 +778,58 @@ impl PlanApp {
         out
     }
 
+    /// "Do B after A" for two tasks someone is booked on at the same time: B waits for A to
+    /// finish (an existing link from A that lets them overlap becomes one that doesn't). When
+    /// that can't pull them apart, nothing changes and the status says why.
+    pub fn do_after(&mut self, pu: u32, su: u32) {
+        let p = &self.proj;
+        let (Some(ai), Some(bi)) = (p.index_of_uid(pu), p.index_of_uid(su)) else { return };
+        if pu == su {
+            return;
+        }
+        let (an, bn) = (short_name(&p.tasks[ai].name), short_name(&p.tasks[bi].name));
+        if p.creates_cycle(pu, su) {
+            self.status = format!("\"{bn}\" can't wait for \"{an}\": \"{an}\" already waits for it.");
+            return;
+        }
+        let mut next = p.clone();
+        let b = &mut next.tasks[bi];
+        match b.preds.iter_mut().find(|l| l.pred == pu) {
+            Some(l) if l.kind == LinkType::FS && l.lag >= 0 => {}
+            Some(l) => {
+                l.kind = LinkType::FS;
+                l.lag = 0;
+            }
+            None => b.preds.push(crate::model::Link { pred: pu, kind: LinkType::FS, lag: 0 }),
+        }
+        next.normalize_levels();
+        next.schedule();
+        let (a, b) = (&next.tasks[ai], &next.tasks[bi]);
+        if b.start < a.finish {
+            let why = if b.actual_start.is_some() || b.percent > 0 {
+                format!("\"{bn}\" has already started")
+            } else if b.mode == TaskMode::Manual {
+                format!("\"{bn}\" has dates set by hand")
+            } else if b.constraint_type != ConstraintType::Asap {
+                format!("\"{bn}\" has a fixed date (see its details)")
+            } else {
+                format!("something else holds \"{bn}\" in place")
+            };
+            self.status = format!("Couldn't do \"{bn}\" after \"{an}\": {why}.");
+            return;
+        }
+        self.checkpoint();
+        self.proj = next;
+        self.changed();
+        self.notify_undoable(format!("\"{bn}\" now comes after \"{an}\""));
+    }
+
     /// Plain description of a problem.
     pub fn issue_text(&self, is: &Issue) -> String {
         let p = &self.proj;
         let name = |i: usize| p.tasks.get(i).map(|t| t.name.clone()).unwrap_or_default();
         match is {
-            Issue::Overdue(i) => format!("\"{}\" should have finished {}.", name(*i), relative_days(p.tasks[*i].finish.date(), self.today)),
+            Issue::Overdue(i) => format!("\"{}\" should have finished {}.", name(*i), relative_days(crate::report::finish_day(p.tasks[*i].start, p.tasks[*i].finish), self.today)),
             Issue::Deadline(i) => format!("\"{}\" ends after its deadline ({}).", name(*i), p.tasks[*i].deadline.map(|d| friendly_date(d.date(), self.today)).unwrap_or_default()),
             Issue::Overbooked { who, a, b } => format!("{who} has two things at the same time: \"{}\" and \"{}\".", name(*a), name(*b)),
             Issue::Loop => "Some tasks wait for each other in a circle, so their dates can't be right. Remove one of the links.".into(),
@@ -820,10 +900,7 @@ impl PlanApp {
                                 ui.painter().rect(br, 8.0, if resp.hovered() { t.hover } else { t.surface }, Stroke::new(1.0, t.line_strong), StrokeKind::Inside);
                                 ui.painter().text(br.center(), Align2::CENTER_CENTER, if sign < 0 { "−" } else { "+" }, sb(18.0), t.ink);
                                 if resp.on_hover_text(if sign < 0 { "One day shorter" } else { "One day longer" }).clicked() {
-                                    let base = cur_dur.unwrap_or(0);
-                                    // whole days, never below a day (use 0 days for a milestone)
-                                    let days = (base as f64 / mpd.max(1) as f64).round() as i64 + sign;
-                                    pick = Some(CellPick::Duration((days.max(if base == 0 { 0 } else { 1 })) * mpd));
+                                    pick = Some(CellPick::Duration(day_step(cur_dur.unwrap_or(0), sign, mpd)));
                                 }
                             }
                             let chips: [(&str, i64); 6] = [("1 day", mpd), ("2 days", 2 * mpd), ("3 days", 3 * mpd), ("1 week", mpw), ("2 weeks", 2 * mpw), ("Milestone", 0)];
@@ -1049,6 +1126,7 @@ impl PlanApp {
             cards.push((tp.id.into(), tp.icon, tp.name.into(), tp.blurb.into(), Action::LoadTemplate(tp.id)));
         }
         cards.push(("sample".into(), Icon::Layers, "Office move".into(), "A bigger example with people and progress".into(), Action::LoadSample));
+        let n_cards = cards.len();
         let gap = 14.0;
         let cols = if maxw >= 760.0 { 3 } else if maxw >= 500.0 { 2 } else { 1 };
         let cw = (maxw - gap * (cols as f32 - 1.0)) / cols as f32;
@@ -1078,7 +1156,7 @@ impl PlanApp {
                 self.actions.push(act);
             }
         }
-        let rows = 6usize.div_ceil(cols);
+        let rows = n_cards.div_ceil(cols);
         y += rows as f32 * (ch + gap) + 14.0;
 
         // open a file
@@ -1112,6 +1190,21 @@ impl PlanApp {
         self.welcome_scroll = self.welcome_scroll.min((content_h - full.height()).max(0.0));
     }
 
+    /// Keep `today` right when the app stays open past midnight (checked once a minute; the
+    /// screenshot mode keeps its day).
+    pub fn refresh_today(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        if self.shot.is_some() || now - self.today_at < 60.0 {
+            return;
+        }
+        self.today_at = now;
+        let day = chrono::Local::now().date_naive();
+        if day != self.today {
+            self.today = day;
+            ctx.request_repaint();
+        }
+    }
+
     // ---- recovery ----
 
     /// Keep a copy of an untitled project with unsaved changes, so closing the window (or a
@@ -1129,16 +1222,27 @@ impl PlanApp {
         self.write_recovery();
     }
 
-    pub fn write_recovery(&mut self) {
+    /// Write the copy of this plan into its own slot (taking a free one the first time, never
+    /// the copy from last time still on offer). Returns whether the copy is safely written.
+    pub fn write_recovery(&mut self) -> bool {
         if self.shot.is_some() || self.path.is_some() || self.proj.tasks.is_empty() {
-            return;
+            return false;
         }
-        if let Some(rp) = recovery_path() {
-            if let Some(dir) = rp.parent() {
-                crate::storage::create_dir_all(dir);
+        let slot = match self.recovery_slot.clone() {
+            Some(s) => s,
+            None => {
+                let Some(s) = free_slot(&recovery_slots(), self.recovery_pending.as_deref()) else { return false };
+                s
             }
-            let _ = crate::files::save_native(&self.proj, &rp);
+        };
+        if let Some(dir) = slot.parent() {
+            crate::storage::create_dir_all(dir);
         }
+        let ok = crate::files::save_native(&self.proj, &slot).is_ok();
+        if ok {
+            self.recovery_slot = Some(slot);
+        }
+        ok
     }
 
     /// Closing with unsaved changes without asking when nothing can be lost: an untitled plan
@@ -1152,8 +1256,7 @@ impl PlanApp {
             if self.proj.tasks.is_empty() {
                 return true;
             }
-            self.write_recovery();
-            return recovery_path().is_some_and(|p| crate::storage::exists(&p));
+            return self.write_recovery();
         }
         if self.prefs.autosave {
             if let Some(p) = self.path.clone() {
@@ -1163,27 +1266,49 @@ impl PlanApp {
         false
     }
 
+    /// Close quietly if nothing can be lost (true), or ask "Save changes?", saying why it
+    /// couldn't be saved on its own when a save was tried and failed.
+    pub fn quit_or_ask(&mut self) -> bool {
+        // the question replaces whatever was showing anyway
+        self.dialog = None;
+        if self.quit_quietly() {
+            return true;
+        }
+        let why = match self.dialog.take() {
+            Some(crate::dialogs::Dialog::Message { title, text }) => Some(format!("{title}: {text}")),
+            _ => None,
+        };
+        self.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::Quit, why });
+        false
+    }
+
+    /// Remove this plan's own copy (it was saved, or thrown away). The copy from last time
+    /// still on offer is left alone.
     pub fn clear_recovery(&mut self) {
         if self.shot.is_some() {
             return;
         }
-        if let Some(rp) = recovery_path() {
+        if let Some(rp) = self.recovery_slot.take() {
             crate::storage::remove(&rp);
         }
-        self.recovery_name = None;
     }
 
-    /// The name of the plan in the recovery copy, if there is one.
-    pub fn find_recovery() -> Option<String> {
-        let rp = recovery_path()?;
-        if !crate::storage::exists(&rp) {
-            return None;
+    /// The copy of unsaved work from last time to offer, if there is one.
+    pub fn find_recovery(&mut self) {
+        let found = first_copy(&recovery_slots(), self.recovery_slot.as_deref());
+        (self.recovery_pending, self.recovery_name) = found.map(|(p, n)| (Some(p), Some(n))).unwrap_or_default();
+    }
+
+    /// Throw away the copy from last time on offer (then offer the next one, if any).
+    pub fn discard_recovery(&mut self) {
+        if let Some(rp) = self.recovery_pending.take() {
+            crate::storage::remove(&rp);
         }
-        crate::files::open_any(&rp).ok().filter(|p| !p.tasks.is_empty()).map(|p| p.name)
+        self.find_recovery();
     }
 
     pub fn restore_recovery(&mut self) {
-        let Some(rp) = recovery_path() else { return };
+        let Some(rp) = self.recovery_pending.clone() else { return };
         match crate::files::open_any(&rp) {
             Ok(mut p) => {
                 p.schedule();
@@ -1196,11 +1321,21 @@ impl PlanApp {
                 self.redo.clear();
                 self.sel = if self.proj.tasks.is_empty() { vec![] } else { vec![0] };
                 self.reset_view_for_project();
-                self.recovery_name = None;
+                // the plan moves to a slot of its own, so another window still using the old
+                // one doesn't write over it (if that fails, it keeps the old one)
+                self.recovery_pending = None;
+                self.recovery_slot = None;
+                if self.write_recovery() {
+                    crate::storage::remove(&rp);
+                } else {
+                    self.recovery_slot = Some(rp);
+                }
+                self.find_recovery();
                 self.status = "Picked up where you left off. Save it to keep it as a file.".into();
             }
             Err(e) => {
-                self.recovery_name = None;
+                self.recovery_pending = None;
+                self.find_recovery();
                 self.status = format!("Couldn't read the unsaved plan: {e}");
             }
         }
@@ -1208,8 +1343,13 @@ impl PlanApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Where this test's copies of unsaved work go (instead of the real settings folder).
+        pub static RECOVERY_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
 
     fn proj() -> Project {
         let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
@@ -1245,5 +1385,201 @@ mod tests {
             let q = parse_quick_add(&p, name, today, None);
             assert_eq!((q.name.as_str(), q.duration, q.start), (name, None, None), "{name}");
         }
+    }
+
+    #[test]
+    fn ordinary_words_are_not_commands() {
+        let mut p = proj();
+        let mut t = Task::new(4, "Plan the party", p.minutes_per_day);
+        t.level = 1;
+        p.tasks.push(t);
+        p.next_uid = 5;
+        let uid = p.alloc_res_uid();
+        p.resources.push(Resource::new(uid, "Alex Kim"));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        for name in ["Clean up after the party", "Buy present for Alex", "Print in 3d", "Meet after 3", "Print 3D"] {
+            let q = parse_quick_add(&p, name, today, None);
+            assert_eq!(q, QuickAdd { name: name.into(), ..Default::default() }, "{name}");
+        }
+        // "@5pm" is a time: no new person
+        let q = parse_quick_add(&p, "Call Sam @5pm", today, None);
+        assert_eq!((q.name.as_str(), q.people.len()), ("Call Sam @5pm", 0));
+        // clear forms still work
+        let q = parse_quick_add(&p, "Clean up after Plan the party, Alex", today, None);
+        assert_eq!((q.name.as_str(), q.after.clone(), q.people.clone()), ("Clean up", vec![3], vec!["Alex Kim".to_string()]));
+        let q = parse_quick_add(&p, "Invite people after #3", today, None);
+        assert_eq!(q.after, vec![2]);
+        // the start of a name, two words or more
+        let q = parse_quick_add(&p, "Send invites after Make the guest", today, None);
+        assert_eq!(q.after, vec![2]);
+    }
+
+    #[test]
+    fn typed_year_is_kept() {
+        let p = proj();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        // a year typed with two digits stays that year, whatever century it means
+        let q = parse_quick_add(&p, "Party on 1/2/3", today, None);
+        assert_eq!(q.start, parse_date("1/2/3"));
+        // no year: a day well past is next year's
+        let q = parse_quick_add(&p, "Party on 7 Feb", today, None);
+        assert_eq!(q.start, NaiveDate::from_ymd_opt(2027, 2, 7));
+        let q = parse_quick_add(&p, "Party on 7 Dec", today, None);
+        assert_eq!(q.start, NaiveDate::from_ymd_opt(2026, 12, 7));
+    }
+
+    #[test]
+    fn a_day_more_or_less() {
+        let d = 480;
+        assert_eq!(day_step(240, 1, d), 240 + d);
+        assert_eq!(day_step(240, -1, d), 240);
+        assert_eq!(day_step(3 * d, -1, d), 2 * d);
+        assert_eq!(day_step(d, -1, d), d);
+        assert_eq!(day_step(d + 240, -1, d), d);
+        assert_eq!(day_step(0, -1, d), 0);
+        assert_eq!(day_step(0, 1, d), d);
+    }
+
+    /// An app for tests (made as for a screenshot, so it never touches the copy of unsaved work).
+    pub(crate) fn test_app(p: Project) -> PlanApp {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = PlanApp::new(&cc, None, Some(std::env::temp_dir().join("plandeck-test-unused.png")));
+        app.prefs = Prefs::default();
+        app.proj = p;
+        app.proj.schedule();
+        app.reset_view_for_project();
+        app
+    }
+
+    pub(crate) fn two_at_once() -> Project {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let mut p = Project::new_blank(today);
+        for (k, n) in ["Paint", "Sand"].iter().enumerate() {
+            let mut t = Task::new(k as u32 + 1, n, p.minutes_per_day);
+            t.level = 1;
+            p.tasks.push(t);
+        }
+        p.next_uid = 3;
+        p
+    }
+
+    #[test]
+    fn do_after_pulls_tasks_apart_or_says_why() {
+        // no link yet: B now waits for A
+        let mut app = test_app(two_at_once());
+        app.do_after(1, 2);
+        assert_eq!(app.proj.tasks[1].preds.len(), 1);
+        assert!(app.proj.tasks[1].start >= app.proj.tasks[0].finish);
+        assert_eq!(app.undo.len(), 1);
+
+        // a link that lets them start together becomes one that doesn't
+        let mut p = two_at_once();
+        p.tasks[1].preds.push(crate::model::Link { pred: 1, kind: LinkType::SS, lag: 0 });
+        let mut app = test_app(p);
+        app.do_after(1, 2);
+        assert_eq!(app.proj.tasks[1].preds.len(), 1);
+        assert_eq!(app.proj.tasks[1].preds[0].kind, LinkType::FS);
+        assert!(app.proj.tasks[1].start >= app.proj.tasks[0].finish);
+
+        // already started: nothing changes, and it says why
+        let mut p = two_at_once();
+        p.tasks[1].percent = 30;
+        p.schedule();
+        p.tasks[1].actual_start = Some(p.tasks[1].start);
+        let mut app = test_app(p);
+        app.do_after(1, 2);
+        assert!(app.proj.tasks[1].preds.is_empty());
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("already started"), "{}", app.status);
+    }
+
+    #[test]
+    fn link_without_new_links_changes_nothing() {
+        let mut p = two_at_once();
+        p.tasks[1].preds.push(crate::model::Link { pred: 1, kind: LinkType::FS, lag: 0 });
+        let mut app = test_app(p);
+        app.dirty = false;
+        app.sel = vec![0, 1];
+        app.apply(Action::Link, &egui::Context::default());
+        assert!(app.undo.is_empty());
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn undo_stops_drags_and_old_rows_are_dropped() {
+        let mut app = test_app(two_at_once());
+        let ctx = egui::Context::default();
+        app.checkpoint();
+        app.proj.tasks.truncate(1);
+        app.changed();
+        app.board_drag = Some(1);
+        app.drag = Some(BarDrag { row: 1, kind: DragKind::Move, origin: Pos2::ZERO, cur: Pos2::ZERO });
+        app.apply(Action::Undo, &ctx);
+        assert!(app.board_drag.is_none() && app.drag.is_none());
+        // a stale row in the selection doesn't panic
+        app.apply(Action::Undo, &ctx);
+        app.proj.tasks.truncate(1);
+        app.sel = vec![1];
+        app.apply(Action::Percent(100), &ctx);
+        assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn arrow_keys_follow_the_grid_order() {
+        let mut app = test_app(two_at_once());
+        app.view = View::Grid;
+        app.prefs.grid_group = GridGroup::None;
+        app.prefs.grid_sort = vec![GridSort { col: "name".into(), desc: false }];
+        // "Paint" is row 0, "Sand" row 1: by name it's still Paint, Sand; descending flips it
+        assert_eq!(app.nav_rows(), vec![0, 1]);
+        app.prefs.grid_sort[0].desc = true;
+        assert_eq!(app.nav_rows(), vec![1, 0]);
+        app.view = View::Gantt;
+        assert_eq!(app.nav_rows(), vec![0, 1]);
+    }
+
+    #[test]
+    fn copies_of_unsaved_work_dont_clobber_each_other() {
+        let dir = std::env::temp_dir().join(format!("plandeck-recovery-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        RECOVERY_DIR.set(Some(dir.clone()));
+        let slots = slots_in(&dir);
+        // last time's copy, on offer
+        let mut old = two_at_once();
+        old.name = "Old plan".into();
+        crate::files::save_native(&old, &slots[0]).unwrap();
+
+        let mut app = test_app(proj());
+        app.shot = None;
+        app.find_recovery();
+        assert_eq!((app.recovery_pending.as_ref(), app.recovery_name.as_deref()), (Some(&slots[0]), Some("Old plan")));
+        // this plan's copy goes somewhere else, and saving it (or not) leaves last time's alone
+        app.dirty = true;
+        assert!(app.write_recovery());
+        assert_eq!(app.recovery_slot.as_ref(), Some(&slots[1]));
+        app.clear_recovery();
+        assert!(!slots[1].exists() && slots[0].exists());
+        // picking it up moves it to a slot of its own
+        assert!(app.write_recovery());
+        app.restore_recovery();
+        assert_eq!(app.proj.name, "Old plan");
+        assert!(!slots[0].exists());
+        assert!(app.recovery_slot.as_ref().is_some_and(|s| s != &slots[0] && s.exists()));
+        // the copy written before it (the guard wasn't asked here) is offered next
+        assert_eq!(app.recovery_pending.as_ref(), Some(&slots[1]));
+
+        // no slot free: the copy can't be written, so closing must ask
+        for s in &slots {
+            crate::files::save_native(&old, s).unwrap();
+        }
+        let mut app = test_app(proj());
+        app.shot = None;
+        app.find_recovery();
+        app.dirty = true;
+        assert!(!app.write_recovery());
+        assert!(!app.quit_quietly());
+        RECOVERY_DIR.set(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

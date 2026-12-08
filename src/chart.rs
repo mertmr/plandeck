@@ -4,6 +4,7 @@ use crate::app::*;
 use crate::gantt::*;
 use crate::modern::{md, rg, sb};
 use crate::model::*;
+use crate::report::finish_day;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use egui::*;
 use std::collections::{HashMap, HashSet};
@@ -182,12 +183,13 @@ impl PlanApp {
         let tracking = self.view == View::Tracking || self.show_baseline;
         let crit_on = self.show_critical || self.view == View::Tracking;
 
-        for (k, &i) in vis.iter().enumerate() {
-            if self.sel.contains(&i) {
-                let y = row_y(k);
-                if y + ROW_H >= body.top() && y <= body.bottom() {
-                    bp.rect_filled(Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), ROW_H)), 0.0, th().accent_soft);
-                }
+        // rows on screen
+        let first_k = ((sy / ROW_H).floor().max(0.0) as usize).min(vis.len());
+        let last_k = (((sy + body.height()) / ROW_H).ceil().max(0.0) as usize + 1).clamp(first_k, vis.len());
+        let picked = self.selected_rows();
+        for (k, &i) in vis.iter().enumerate().take(last_k).skip(first_k) {
+            if picked[i] {
+                bp.rect_filled(Rect::from_min_size(pos2(body.left(), row_y(k)), vec2(body.width(), ROW_H)), 0.0, th().accent_soft);
             }
         }
 
@@ -202,7 +204,7 @@ impl PlanApp {
         }
 
         // ---- links ----
-        let crit_uid: HashSet<u32> = self.proj.tasks.iter().filter(|t| t.critical && !t.summary).map(|t| t.uid).collect();
+        let crit_uid: HashSet<u32> = if crit_on { self.proj.tasks.iter().filter(|t| t.critical && !t.summary).map(|t| t.uid).collect() } else { HashSet::new() };
         for &i in vis.iter() {
             let s = &self.proj.tasks[i];
             let Some((ks, gs)) = geo.get(&s.uid) else { continue };
@@ -413,7 +415,7 @@ impl PlanApp {
                     let span = if t.is_milestone() {
                         crate::easy::friendly_date(t.start.date(), today)
                     } else {
-                        format!("{} → {}  ({})", crate::easy::friendly_date(t.start.date(), today), crate::easy::friendly_date(t.finish.date(), today), self.proj.fmt_dur(t.duration))
+                        format!("{} → {}  ({})", crate::easy::friendly_date(t.start.date(), today), crate::easy::friendly_date(finish_day(t.start, t.finish), today), self.proj.fmt_dur(t.duration))
                     };
                     format!("{}\n{}{}", t.name, span, if t.percent > 0 { format!("\n{}% done", t.percent) } else { String::new() })
                 } else {
@@ -421,7 +423,7 @@ impl PlanApp {
                         "{}\nStart:  {}\nFinish: {}\nDuration: {}{}",
                         t.name,
                         fmt_date(t.start),
-                        fmt_date(t.finish),
+                        fmt_date_short(finish_day(t.start, t.finish)),
                         self.proj.fmt_dur(t.duration),
                         if t.percent > 0 { format!("\n{}% complete", t.percent) } else { String::new() }
                     )
@@ -445,6 +447,8 @@ impl PlanApp {
                 });
             }
         }
+        // the task a drag started on (by UID), and whether it started as a move
+        let meta_id = Id::new("bar_drag_meta");
         let mut new_drag = None;
         if resp.drag_started() {
             let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
@@ -459,17 +463,34 @@ impl PlanApp {
                 }
             }
         }
-        let drop_target = self.drag.as_ref().and_then(|d| hit(d.cur).map(|h| h.0).filter(|&j| j != d.row));
+        // a bar drag lasts as long as this press: one left over (the view changed mid-drag) is
+        // dropped, and a new press starts afresh
+        if resp.drag_started() || !(resp.dragged() || resp.drag_stopped()) {
+            self.drag = None;
+        }
         if let Some(d) = new_drag {
             self.sel = vec![d.row];
             self.anchor = Some(d.row);
+            let meta = (tasks[d.row].uid, d.kind == DragKind::Move);
+            ui.ctx().data_mut(|m| m.insert_temp(meta_id, meta));
             self.drag = Some(d);
         }
+        let (drag_uid, from_move) = ui.ctx().data(|m| m.get_temp::<(u32, bool)>(meta_id)).unwrap_or((0, false));
+        // follow the task by UID: undo or another change may have moved it to another row; a
+        // task that is gone, hidden or now a summary ends the drag
+        if let Some(d) = &mut self.drag {
+            match tasks.iter().position(|t| t.uid == drag_uid).filter(|&i| !tasks[i].summary && geo.contains_key(&drag_uid)) {
+                Some(i) => d.row = i,
+                None => self.drag = None,
+            }
+        }
+        let drop_target = self.drag.as_ref().and_then(|d| hit(d.cur).map(|h| h.0).filter(|&j| j != d.row));
         if let Some(d) = &mut self.drag {
             if let Some(p) = resp.interact_pointer_pos().or(hover) {
                 d.cur = p;
-                if d.kind == DragKind::Move && (p.y - d.origin.y).abs() > ROW_H * 0.9 {
-                    d.kind = DragKind::Link;
+                // dragging a bar up or down links it instead; back near its row it moves again
+                if from_move && d.kind != DragKind::Resize {
+                    d.kind = if (p.y - d.origin.y).abs() > ROW_H * 0.9 { DragKind::Link } else { DragKind::Move };
                 }
             }
             ui.ctx().set_cursor_icon(match d.kind {
@@ -483,18 +504,22 @@ impl PlanApp {
             let k = vis.iter().position(|&v| v == d.row).unwrap_or(0);
             let cy = row_y(k) + ROW_H / 2.0;
             match d.kind {
+                DragKind::Move if self.proj.tasks[d.row].actual_start.is_some() => {
+                    drag_label(&bp, d.cur + vec2(12.0, 4.0), "Already started – it stays where it started\nDrag up or down onto a bar to link it");
+                }
                 DragKind::Move => {
                     let (ns, nf) = self.preview_move(d.row, days);
                     let r = Rect::from_min_max(pos2(x_of(ns), cy - 7.0), pos2(x_of(nf).max(x_of(ns) + 2.0), cy + 7.0));
-                    bp.rect_stroke(r, 1.0, Stroke::new(1.5, Color32::BLACK), StrokeKind::Outside);
-                    drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Start: {}\nFinish: {}", fmt_date(ns), fmt_date(nf)));
+                    bp.rect_stroke(r, 1.0, Stroke::new(1.5, th().ink), StrokeKind::Outside);
+                    drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Start: {}\nFinish: {}", fmt_date(ns), fmt_date_short(finish_day(ns, nf))));
                 }
                 DragKind::Resize => {
                     let (nf, dur) = self.preview_resize(d.row, days);
                     let x0 = x_of(self.proj.tasks[d.row].start);
                     let r = Rect::from_min_max(pos2(x0, cy - 7.0), pos2(x_of(nf).max(x0 + 2.0), cy + 7.0));
-                    bp.rect_stroke(r, 1.0, Stroke::new(1.5, Color32::BLACK), StrokeKind::Outside);
-                    drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Finish: {}\nDuration: {}", fmt_date(nf), self.proj.fmt_dur(dur)));
+                    bp.rect_stroke(r, 1.0, Stroke::new(1.5, th().ink), StrokeKind::Outside);
+                    let finish = finish_day(self.proj.tasks[d.row].start, nf);
+                    drag_label(&bp, r.right_top() + vec2(8.0, -16.0), &format!("Finish: {}\nDuration: {}", fmt_date_short(finish), self.proj.fmt_dur(dur)));
                 }
                 DragKind::Link => {
                     if let Some(j) = drop_target {
@@ -520,18 +545,14 @@ impl PlanApp {
             if let Some(d) = self.drag.take() {
                 let days = ((d.cur.x - d.origin.x) / ppd).round() as i64;
                 match d.kind {
-                    DragKind::Move if days != 0 => {
-                        let (ns, _) = self.preview_move(d.row, days);
-                        self.checkpoint();
-                        self.proj.set_start(d.row, ns);
-                        self.changed();
-                        self.status = format!("Moved '{}' – it starts no earlier than {}", self.proj.tasks[d.row].name, fmt_date(ns));
-                    }
+                    DragKind::Move if days != 0 => self.drop_move(d.row, days),
                     DragKind::Resize if days != 0 => {
                         let (_, dur) = self.preview_resize(d.row, days);
-                        self.checkpoint();
-                        self.proj.set_duration(d.row, dur);
-                        self.changed();
+                        if dur != self.proj.tasks[d.row].duration {
+                            self.checkpoint();
+                            self.proj.set_duration(d.row, dur);
+                            self.changed();
+                        }
                     }
                     DragKind::Link => {
                         if let Some(j) = drop_target {
@@ -547,6 +568,8 @@ impl PlanApp {
                                 self.changed();
                                 self.status = format!("Linked '{}' → '{}'", self.proj.tasks[d.row].name, self.proj.tasks[j].name);
                             }
+                        } else {
+                            self.status = "Nothing linked – drop on another task's bar to link them.".into();
                         }
                     }
                     _ => {}
@@ -577,6 +600,24 @@ impl PlanApp {
         }
     }
 
+    /// Dropping a moved bar: an automatic task starts no earlier than where it was dropped, a
+    /// manual one starts there. A task that has started stays put, as its actual start fixes it.
+    fn drop_move(&mut self, row: usize, days: i64) {
+        if self.proj.tasks[row].actual_start.is_some() {
+            self.status = format!("'{}' has already started, so it stays where it started. To change when it started, edit its actual start in Task Information.", self.proj.tasks[row].name);
+            return;
+        }
+        let (ns, _) = self.preview_move(row, days);
+        self.checkpoint();
+        self.proj.set_start(row, ns);
+        self.changed();
+        self.status = if self.proj.tasks[row].mode == TaskMode::Manual {
+            format!("Moved '{}' – it starts {}", self.proj.tasks[row].name, fmt_date(ns))
+        } else {
+            format!("Moved '{}' – it starts no earlier than {}", self.proj.tasks[row].name, fmt_date(ns))
+        };
+    }
+
     fn preview_move(&self, row: usize, days: i64) -> (NaiveDateTime, NaiveDateTime) {
         let t = &self.proj.tasks[row];
         let cal = self.proj.task_calendar(t);
@@ -594,7 +635,7 @@ impl PlanApp {
     fn preview_resize(&self, row: usize, days: i64) -> (NaiveDateTime, i64) {
         let t = &self.proj.tasks[row];
         let cal = self.proj.task_calendar(t);
-        let mut d = t.finish.date() + Duration::days(days);
+        let mut d = finish_day(t.start, t.finish) + Duration::days(days);
         let mut guard = 0;
         while !cal.is_work_day(d) && guard < 30 {
             d -= Duration::days(1);
@@ -608,7 +649,7 @@ impl PlanApp {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 0.0, Color32::WHITE);
+        p.rect_filled(rect, 0.0, th().surface);
         p.line_segment([rect.left_bottom() - vec2(0.0, 1.0), rect.right_bottom() - vec2(0.0, 1.0)], Stroke::new(1.0, th().line));
         let strip = Rect::from_min_max(rect.min, pos2(rect.left() + 22.0, rect.bottom()));
         draw_view_strip(ui, strip, "TIMELINE");
@@ -644,20 +685,15 @@ impl PlanApp {
             d = unit_next(unit, d);
         }
         p.rect_filled(bar, 2.0, th().chip);
-        let palette = [
-            Color32::from_rgb(180, 205, 236),
-            Color32::from_rgb(190, 225, 200),
-            Color32::from_rgb(244, 214, 170),
-            Color32::from_rgb(214, 196, 232),
-            Color32::from_rgb(240, 190, 190),
-        ];
+        // soft phase colours, as the Gantt bars use, so the names read in either theme
+        let palette = th().phases.map(|c| mix(c, th().surface, if th().dark { 0.62 } else { 0.72 }));
         let tops: Vec<&Task> = self.proj.tasks.iter().filter(|t| t.level == 1 && !t.is_milestone()).collect();
         for (k, t) in tops.iter().enumerate() {
             let x0 = x_of(t.start).max(inner.left());
             let x1 = x_of(t.finish).min(inner.right()).max(x0 + 2.0);
             let r = Rect::from_min_max(pos2(x0, bar.top()), pos2(x1, bar.bottom()));
             p.rect_filled(r, 2.0, palette[k % palette.len()]);
-            p.rect_stroke(r, 2.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+            p.rect_stroke(r, 2.0, Stroke::new(1.0, th().surface), StrokeKind::Inside);
             let tp = p.with_clip_rect(r.shrink(2.0));
             tp.text(pos2(r.left() + 5.0, r.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(11.5), th().ink);
         }
@@ -691,5 +727,103 @@ impl PlanApp {
             }
             resp.on_hover_text("Click or drag to move the Gantt chart to that date");
         }
+    }
+}
+
+/// A window-less app on plan `p`, for tests.
+#[cfg(test)]
+pub(crate) fn test_app(p: Project) -> PlanApp {
+    test_app_in(&egui::Context::default(), p)
+}
+
+/// `test_app` drawing into `ctx` (which gets the app's fonts).
+#[cfg(test)]
+pub(crate) fn test_app_in(ctx: &egui::Context, p: Project) -> PlanApp {
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let shot = std::env::temp_dir().join("plandeck-test-unused.png");
+    // made as for a screenshot, so no update checks start
+    let mut app = PlanApp::new(&cc, None, Some(shot));
+    app.shot = None;
+    app.proj = p;
+    app.reset_view_for_project();
+    app
+}
+
+/// A plan on a 24-hour calendar starting Monday 2026-01-05, with these tasks (name, days).
+#[cfg(test)]
+pub(crate) fn round_the_clock(tasks: &[(&str, i64)]) -> Project {
+    let mut p = Project::new_blank(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap());
+    let uid = p.alloc_cal_uid();
+    let mut h24 = WorkCalendar::standard(uid);
+    h24.name = "24 Hours".into();
+    h24.week = std::array::from_fn(|_| Some(vec![(0, 1440)]));
+    p.calendars.push(h24);
+    p.calendar_uid = uid;
+    for &(name, days) in tasks {
+        let u = p.alloc_uid();
+        p.tasks.push(Task::new(u, name, days * 1440));
+    }
+    p.schedule();
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 1, day).unwrap()
+    }
+
+    #[test]
+    fn resizing_on_a_24_hour_calendar_moves_the_finish_by_whole_days() {
+        let app = test_app(round_the_clock(&[("Two days", 2)]));
+        let t = &app.proj.tasks[0];
+        // Mon 00:00 to Wed 00:00: Monday and Tuesday
+        assert_eq!(t.start, d(5).and_hms_opt(0, 0, 0).unwrap());
+        assert_eq!(finish_day(t.start, t.finish), d(6));
+        let (nf, dur) = app.preview_resize(0, 1);
+        assert_eq!((finish_day(t.start, nf), dur), (d(7), 3 * 1440));
+        let (nf, dur) = app.preview_resize(0, -1);
+        assert_eq!((finish_day(t.start, nf), dur), (d(5), 1440));
+        assert_eq!(app.preview_resize(0, 0).1, t.duration);
+    }
+
+    #[test]
+    fn a_started_task_is_not_moved_by_dragging_its_bar() {
+        let mut p = Project::sample(d(5));
+        p.schedule();
+        let i = (0..p.tasks.len()).find(|&i| !p.tasks[i].summary && p.tasks[i].mode == TaskMode::Auto).unwrap();
+        p.set_percent(i, 50);
+        p.schedule();
+        let mut app = test_app(p);
+        let (start, undo) = (app.proj.tasks[i].start, app.undo.len());
+        app.drop_move(i, 3);
+        assert_eq!(app.undo.len(), undo, "no undo step");
+        assert_eq!(app.proj.tasks[i].constraint, None, "no hidden constraint");
+        assert_eq!(app.proj.tasks[i].start, start);
+        assert!(app.status.contains("already started"), "{}", app.status);
+        // not started: it moves, with a start-no-earlier-than date
+        app.proj.set_percent(i, 0);
+        app.proj.tasks[i].actual_start = None;
+        app.changed();
+        app.drop_move(i, 3);
+        assert_eq!(app.undo.len(), undo + 1);
+        assert_eq!(app.proj.tasks[i].constraint_type, ConstraintType::Snet);
+        assert!(app.proj.tasks[i].start > start);
+    }
+
+    #[test]
+    fn the_chart_starts_before_the_earliest_task_and_today() {
+        let mut app = test_app(round_the_clock(&[("A", 2), ("B", 1)]));
+        app.today = d(20);
+        assert_eq!(app.origin().date(), d(5) - Duration::days(21));
+        // a task that really started two months before the plan
+        app.proj.tasks[1].actual_start = Some(d(5).and_hms_opt(0, 0, 0).unwrap() - Duration::days(60));
+        app.changed();
+        assert_eq!(app.origin().date(), d(5) - Duration::days(81));
+        // today long before the plan starts
+        app.today = d(5) - Duration::days(100);
+        assert_eq!(app.origin().date(), d(5) - Duration::days(121));
     }
 }

@@ -12,6 +12,8 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 const PROTOCOL: &str = "2025-06-18";
+/// Protocol versions this server can speak; a client asking for another gets the newest.
+const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// An open plan: as it is now, and as it was read (for saving back into the .mpp file).
 struct Open {
@@ -21,6 +23,9 @@ struct Open {
     /// When the file was last modified as it was read or saved here, to notice edits made
     /// elsewhere (in PlanDeck or Project) since.
     stamp: Option<std::time::SystemTime>,
+    /// The file's `files::fingerprint` as it was read or saved here; it catches an edit made
+    /// elsewhere within the same second, which `stamp` can miss.
+    print: Option<u64>,
 }
 
 fn modified(path: &Path) -> Option<std::time::SystemTime> {
@@ -125,6 +130,7 @@ impl Server {
                 let v = msg
                     .pointer("/params/protocolVersion")
                     .and_then(|v| v.as_str())
+                    .filter(|v| PROTOCOLS.contains(v))
                     .unwrap_or(PROTOCOL);
                 Ok(json!({
                     "protocolVersion": v,
@@ -170,6 +176,7 @@ impl Server {
         let stale = self.plans.get(&key).is_some_and(|o| !o.changed && o.stamp != modified(&path));
         if stale || !self.plans.contains_key(&key) {
             let stamp = modified(&path);
+            let print = crate::files::file_fingerprint(&path);
             let p = cli::open(&path)?;
             self.plans.insert(
                 key.clone(),
@@ -178,6 +185,7 @@ impl Server {
                     plan: p,
                     changed: false,
                     stamp,
+                    print,
                 },
             );
         }
@@ -274,21 +282,31 @@ impl Server {
             "save_plan" => {
                 let raw = s("path").ok_or("`path` is required")?;
                 let (key, o) = self.plan(args, "path")?;
-                let to = s("to")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&raw));
+                let to = match s("to") {
+                    Some(t) => {
+                        let t = PathBuf::from(t);
+                        writable_as(&t, PLAN_EXTS)?;
+                        t
+                    }
+                    None => PathBuf::from(&raw),
+                };
                 let in_place = cli_same(&to, &key);
-                if in_place && o.stamp != modified(&key) {
+                // A .mpp is saved by putting the changes into the file on disk; once that file
+                // was changed elsewhere, the changes made here would be mixed into the new one.
+                let mpp = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"));
+                let changed_elsewhere = o.stamp != modified(&key) || o.print != crate::files::file_fingerprint(&key);
+                if changed_elsewhere && (in_place || (mpp(&to) && mpp(&key))) {
                     return Err(format!(
-                        "{} was changed elsewhere since it was opened here, and saving would overwrite those changes. Save these changes to another file with `to`.",
+                        "{} was changed elsewhere since it was opened here, and saving would overwrite or mix in those changes. To keep these changes, save a copy with `to` as a .xml or .plandeck file.",
                         key.file_name().unwrap_or_default().to_string_lossy()
                     ));
                 }
-                let msg = cli::save(&o.plan, &to, Some((Path::new(&raw), &o.read)))?;
+                let msg = cli::save_checked(&o.plan, &to, Some((Path::new(&raw), &o.read)), o.print)?;
                 if in_place {
                     o.read = o.plan.clone();
                     o.changed = false;
                     o.stamp = modified(&key);
+                    o.print = crate::files::file_fingerprint(&key);
                 }
                 Ok(json!({"saved": to.to_string_lossy(), "message": msg}))
             }
@@ -330,6 +348,9 @@ impl Server {
                 let raw = s("path").ok_or("`path` is required")?;
                 let since = s("since").map(PathBuf::from);
                 let pdf = s("pdf");
+                if let Some(pdf) = &pdf {
+                    writable_as(Path::new(pdf), &["pdf"])?;
+                }
                 let (_, o) = self.plan(args, "path")?;
                 let r = cli::build_report(Path::new(&raw), &o.plan, since.as_deref(), true)?;
                 let mut v = json!({"report": r.text(), "health": r.health.label()});
@@ -343,6 +364,40 @@ impl Server {
             _ => Err(format!("Unknown tool {name}")),
         }
     }
+}
+
+/// File types a plan can be saved as.
+const PLAN_EXTS: &[&str] = &["mpp", "mpt", "xml", "mpx", "csv", "ics", "plandeck"];
+
+/// Checks a path a tool was asked to write: it has to end in one of `exts`, can't be hidden or
+/// in a hidden folder (like ~/.ssh), and a file already there has to be one of that type, so a
+/// tool can't be used to overwrite other files.
+fn writable_as(path: &Path, exts: &[&str]) -> Result<(), String> {
+    let shown = path.display();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !exts.contains(&ext.as_str()) {
+        return Err(format!("{shown}: can only write .{} files", exts.join(", .")));
+    }
+    let hidden = |p: &Path| p.components().any(|c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.')));
+    // where it really goes, through any links (for a new file, through its folder's)
+    let real = std::fs::canonicalize(path).ok().or_else(|| {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(dir).ok()?.join(path.file_name()?))
+    });
+    if hidden(path) || real.as_deref().is_some_and(hidden) {
+        return Err(format!("{shown}: won't write hidden files or into hidden folders"));
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        let ok = match ext.as_str() {
+            "pdf" => std::fs::read(path).is_ok_and(|b| b.starts_with(b"%PDF")),
+            "ics" => std::fs::read(path).is_ok_and(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim_start().starts_with("BEGIN:VCALENDAR")),
+            _ => crate::files::open_any(path).is_ok(),
+        };
+        if !ok {
+            return Err(format!("{shown} already exists and isn't a .{ext} file, so it won't be overwritten"));
+        }
+    }
+    Ok(())
 }
 
 fn cli_same(a: &Path, canon: &Path) -> bool {
@@ -431,5 +486,105 @@ mod tests {
         let r = call(&mut s, 7, "nope", json!({}));
         assert_eq!(r["error"]["code"], -32601);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_only_write_plan_and_pdf_files() {
+        let _lock = crate::history::TEST_DATA_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("plandeck-mcp-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("PLANDECK_DATA_DIR", &dir);
+        let file = dir.join("plan.xml");
+        let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        crate::files::save_xml(&p, &file).unwrap();
+        let other = dir.join("notes.xml");
+        std::fs::write(&other, "keep me").unwrap();
+        let path = file.to_string_lossy().to_string();
+        let mut s = Server::default();
+        let mut tool = |name: &str, args: Value| {
+            let r = call(&mut s, 1, "tools/call", json!({"name": name, "arguments": args}));
+            r["result"].clone()
+        };
+        for bad in ["shell.rc", ".zshrc", "x.sh"] {
+            let r = tool("save_plan", json!({"path": path, "to": dir.join(bad)}));
+            assert_eq!(r["isError"], true, "{bad}: {r}");
+        }
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        let r = tool("save_plan", json!({"path": path, "to": dir.join(".hidden/plan.xml")}));
+        assert_eq!(r["isError"], true, "{r}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join(".hidden"), dir.join("shown")).unwrap();
+            let r = tool("save_plan", json!({"path": path, "to": dir.join("shown/plan.xml")}));
+            assert_eq!(r["isError"], true, "{r}");
+        }
+        let r = tool("save_plan", json!({"path": path, "to": other}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep me");
+        let r = tool("save_plan", json!({"path": path, "to": dir.join("copy.plandeck")}));
+        assert_eq!(r["isError"], false, "{r}");
+        // a plan file already there can be saved over
+        let r = tool("save_plan", json!({"path": path, "to": dir.join("copy.plandeck")}));
+        assert_eq!(r["isError"], false, "{r}");
+
+        let r = tool("status_report", json!({"path": path, "pdf": dir.join("report.txt")}));
+        assert_eq!(r["isError"], true, "{r}");
+        let r = tool("status_report", json!({"path": path, "pdf": other.with_extension("pdf")}));
+        assert_eq!(r["isError"], false, "{r}");
+        std::fs::write(dir.join("not.pdf"), "text").unwrap();
+        let r = tool("status_report", json!({"path": path, "pdf": dir.join("not.pdf")}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(std::fs::read_to_string(dir.join("not.pdf")).unwrap(), "text");
+
+        // the plan changed on disk after a change here: no in-place save
+        let r = tool("update_task", json!({"path": path, "task": "3", "fields": {"percent": "40"}}));
+        assert_eq!(r["isError"], false, "{r}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        crate::files::save_xml(&p, &file).unwrap();
+        let r = tool("save_plan", json!({"path": path}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains(".plandeck"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_elsewhere_that_keeps_the_time_still_blocks_the_save() {
+        let _lock = crate::history::TEST_DATA_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("plandeck-mcp-print-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("PLANDECK_DATA_DIR", &dir);
+        let file = dir.join("plan.xml");
+        let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        crate::files::save_xml(&p, &file).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let mut s = Server::default();
+        let r = call(&mut s, 1, "tools/call", json!({"name": "update_task", "arguments": {"path": path, "task": "3", "fields": {"percent": "40"}}}));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        // saved elsewhere within the same moment: the modified time doesn't change
+        let when = modified(&file).unwrap();
+        p.name = "Changed elsewhere".into();
+        crate::files::save_xml(&p, &file).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        let r = call(&mut s, 2, "tools/call", json!({"name": "save_plan", "arguments": {"path": path}}));
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(crate::files::open_any(&file).unwrap().name == "Changed elsewhere");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answers_with_a_protocol_version_it_supports() {
+        let mut s = Server::default();
+        let r = call(&mut s, 1, "initialize", json!({"protocolVersion": "2024-11-05"}));
+        assert_eq!(r["result"]["protocolVersion"], "2024-11-05");
+        let r = call(&mut s, 2, "initialize", json!({"protocolVersion": "1999-01-01"}));
+        assert_eq!(r["result"]["protocolVersion"], PROTOCOL);
     }
 }

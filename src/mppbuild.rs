@@ -12,7 +12,7 @@
 
 use crate::calendar::Periods;
 use crate::model::*;
-use crate::mpp::{application_version, epoch, fixed_layout, i32_at, min_to_tenths, parse_props, u16_at, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK, MAX_FIELD_NAME_CHARS};
+use crate::mpp::{application_version, copy_budget, epoch, fixed_layout, i32_at, is_elapsed_unit, min_to_tenths, next_offset, parse_props, text_ends, u16_at, u32_at, FIELD_MAP_ASSN, FIELD_MAP_RES, FIELD_MAP_TASK, MAX_FIELD_NAME_CHARS};
 use crate::mppwrite::{text_to_rtf, timestamp_bytes, utf16_bytes};
 use chrono::{NaiveDate, NaiveDateTime};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,6 +67,7 @@ const T_STOP: u16 = 100;
 const T_TYPE: u16 = 128;
 const T_PARENT: u16 = 160;
 const T_BASELINE_DURATION_UNITS: u16 = 179;
+const T_DURATION_UNITS: u16 = 181;
 const T_OUTLINE_LEVEL: u16 = 249;
 const T_CALENDAR: u16 = 401;
 const T_DEADLINE: u16 = 437;
@@ -339,12 +340,21 @@ fn fixed_items(meta: &[u8], data: &[u8], isz: usize, offs: &[usize]) -> Vec<(Vec
     let mut sorted = offs.to_vec();
     sorted.sort();
     sorted.dedup();
+    let mut seen = HashSet::new();
+    let mut budget = copy_budget(data.len());
     offs.iter()
         .enumerate()
         .map(|(k, &o)| {
             let item = meta.get(16 + k * isz..16 + (k + 1) * isz).unwrap_or(&[]).to_vec();
-            let end = sorted.iter().copied().find(|&x| x > o).unwrap_or(data.len()).min(data.len());
-            let rec = if o < end { data[o..end].to_vec() } else { vec![] };
+            let end = next_offset(&sorted, o, data.len());
+            // a record is copied once: further items at its offset (which `read_table` drops, or
+            // which a damaged file repeats many times) get no data
+            let rec = if o < end && seen.insert(o) && end - o <= budget {
+                budget -= end - o;
+                data[o..end].to_vec()
+            } else {
+                vec![]
+            };
             (item, rec, o)
         })
         .collect()
@@ -383,6 +393,7 @@ fn read_table(f: &mut File, name: &'static str, uid_of: &dyn Fn(&Rec) -> Option<
     if let (Some(vm), Some(vd)) = (&vmeta, &vdata) {
         if vm.len() >= 24 && u32_at(vm, 0) == Some(0xFADFADBA) {
             let n = u32_at(vm, 8).unwrap_or(0) as usize;
+            let mut budget = copy_budget(vd.len());
             for k in 0..n {
                 let e = 24 + k * 12;
                 let (Some(uid), Some(off), Some(typ)) = (i32_at(vm, e), u32_at(vm, e + 4), u32_at(vm, e + 8)) else {
@@ -393,9 +404,11 @@ fn read_table(f: &mut File, name: &'static str, uid_of: &dyn Fn(&Rec) -> Option<
                 let Some(size) = i32_at(vd, off) else {
                     continue;
                 };
-                if size < 0 || off + 4 + size as usize > vd.len() {
+                // (values past the budget are entries of a damaged file pointing at the same bytes)
+                if size < 0 || off.saturating_add(4 + size as usize) > vd.len() || size as usize > budget {
                     continue;
                 }
+                budget -= size as usize;
                 var.entry(uid).or_default().insert((typ & 0xFFFF) as u16, vd[off + 4..off + 4 + size as usize].to_vec());
             }
         }
@@ -678,6 +691,10 @@ fn set_bit(buf: &mut [u8], (at, mask): (usize, u8), on: bool) {
     }
 }
 
+/// Where (in the Fixed2Meta item) the bit is that makes a resource that isn't a work resource a
+/// cost resource rather than a material one.
+const COST_RES_BIT: (usize, u8) = (8, 0x10);
+
 /// Where a resource's "work resource" bit is.
 fn work_res_bit(app: u32) -> (usize, u8) {
     if app >= 15 {
@@ -766,6 +783,8 @@ pub fn build_mpp(template: Template, p: &Project) -> Result<Vec<u8>, BuildError>
         Template::Original(b, base) => (b.to_vec(), base.clone(), true),
         Template::Fresh(b, base) => (b.to_vec(), base.clone(), false),
     };
+    // a date the file can't hold is refused with a clear reason before anything is built
+    crate::mppwrite::check_dates(p)?;
     let mut p = p.clone();
     p.normalize_levels();
     // in Project every work and material resource has a calendar of its own
@@ -993,6 +1012,8 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         let uid = t.uid as i32;
         let role = role_of(t);
         let own = if keep { by_uid.get(&uid).copied() } else { None };
+        // whether the record's meta data was replaced, which takes its custom flags with it
+        let mut meta_replaced = false;
         let mut r = match own {
             Some(r) => {
                 let mut r = r.clone();
@@ -1010,6 +1031,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
                         };
                         keep_off(&mut r.meta, &pr.meta);
                         keep_off(&mut r.meta2, &pr.meta2);
+                        meta_replaced = true;
                     }
                 }
                 r
@@ -1038,6 +1060,10 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         // the order Project lists tasks in: ID + 1
         tlay.put(&mut r, T_SEQUENCE, &f64b(i as f64 + 2.0));
         tlay.put(&mut r, T_DURATION, &tenths(dur));
+        // the duration written is working time: an elapsed unit becomes its plain one
+        if let Some(u) = tlay.get(&r, T_DURATION_UNITS, 2).and_then(|b| u16_at(&b, 0)).filter(|u| is_elapsed_unit(*u)) {
+            tlay.put(&mut r, T_DURATION_UNITS, &u16b(u - 1));
+        }
         tlay.put(&mut r, T_MANUAL_DURATION, &tenths(dur));
         tlay.put(&mut r, T_MANUAL_DURATION_UNITS, &u16b(UNIT_DAYS));
         tlay.put(&mut r, T_ACTUAL_DURATION, &tenths(actual_dur));
@@ -1127,10 +1153,10 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
             let old = own
                 .and_then(|_| tp.tasks.iter().find(|x| x.uid == t.uid))
                 .and_then(|x| tp.custom_fields.iter().position(|g| g.field_id == cf.field_id).and_then(|j| x.custom.get(j)).map(|s| s.trim().to_string()));
-            if old.as_deref() == Some(v.as_str()) {
+            let kind = cf.kind();
+            if old.as_deref() == Some(v.as_str()) && !(kind == CustomKind::Flag && meta_replaced) {
                 continue;
             }
-            let kind = cf.kind();
             if kind == CustomKind::Flag {
                 // a flag is a bit in the record's meta item
                 let n = task_field_name(field).and_then(|f| f.trim_start_matches("Flag").parse::<u32>().ok()).unwrap_or(0);
@@ -1264,7 +1290,10 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
                 x
             }
             None => {
+                // (a cost resource, which the built-in empty project has none of, starts from a
+                // material one: neither is a work resource)
                 let pr = res_proto(r.kind)
+                    .or_else(|| if r.kind == ResKind::Cost { res_proto(ResKind::Material) } else { None })
                     .or_else(|| res_proto(ResKind::Work))
                     .or_else(|| rtab.recs.iter().find(|x| x.uid.is_some_and(|u| u > 0)))
                     .ok_or_else(|| unusable("The template has no resource to start new resources from."))?;
@@ -1275,6 +1304,7 @@ fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>,
         };
         if res_proto(r.kind).is_none() || (own.is_some() && template_kinds.get(&r.uid) != Some(&r.kind)) {
             set_bit(&mut rec.meta, wbit, r.kind == ResKind::Work);
+            set_bit(&mut rec.meta2, COST_RES_BIT, r.kind == ResKind::Cost);
         }
         rec.uid = Some(uid);
         let (w, aw, c, ac, peak) = rwork.get(&r.uid).copied().unwrap_or_default();
@@ -1664,7 +1694,7 @@ fn calendar_data(c: &WorkCalendar, derived: bool) -> Vec<u8> {
             d[at + 2..at + 4].copy_from_slice(&(ps.len() as u16).to_le_bytes());
             let mut total = 0u32;
             for (k, (s, e)) in ps.iter().enumerate() {
-                let len = (*e as u32 - *s as u32) * 10;
+                let len = (*e as u32).saturating_sub(*s as u32) * 10;
                 total += len;
                 d[at + 8 + 2 * k..at + 10 + 2 * k].copy_from_slice(&(*s * 10).to_le_bytes());
                 d[at + 20 + 4 * k..at + 24 + 4 * k].copy_from_slice(&len.to_le_bytes());
@@ -1729,13 +1759,17 @@ fn with_field_names<'a>(old: &[u8], names: impl Iterator<Item = (u32, &'a str)>)
     let len = u32_at(old, 4)? as usize;
     let end = (4 + len).min(old.len());
     let count = u32_at(old, 8)? as usize;
+    let ends = text_ends(old, end);
     let mut fields: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut total = 0usize;
     for k in 0..count {
         let (id, off) = (u32_at(old, 12 + k * 8)?, u32_at(old, 16 + k * 8)? as usize);
-        let start = 4 + off;
-        let mut stop = start;
-        while stop + 1 < end && !(old[stop] == 0 && old[stop + 1] == 0) {
-            stop += 2;
+        let start = off.checked_add(4)?;
+        let stop = ends.get(start).map_or(start, |&e| e as usize);
+        // the names of a sound block don't overlap, so they fit in it
+        total += stop.saturating_sub(start);
+        if total > end {
+            return None;
         }
         fields.insert(id, old.get(start..stop)?.to_vec());
     }
@@ -2054,5 +2088,102 @@ mod tests {
         let r = read_mpp_bytes(third, "third").unwrap();
         assert_eq!(values(&r)[4..6], ["", "Yes"]);
         assert_eq!((r.tasks[row].start, r.tasks[row].finish), (start, finish));
+    }
+
+    /// A cost resource is kept as one: in a new file, and when a resource becomes one.
+    #[test]
+    fn cost_resources_read_back() {
+        let mut p = Project::sample(day());
+        let mut c = Resource::new(p.next_res_uid, "Travel");
+        c.kind = ResKind::Cost;
+        c.cost_per_use = 250.0;
+        p.next_res_uid += 1;
+        p.resources.push(c.clone());
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.tasks[leaf].assignments.push(Assignment::new(c.uid, 1.0, 0));
+        p.schedule();
+        let first = build_mpp(Template::Seed, &p).unwrap();
+        let q = read_mpp_bytes(first.clone(), "x").unwrap();
+        let kinds = |q: &Project| q.resources.iter().map(|r| (r.uid, r.kind)).collect::<Vec<_>>();
+        assert_eq!(kinds(&q), kinds(&p));
+        // a work resource becomes a cost resource, and the cost one a material one
+        let mut e = q.clone();
+        let w = e.resources.iter().position(|r| r.kind == ResKind::Work).unwrap();
+        e.resources[w].kind = ResKind::Cost;
+        let k = e.resources.iter().position(|r| r.uid == c.uid).unwrap();
+        e.resources[k].kind = ResKind::Material;
+        for t in e.tasks.iter_mut() {
+            t.assignments.retain(|a| a.res != e.resources[w].uid && a.res != c.uid);
+        }
+        e.schedule();
+        let second = build_mpp(Template::Original(&first, &q), &e).unwrap();
+        assert_eq!(kinds(&read_mpp_bytes(second, "y").unwrap()), kinds(&e));
+    }
+
+    /// A task that becomes a summary takes the meta data of a summary task, and keeps its
+    /// custom flags (which are bits of it).
+    #[test]
+    fn custom_flags_survive_a_task_becoming_a_summary() {
+        let mut p = Project::sample(day());
+        let id = task_field_id("Flag3").unwrap();
+        p.custom_fields = vec![CustomField { name: "Checked".into(), field: "Flag3".into(), field_id: 0x0B40_0000 + id as u32, numeric: false }];
+        let row = p.tasks.iter().position(|t| !t.summary && p.tasks.iter().filter(|x| x.level > t.level).count() == 0).unwrap();
+        let v = p.custom_input(0, "yes").unwrap();
+        p.set_custom_value(row, 0, v);
+        p.schedule();
+        let first = build_mpp(Template::Seed, &p).unwrap();
+        let q = read_mpp_bytes(first.clone(), "x").unwrap();
+        assert_eq!(q.custom_value(row, 0), "Yes");
+        // a new task indented under it
+        let mut e = q.clone();
+        let uid = e.alloc_uid();
+        let mut t = Task::new(uid, "Child", e.minutes_per_day);
+        t.level = e.tasks[row].level + 1;
+        e.tasks.insert(row + 1, t);
+        e.normalize_levels();
+        e.schedule();
+        assert!(e.tasks[row].summary);
+        let second = build_mpp(Template::Original(&first, &q), &e).unwrap();
+        assert_eq!(read_mpp_bytes(second, "y").unwrap().custom_value(row, 0), "Yes");
+    }
+
+    /// A date a .mpp file can't hold is refused with a reason that says so.
+    #[test]
+    fn dates_a_file_cant_hold_are_refused_clearly() {
+        let mut p = Project::sample(day());
+        let leaf = p.tasks.iter().position(|t| !t.summary).unwrap();
+        p.tasks[leaf].deadline = NaiveDate::from_ymd_opt(1984, 1, 2).unwrap().and_hms_opt(17, 0, 0);
+        let e = build_mpp(Template::Seed, &p).unwrap_err().to_string();
+        assert!(e.contains("deadline") && e.contains("can only hold dates"), "{e}");
+    }
+
+    #[test]
+    fn many_field_name_entries_are_read_in_linear_time() {
+        // 100,000 entries pointing at one long text without an end
+        let n = 100_000usize;
+        let text: Vec<u8> = std::iter::repeat_n([65u8, 0], 200_000).flatten().collect();
+        let len = 8 + 8 * n + text.len();
+        let mut old = vec![];
+        old.extend((len as u32).to_le_bytes());
+        old.extend((len as u32).to_le_bytes());
+        old.extend((n as u32).to_le_bytes());
+        for k in 0..n {
+            old.extend((0x0B40_0000u32 + k as u32).to_le_bytes());
+            old.extend(((8 + 8 * n) as u32).to_le_bytes());
+        }
+        old.extend(text);
+        let t = std::time::Instant::now();
+        assert!(with_field_names(&old, [(0x0B40_0001, "Name")].into_iter()).is_none());
+        assert!(t.elapsed().as_secs() < 5);
+        // a sound block
+        let mut ok = vec![];
+        ok.extend(20u32.to_le_bytes());
+        ok.extend(20u32.to_le_bytes());
+        ok.extend(1u32.to_le_bytes());
+        ok.extend(0x0B40_0001u32.to_le_bytes());
+        ok.extend(16u32.to_le_bytes());
+        ok.extend([65, 0, 0, 0]);
+        let new = with_field_names(&ok, [(0x0B40_0002, "B")].into_iter()).unwrap();
+        assert_eq!(crate::mpp::u32_at(&new, 8), Some(2));
     }
 }

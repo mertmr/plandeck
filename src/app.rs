@@ -27,7 +27,7 @@ pub enum View {
 impl View {
     pub fn label(self) -> &'static str {
         match self {
-            View::Grid => "th().line",
+            View::Grid => "GRID",
             View::Board => "BOARD",
             View::Gantt => "GANTT CHART",
             View::Tracking => "TRACKING GANTT",
@@ -640,6 +640,8 @@ pub struct PlanApp {
     pub gantt_w: f32,
     pub allow_close: bool,
     pub today: NaiveDate,
+    /// When `today` was last checked (egui time), so it moves on past midnight.
+    pub today_at: f64,
     pub menu: Option<(Menu, Pos2)>,
     pub grid_scroll_y: f32,
     pub grid_scroll_x: f32,
@@ -664,6 +666,8 @@ pub struct PlanApp {
     /// The .mpp file the project came from and the project as it was read; saving back to
     /// .mpp updates a copy of that file with the changes.
     pub mpp_base: Option<(PathBuf, Project)>,
+    /// The fingerprint of that file when it was read, to tell whether it changed since.
+    pub mpp_base_print: Option<u64>,
     pub prefs: Prefs,
     /// User order of the task table columns (Timeline / Sheet views).
     pub table_order: Vec<Col>,
@@ -696,6 +700,10 @@ pub struct PlanApp {
     pub anchors: std::collections::HashMap<&'static str, Rect>,
     /// The name of the plan in the copy of unsaved work from last time.
     pub recovery_name: Option<String>,
+    /// That copy (offered until it is picked up or thrown away; nothing writes over it).
+    pub recovery_pending: Option<PathBuf>,
+    /// Where this plan's own copy of unsaved work goes, once one is written.
+    pub recovery_slot: Option<PathBuf>,
     /// When the copy of unsaved work was last written (egui time).
     pub recovery_at: f64,
     pub updater: crate::update::Updater,
@@ -778,6 +786,7 @@ impl PlanApp {
             gantt_w: 800.0,
             allow_close: false,
             today,
+            today_at: 0.0,
             menu: None,
             grid_scroll_y: 0.0,
             grid_scroll_x: 0.0,
@@ -793,6 +802,7 @@ impl PlanApp {
             board_people: BoardPeople::Everyone,
             col_drag: None,
             mpp_base: None,
+            mpp_base_print: None,
             prefs: Prefs::default(),
             table_order: vec![],
             table_col_drag: None,
@@ -812,6 +822,8 @@ impl PlanApp {
             tip_step: 0,
             anchors: Default::default(),
             recovery_name: None,
+            recovery_pending: None,
+            recovery_slot: None,
             recovery_at: 0.0,
             updater: crate::update::Updater::inert(ctx),
             assistant: Default::default(),
@@ -830,7 +842,7 @@ impl PlanApp {
             app.prefs.simple = v != "0";
         }
         if !demo {
-            app.recovery_name = PlanApp::find_recovery();
+            app.find_recovery();
         }
         app.apply_column_prefs();
         app.reset_view_for_project();
@@ -887,7 +899,7 @@ impl PlanApp {
                 "projinfo" => app.dialog = Some(crate::dialogs::Dialog::ProjectInfo(crate::dialogs::ProjectInfoState::from(&app.proj))),
                 "about" => app.dialog = Some(crate::dialogs::Dialog::About),
                 "desktop" => app.dialog = Some(crate::dialogs::Dialog::GetDesktop),
-                "confirm" => app.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::New }),
+                "confirm" => app.dialog = Some(crate::dialogs::Dialog::ConfirmDiscard { then: Action::New, why: None }),
                 "forecast" => app.open_forecast(&cc.egui_ctx),
                 "rescue" => app.open_rescue(&cc.egui_ctx),
                 "report" => app.open_report(),
@@ -964,18 +976,21 @@ impl PlanApp {
         ZOOMS[self.zoom.min(ZOOMS.len() - 1)]
     }
 
-    /// The date at x = 0 of the gantt chart before scrolling.
+    /// The date at x = 0 of the gantt chart before scrolling: three weeks before the project
+    /// start, or before an earlier task (actual starts, manual dates, baselines) or today.
     pub fn origin(&self) -> chrono::NaiveDateTime {
-        (self.proj.start - Duration::days(21)).and_hms_opt(0, 0, 0).unwrap()
+        let first = self.proj.tasks.iter().map(|t| t.baseline.map_or(t.start, |b| b.0.min(t.start)).date()).min();
+        let first = first.map_or(self.proj.start, |d| d.min(self.proj.start)).min(self.today);
+        (first - Duration::days(21)).and_hms_opt(0, 0, 0).unwrap()
     }
 
     pub fn reset_view_for_project(&mut self) {
         self.scroll_y = 0.0;
-        self.scroll_x = 21.0 * self.ppd() - 24.0;
+        self.scroll_x = ((self.proj.start.and_hms_opt(0, 0, 0).unwrap() - self.origin()).num_minutes() as f32 / 1440.0 * self.ppd() - 24.0).max(0.0);
         self.cal_month = self.proj.start;
         self.net_offset = vec2(20.0, 20.0);
         self.edit = None;
-        self.drag = None;
+        self.task_list_replaced();
         self.res_sel = None;
         self.board_people = BoardPeople::Everyone;
         self.grid_groups_closed.clear();
@@ -999,6 +1014,13 @@ impl PlanApp {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// The task list was swapped for another (undo, redo): a drag in progress still holds a
+    /// row of the old one, so it stops.
+    pub fn task_list_replaced(&mut self) {
+        self.drag = None;
+        self.board_drag = None;
     }
 
     pub fn changed(&mut self) {
@@ -1106,6 +1128,9 @@ impl PlanApp {
     // ------------------------------------------------------------------
 
     pub fn open_path(&mut self, path: PathBuf) {
+        // taken before reading: a change in between then shows as one when saving
+        let mpp = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"));
+        let print = if mpp { crate::files::file_fingerprint(&path) } else { None };
         match crate::files::open_any(&path) {
             Ok(p) => {
                 let n = p.tasks.len();
@@ -1117,6 +1142,7 @@ impl PlanApp {
                 self.path = if ext == crate::files::NATIVE_EXT || ext == "xml" || ext == "mpp" || ext == "mpx" { Some(path.clone()) } else { None };
                 self.apply_column_prefs();
                 self.mpp_base = if ext == "mpp" || template { Some((path.clone(), self.proj.clone())) } else { None };
+                self.mpp_base_print = print;
                 if self.proj.name.is_empty() {
                     self.proj.name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 }
@@ -1213,11 +1239,12 @@ impl PlanApp {
             }
         }
         let base = self.mpp_base.clone().filter(|(src, _)| crate::storage::exists(src));
-        let result = crate::files::save_mpp(&self.proj, &path, base.as_ref().map(|(src, b)| (src.as_path(), b)));
+        let result = crate::files::save_mpp(&self.proj, &path, base.as_ref().map(|(src, b)| (src.as_path(), b, self.mpp_base_print)));
         match result {
             Ok(what) => {
                 self.status = format!("Saved {} ({what}).{backup_note}", path.file_name().unwrap_or_default().to_string_lossy());
                 self.mpp_base = Some((path.clone(), self.proj.clone()));
+                self.mpp_base_print = crate::files::file_fingerprint(&path);
                 self.clear_recovery();
                 self.remember_recent(&path);
                 self.keep_version(&path);
@@ -1392,7 +1419,7 @@ impl PlanApp {
     /// Run `a` now, or ask to save first if there are unsaved changes.
     fn guarded(&mut self, a: Action) {
         if self.dirty {
-            self.dialog = Some(Dialog::ConfirmDiscard { then: a });
+            self.dialog = Some(Dialog::ConfirmDiscard { then: a, why: None });
         } else {
             self.run_unguarded(a);
         }
@@ -1464,10 +1491,12 @@ impl PlanApp {
 
     pub fn apply(&mut self, a: Action, ctx: &Context) {
         let n = self.proj.tasks.len();
+        // a row picked before the task list changed (a drag, a menu) may be gone
+        self.sel.retain(|&i| i < n);
         match a {
             Action::New | Action::Open | Action::OpenPath(_) | Action::LoadSample | Action::LoadTemplate(_) | Action::RestoreRecovery | Action::OpenSharedLink(_) => self.guarded(a),
             Action::DiscardRecovery => {
-                self.clear_recovery();
+                self.discard_recovery();
                 self.status = "Thrown away".into();
             }
             Action::StartBlank => {
@@ -1500,22 +1529,7 @@ impl PlanApp {
                 let dir = z as i32 - self.zoom as i32;
                 self.zoom_keep_center(dir);
             }
-            Action::LinkPair(pu, su) => {
-                let (Some(_), Some(si)) = (self.proj.index_of_uid(pu), self.proj.index_of_uid(su)) else { return };
-                if pu == su || self.proj.tasks[si].preds.iter().any(|l| l.pred == pu) {
-                    return;
-                }
-                if self.proj.creates_cycle(pu, su) {
-                    self.status = "Those tasks are already linked the other way round.".into();
-                    return;
-                }
-                self.checkpoint();
-                self.proj.tasks[si].preds.push(crate::model::Link { pred: pu, kind: LinkType::FS, lag: 0 });
-                self.changed();
-                let pn = self.proj.tasks[self.proj.index_of_uid(pu).unwrap()].name.clone();
-                let sn = self.proj.tasks[si].name.clone();
-                self.notify_undoable(format!("\"{sn}\" now comes after \"{pn}\""));
-            }
+            Action::LinkPair(pu, su) => self.do_after(pu, su),
             Action::MarkDone(i) => {
                 if i < self.proj.tasks.len() {
                     self.sel = vec![i];
@@ -1538,9 +1552,7 @@ impl PlanApp {
                 self.save_prefs();
             }
             Action::Quit => {
-                if self.dirty && !self.quit_quietly() {
-                    self.dialog = Some(Dialog::ConfirmDiscard { then: Action::Quit });
-                } else {
+                if !self.dirty || self.quit_or_ask() {
                     self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -1563,6 +1575,7 @@ impl PlanApp {
                     self.proj.schedule();
                     self.dirty = true;
                     self.sel.retain(|&i| i < self.proj.tasks.len());
+                    self.task_list_replaced();
                     self.status = "Undo".into();
                 }
             }
@@ -1574,6 +1587,7 @@ impl PlanApp {
                     self.proj.schedule();
                     self.dirty = true;
                     self.sel.retain(|&i| i < self.proj.tasks.len());
+                    self.task_list_replaced();
                     self.status = "Redo".into();
                 }
             }
@@ -1688,7 +1702,7 @@ impl PlanApp {
                     self.status = "Select two or more tasks to link them (hold Shift or Cmd/Ctrl while clicking).".into();
                     return;
                 }
-                self.checkpoint();
+                let before = self.proj.clone();
                 let mut made = 0;
                 for w in rows.windows(2) {
                     let pu = self.proj.tasks[w[0]].uid;
@@ -1699,6 +1713,14 @@ impl PlanApp {
                     self.proj.tasks[w[1]].preds.push(crate::model::Link { pred: pu, kind: LinkType::FS, lag: 0 });
                     made += 1;
                 }
+                if made == 0 {
+                    self.status = "Those tasks are already linked.".into();
+                    return;
+                }
+                // the undo step is the plan as it was before the links
+                let now = std::mem::replace(&mut self.proj, before);
+                self.checkpoint();
+                self.proj = now;
                 self.changed();
                 self.status = format!("Linked {} pair{}", made, if made == 1 { "" } else { "s" });
             }

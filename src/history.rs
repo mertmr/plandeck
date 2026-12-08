@@ -123,6 +123,9 @@ pub fn record_at(file: &Path, p: &Project, now: NaiveDateTime) -> Result<Option<
     let json = serde_json::to_string(p).map_err(|e| e.to_string())?;
     let last = ix.versions.last().cloned();
     let mut before: Option<Project> = None;
+    // copies no longer listed, deleted only once the new index is saved (so a failed save
+    // never leaves the index pointing at a missing file)
+    let mut gone: Vec<String> = vec![];
     if let Some(l) = &last {
         if std::fs::read_to_string(dir.join(format!("{}.plandeck", l.id)))
             .ok()
@@ -134,14 +137,15 @@ pub fn record_at(file: &Path, p: &Project, now: NaiveDateTime) -> Result<Option<
         // a save soon after the last one replaces it (unless that one has a name)
         if l.label.is_empty() && (now - l.saved).num_minutes() < MERGE_MINUTES {
             ix.versions.pop();
-            let _ = std::fs::remove_file(dir.join(format!("{}.plandeck", l.id)));
+            gone.push(l.id.clone());
         }
     }
     if let Some(prev) = ix.versions.last() {
         before = load(file, &prev.id).ok();
     }
     let mut id = now.format("%Y%m%d-%H%M%S").to_string();
-    while ix.versions.iter().any(|v| v.id == id) {
+    // not the id of the version being replaced either, so its copy is still there if this fails
+    while ix.versions.iter().any(|v| v.id == id) || gone.contains(&id) {
         id.push('b');
     }
     std::fs::write(dir.join(format!("{id}.plandeck")), &json).map_err(|e| e.to_string())?;
@@ -171,10 +175,12 @@ pub fn record_at(file: &Path, p: &Project, now: NaiveDateTime) -> Result<Option<
         let Some(k) = ix.versions.iter().position(|v| v.label.is_empty()) else {
             break;
         };
-        let old = ix.versions.remove(k);
-        let _ = std::fs::remove_file(dir.join(format!("{}.plandeck", old.id)));
+        gone.push(ix.versions.remove(k).id);
     }
     write_index(&dir, &ix)?;
+    for g in gone {
+        let _ = std::fs::remove_file(dir.join(format!("{g}.plandeck")));
+    }
     Ok(Some(v))
 }
 
@@ -245,6 +251,33 @@ mod tests {
             version_before(&file, t0 + Duration::minutes(4)).unwrap().id,
             vs[0].id
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_version_it_would_replace() {
+        let _lock = TEST_DATA_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir()
+            .join(format!("plandeck-history-fail-test-{}", std::process::id()));
+        std::env::set_var("PLANDECK_DATA_DIR", &tmp);
+        let file = tmp.join("Plan.mpp");
+        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        let t0 = NaiveDate::from_ymd_opt(2026, 3, 2)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        record_at(&file, &p, t0).unwrap();
+        // a folder where the new copy would go makes writing it fail
+        let t1 = t0 + Duration::minutes(3);
+        let dir = dir_for(&file).unwrap();
+        std::fs::create_dir_all(dir.join(format!("{}.plandeck", t1.format("%Y%m%d-%H%M%S"))))
+            .unwrap();
+        p.tasks[1].name = "Changed".into();
+        assert!(record_at(&file, &p, t1).is_err());
+        let vs = list(&file);
+        assert_eq!(vs.len(), 1);
+        assert!(load(&file, &vs[0].id).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

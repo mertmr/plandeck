@@ -143,6 +143,12 @@ pub fn open(path: &Path) -> Result<Project, String> {
 /// new file is written from it so nothing PlanDeck doesn't show is lost; saving over the
 /// original keeps a backup the first time. The save is recorded in the time machine.
 pub fn save(p: &Project, out: &Path, from: Option<(&Path, &Project)>) -> Result<String, String> {
+    save_checked(p, out, from, None)
+}
+
+/// `save`, where `print` is the `files::fingerprint` of the .mpp file in `from` as it was read:
+/// a file changed elsewhere since then isn't saved into.
+pub fn save_checked(p: &Project, out: &Path, from: Option<(&Path, &Project)>, print: Option<u64>) -> Result<String, String> {
     let ext = out
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -164,10 +170,13 @@ pub fn save(p: &Project, out: &Path, from: Option<(&Path, &Project)>) -> Result<
             );
         }
     }
-    let mpp_base = from.filter(|(src, _)| {
-        src.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"))
-    });
+    // without `print` (a file read and saved straight away) changes made since aren't checked
+    let mpp_base = from
+        .filter(|(src, _)| {
+            src.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"))
+        })
+        .map(|(src, b)| (src, b, print));
     let what = crate::files::save_any(p, out, mpp_base)?;
     let _ = crate::history::record(out, p);
     Ok(format!("Saved {} ({what}{note})", out.display()))
@@ -497,12 +506,9 @@ pub fn set_fields(
                     if v.is_empty() { "nothing" } else { v }
                 ));
             }
-            "best" | "bestcase" | "best_case" | "optimistic" | "worst" | "worstcase"
-            | "worst_case" | "pessimistic" => {
-                let best = matches!(
-                    k.to_lowercase().replace(['_', ' ', '-'], "").as_str(),
-                    "best" | "bestcase" | "optimistic"
-                );
+            // (the key has lost its _ - and spaces: "best_case" is "bestcase" here)
+            key @ ("best" | "bestcase" | "optimistic" | "worst" | "worstcase" | "pessimistic") => {
+                let best = matches!(key, "best" | "bestcase" | "optimistic");
                 let days: Option<f64> = if v.is_empty() || v == "none" {
                     None
                 } else {
@@ -964,5 +970,14 @@ mod tests {
         assert_eq!(p.tasks[i].duration, 3 * p.minutes_per_day);
         assert!(p.resource_names(&p.tasks[i]).contains("Robin"));
         assert!(said.contains("after"), "{said}");
+    }
+
+    #[test]
+    fn best_and_worst_case_take_any_spelling() {
+        let mut p = Project::sample(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        let i = p.tasks.iter().position(|t| !t.summary).unwrap();
+        let said = set_fields(&mut p, i, &[("best_case".into(), "2".into()), ("Worst Case".into(), "5".into())]).unwrap();
+        assert_eq!(said, ["best case 2 days", "worst case 5 days"]);
     }
 }

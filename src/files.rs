@@ -37,7 +37,7 @@ pub fn open_any(path: &Path) -> Result<Project, String> {
 
 /// File text as UTF-8 or UTF-16 (Project XML can be saved either way), or Windows-1252 when it
 /// isn't valid UTF-8 (a CSV from Excel on Windows).
-fn decode_text(b: &[u8]) -> String {
+pub(crate) fn decode_text(b: &[u8]) -> String {
     let utf16 = |big: bool, body: &[u8]| {
         let units: Vec<u16> = body.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
         String::from_utf16_lossy(&units)
@@ -56,22 +56,49 @@ pub fn save_native(p: &Project, path: &Path) -> Result<(), String> {
     crate::storage::write_replacing(path, s.as_bytes()).map_err(|e| format!("Couldn't save: {e}"))
 }
 
+/// A fingerprint of a file's bytes, to tell later whether the file has changed.
+pub fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+/// The `fingerprint` of the file at `path` as it is now; None when it can't be read.
+pub fn file_fingerprint(path: &Path) -> Option<u64> {
+    crate::storage::read(path).ok().map(|b| fingerprint(&b))
+}
+
 /// Save as .mpp (or a .mpt template, which is the same format). With `base` (the .mpp file the
-/// plan came from and the plan as it was read) the file is written into a copy of that file: in
-/// place when only values changed, otherwise rebuilt from it so what PlanDeck doesn't show
-/// (views, custom fields, settings) carries over. Otherwise it's a new Project 2010 file.
-/// Returns what was done, in words.
+/// plan came from, the plan as it was read and the `fingerprint` of the file then) the file is
+/// written into a copy of that file: in place when only values changed, otherwise rebuilt from
+/// it so what PlanDeck doesn't show (views, custom fields, settings) carries over. Otherwise
+/// it's a new Project 2010 file. Returns what was done, in words.
+///
+/// The changes are worked out against the plan as it was read, so when the file no longer has
+/// the fingerprint it had then (it was changed elsewhere since) nothing is saved: its new
+/// contents would be mixed with this plan. Without a fingerprint (None) this isn't checked,
+/// for a plan that was just read.
 pub fn save_mpp(
     p: &Project,
     path: &Path,
-    base: Option<(&Path, &Project)>,
+    base: Option<(&Path, &Project, Option<u64>)>,
 ) -> Result<String, String> {
     // an original that can't be read is reported: a new file in its place would drop what
     // PlanDeck doesn't show
-    let original = match base.map(|(src, _)| crate::storage::read(src)).transpose() {
+    let original = match base.map(|(src, ..)| crate::storage::read(src)).transpose() {
         Ok(b) => b,
         Err(e) => return Err(format!("Couldn't read the original .mpp file to save into it: {e}")),
     };
+    if let (Some((src, _, Some(was))), Some(now)) = (base, original.as_deref()) {
+        if fingerprint(now) != was {
+            let name = src.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!(
+                "{name} was changed elsewhere since it was opened here, and this plan can't be saved into it without mixing those changes with yours. Open {name} again, or save this plan as a PlanDeck or Project XML (.xml) file."
+            ));
+        }
+    }
+    let base = base.map(|(src, b, _)| (src, b));
     // only files from Project 2010 or later are updated in place; older ones are rebuilt
     let in_place = original.as_deref().is_some_and(crate::mppwrite::is_project_2010_file);
     match base {
@@ -126,7 +153,7 @@ pub fn save_mpp(
 pub fn save_any(
     p: &Project,
     path: &Path,
-    base: Option<(&Path, &Project)>,
+    base: Option<(&Path, &Project, Option<u64>)>,
 ) -> Result<String, String> {
     let ext = path
         .extension()
@@ -147,9 +174,11 @@ pub fn save_xml(p: &Project, path: &Path) -> Result<(), String> {
 }
 
 /// MPX, the exchange format of Project 98 and earlier. It can't hold everything a project has
-/// (deadlines, task calendars, manual scheduling and material or cost resources are left out).
+/// (deadlines, task calendars, manual scheduling and material or cost resources are left out),
+/// and a plan with characters its code pages lack isn't saved (the error says which).
 pub fn save_mpx(p: &Project, path: &Path) -> Result<(), String> {
-    crate::storage::write_replacing(path, &crate::mpx::write_mpx_bytes(p)).map_err(|e| format!("Couldn't save: {e}"))
+    let bytes = crate::mpx::write_mpx_bytes(p)?;
+    crate::storage::write_replacing(path, &bytes).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 pub fn save_csv(p: &Project, path: &Path) -> Result<(), String> {
@@ -263,6 +292,34 @@ mod tests {
     }
 
     #[test]
+    fn mpx_files_with_a_blank_line_or_utf16_open() {
+        let text = crate::mpx::write_mpx(&Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()));
+        let dir = std::env::temp_dir();
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        for (k, bytes) in [format!("\r\n{text}").into_bytes(), format!("\u{feff} {text}").into_bytes(), utf16].into_iter().enumerate() {
+            let path = dir.join(format!("plandeck_mpx_{}_{k}.mpx", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            let p = open_any(&path);
+            std::fs::remove_file(&path).ok();
+            assert_eq!(p.map(|p| p.source), Ok("MPX".to_string()), "file {k}");
+        }
+    }
+
+    #[test]
+    fn an_mpp_changed_since_it_was_read_is_not_saved_into() {
+        let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+        let dir = std::env::temp_dir();
+        let src = dir.join(format!("plandeck_changed_{}.mpp", std::process::id()));
+        let out = dir.join(format!("plandeck_changed_out_{}.mpp", std::process::id()));
+        std::fs::write(&src, b"as it is now").unwrap();
+        let e = save_mpp(&p, &out, Some((&src, &p, Some(fingerprint(b"as it was read")))));
+        std::fs::remove_file(&src).ok();
+        assert!(e.unwrap_err().contains("changed elsewhere"));
+        assert!(!out.exists());
+    }
+
+    #[test]
     fn native_and_xml_roundtrip() {
         let p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
         let dir = std::env::temp_dir();
@@ -293,7 +350,7 @@ mod project_file_tests {
         for (name, bytes) in [
             ("sample.csv", crate::xmlio::write_csv(&p).into_bytes()),
             ("sample.xml", crate::xmlio::write_mspdi(&p).into_bytes()),
-            ("sample.mpx", crate::mpx::write_mpx_bytes(&p)),
+            ("sample.mpx", crate::mpx::write_mpx_bytes(&p).unwrap()),
             ("sample.ics", crate::ical::export_at(&p, stamp).into_bytes()),
         ] {
             let path = dir.join(name);

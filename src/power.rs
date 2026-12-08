@@ -938,12 +938,11 @@ impl PlanApp {
                 });
                 footer(ui, |ui| {
                     let n = st.plan.items.iter().filter(|i| i.take).count();
-                    if btn(
-                        ui,
-                        &format!("Take {n} change{}", if n == 1 { "" } else { "s" }),
-                        Btn::Primary,
-                    )
-                    .clicked()
+                    // nothing ticked: nothing to take
+                    if ui
+                        .add_enabled_ui(n > 0, |ui| btn(ui, &format!("Take {n} change{}", if n == 1 { "" } else { "s" }), Btn::Primary))
+                        .inner
+                        .clicked()
                     {
                         apply = true;
                     }
@@ -963,8 +962,8 @@ impl PlanApp {
         if let Some(v) = all {
             diff::take_all(&mut st.plan, v);
         }
-        if apply {
-            let n = st.plan.items.iter().filter(|i| i.take).count();
+        let n = st.plan.items.iter().filter(|i| i.take).count();
+        if apply && n > 0 {
             let merged = diff::apply_merge(&self.proj, &st.plan);
             self.checkpoint();
             self.proj = merged;
@@ -1178,12 +1177,13 @@ fn fix_card(ui: &mut Ui, k: usize, f: &recovery::Fix, selected: bool, currency: 
 fn before_after(ui: &mut Ui, now: &Project, after: &Project, by: NaiveDateTime) {
     let t = th();
     type Span = (NaiveDateTime, NaiveDateTime);
+    let later: std::collections::HashMap<u32, &crate::model::Task> = after.tasks.iter().map(|b| (b.uid, b)).collect();
     let mut rows: Vec<(String, Span, Span)> = now
         .tasks
         .iter()
         .filter(|x| !x.summary)
         .filter_map(|a| {
-            let b = after.tasks.iter().find(|b| b.uid == a.uid)?;
+            let b = later.get(&a.uid)?;
             (a.start != b.start || a.finish != b.finish).then(|| (a.name.clone(), (a.start, a.finish), (b.start, b.finish)))
         })
         .collect();
