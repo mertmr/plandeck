@@ -13,8 +13,13 @@ use std::collections::BTreeMap;
 /// Working periods of one day as minutes from midnight, `[from, to)`; `to` may be 1440.
 pub type Periods = Vec<(u16, u16)>;
 
-/// How far the date arithmetic looks for working time before giving up (about 30 years).
+/// How far the date arithmetic looks for working time before giving up (about 30 years of days,
+/// a run of days off counting as one).
 const SEARCH_DAYS: i64 = 11_000;
+
+/// The most working minutes `add` and `sub` move by (more than 200 years round the clock), so a
+/// damaged lag such as `i64::MIN` can't overflow when negated.
+const MAX_WORK: i64 = 200 * 366 * 1440;
 
 pub fn standard_day() -> Periods {
     vec![(480, 720), (780, 1020)]
@@ -141,6 +146,32 @@ pub fn parse_periods(s: &str) -> Option<Periods> {
 pub struct Cal {
     week: [Periods; 7],
     ex: BTreeMap<NaiveDate, Periods>,
+    /// Runs of days off from the exceptions, first day to last, so the date arithmetic can step
+    /// over a long one (someone away for years) at once instead of day by day.
+    off: BTreeMap<NaiveDate, NaiveDate>,
+}
+
+/// The runs of consecutive days that `ex` makes days off.
+fn off_runs(ex: &BTreeMap<NaiveDate, Periods>) -> BTreeMap<NaiveDate, NaiveDate> {
+    let mut out = BTreeMap::new();
+    let mut run: Option<(NaiveDate, NaiveDate)> = None;
+    for (&d, p) in ex {
+        if !p.is_empty() {
+            continue;
+        }
+        run = match run {
+            Some((a, b)) if b.succ_opt() == Some(d) => Some((a, d)),
+            Some((a, b)) => {
+                out.insert(a, b);
+                Some((d, d))
+            }
+            None => Some((d, d)),
+        };
+    }
+    if let Some((a, b)) = run {
+        out.insert(a, b);
+    }
+    out
 }
 
 fn split_start(dt: NaiveDateTime) -> (NaiveDate, u16) {
@@ -206,7 +237,8 @@ impl Cal {
                 }
             }
         }
-        Cal { week, ex }
+        let off = off_runs(&ex);
+        Cal { week, ex, off }
     }
 
     /// Working time common to both calendars (a task calendar together with a resource calendar).
@@ -222,7 +254,8 @@ impl Cal {
         if week.iter().all(|p| p.is_empty()) {
             return self.clone();
         }
-        Cal { week, ex }
+        let off = off_runs(&ex);
+        Cal { week, ex, off }
     }
 
     pub fn periods(&self, d: NaiveDate) -> &Periods {
@@ -243,6 +276,20 @@ impl Cal {
         at(d, self.periods(d).last().map(|p| p.1).unwrap_or(1020))
     }
 
+    /// The run of exception days off that `d` is in, as (first day, last day).
+    fn off_run(&self, d: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+        let (&a, &b) = self.off.range(..=d).next_back()?;
+        (b >= d).then_some((a, b))
+    }
+    /// The day after `d`, stepping over a run of days off that `d` is in.
+    fn next_day(&self, d: NaiveDate) -> Option<NaiveDate> {
+        self.off_run(d).map_or(d, |r| r.1).succ_opt()
+    }
+    /// The day before `d`, stepping over a run of days off that `d` is in.
+    fn prev_day(&self, d: NaiveDate) -> Option<NaiveDate> {
+        self.off_run(d).map_or(d, |r| r.0).pred_opt()
+    }
+
     /// The first working moment at or after `dt`.
     pub fn next_start(&self, dt: NaiveDateTime) -> NaiveDateTime {
         let (mut d, mut m) = split_start(dt);
@@ -252,7 +299,8 @@ impl Cal {
                     return at(d, m.max(a));
                 }
             }
-            d += Duration::days(1);
+            let Some(next) = self.next_day(d) else { break };
+            d = next;
             m = 0;
         }
         dt
@@ -267,7 +315,8 @@ impl Cal {
                     return at(d, m.min(b));
                 }
             }
-            d -= Duration::days(1);
+            let Some(prev) = self.prev_day(d) else { break };
+            d = prev;
             m = 1440;
         }
         dt
@@ -282,6 +331,7 @@ impl Cal {
     /// The moment `w` working minutes after `dt` (before it when negative). A result that falls
     /// on the end of a working period stays there rather than moving to the next one.
     pub fn add(&self, dt: NaiveDateTime, w: i64) -> NaiveDateTime {
+        let w = w.clamp(-MAX_WORK, MAX_WORK);
         if w < 0 {
             return self.sub(dt, -w);
         }
@@ -302,15 +352,18 @@ impl Cal {
                 }
                 left -= avail;
             }
-            d += Duration::days(1);
+            let Some(next) = self.next_day(d) else { break };
+            d = next;
             m = 0;
         }
-        dt
+        // no room left to look further: stop where the search got to, so a task still takes time
+        at(d, m)
     }
 
     /// The moment `w` working minutes before `dt`. A result on the start of a working period
     /// stays there.
     pub fn sub(&self, dt: NaiveDateTime, w: i64) -> NaiveDateTime {
+        let w = w.clamp(-MAX_WORK, MAX_WORK);
         if w < 0 {
             return self.add(dt, -w);
         }
@@ -331,10 +384,11 @@ impl Cal {
                 }
                 left -= avail;
             }
-            d -= Duration::days(1);
+            let Some(prev) = self.prev_day(d) else { break };
+            d = prev;
             m = 1440;
         }
-        dt
+        at(d, m)
     }
 
     /// Working minutes from `a` to `b` (negative when `b` is earlier).
@@ -356,7 +410,8 @@ impl Cal {
                     total += (e - s) as i64;
                 }
             }
-            d += Duration::days(1);
+            let Some(next) = self.next_day(d) else { break };
+            d = next;
             guard += 1;
         }
         total
@@ -393,5 +448,33 @@ mod tests {
         c.exceptions.push(CalException { name: "x".into(), from: NaiveDate::MAX, to: NaiveDate::MAX, periods: vec![] });
         let cal = Cal::resolve(&[c], 1);
         assert!(!cal.is_work_day(NaiveDate::MAX));
+    }
+
+    #[test]
+    fn a_damaged_lag_does_not_recurse_forever() {
+        let c = Cal::resolve(&[WorkCalendar::standard(1)], 1);
+        let from = dt(2026, 12, 7, 8, 0);
+        // -i64::MIN can't be represented; the minutes are clamped instead of negated
+        assert!(c.add(from, i64::MIN) < from);
+        assert!(c.sub(from, i64::MIN) > from);
+        assert!(c.add(from, i64::MAX) > from);
+    }
+
+    #[test]
+    fn years_off_are_stepped_over() {
+        // someone who leaves at the end of 2026 and has no working time for decades
+        let mut w = WorkCalendar::standard(1);
+        let from = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let to = NaiveDate::from_ymd_opt(2090, 12, 31).unwrap();
+        w.exceptions.push(CalException { name: "Left".into(), from, to, periods: vec![] });
+        let c = Cal::resolve(&[w], 1);
+        let s = c.next_start(dt(2027, 3, 1, 8, 0));
+        assert!(s.date() > from && c.is_work_day(s.date()), "{s}");
+        // a day of work takes a working day, not no time at all
+        let f = c.add(dt(2026, 12, 31, 8, 0), 960);
+        assert!(f.date() > from);
+        assert_eq!(c.work_between(dt(2026, 12, 31, 8, 0), f), 960);
+        assert_eq!(c.sub(f, 960), dt(2026, 12, 31, 8, 0));
+        assert_eq!(c.prev_end(s), dt(2026, 12, 31, 17, 0));
     }
 }

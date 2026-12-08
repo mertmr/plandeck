@@ -78,7 +78,7 @@ pub(crate) fn inputs_key(p: &Project) -> u64 {
         (r.uid, &r.name, r.kind, r.max_units.to_bits(), r.calendar).hash(&mut h);
     }
     for t in &p.tasks {
-        (t.summary, t.start, t.finish, t.calendar, &t.name).hash(&mut h);
+        (t.summary, t.start, t.finish, t.calendar, t.ignore_resource_calendar, &t.name).hash(&mut h);
         for a in &t.assignments {
             (a.res, a.work).hash(&mut h);
         }
@@ -127,9 +127,10 @@ pub fn compute(p: &Project) -> Workload {
     let mut hours: HashMap<u32, Vec<f64>> = work_res.iter().map(|r| (r.uid, vec![0.0; count])).collect();
     let mut names: HashMap<u32, Vec<Vec<String>>> = work_res.iter().map(|r| (r.uid, vec![Vec::new(); count])).collect();
 
-    // Work happens on the days that are working days for both the task and the person. Most
-    // tasks share a few calendars, so each pair is worked out once.
-    let mut cals: HashMap<(Option<u32>, u32), Cal> = HashMap::new();
+    // Work happens on the days that are working days for both the task and the person (only the
+    // task's when it ignores resource calendars), the calendars the scheduler uses. Most tasks
+    // share a few calendars, so each pair is worked out once.
+    let mut cals: HashMap<(Option<u32>, Option<u32>), Cal> = HashMap::new();
     let res_by_uid: HashMap<u32, &Resource> = p.resources.iter().rev().map(|r| (r.uid, r)).collect();
     let mut days: Vec<NaiveDate> = Vec::new();
     for t in p.tasks.iter().filter(|t| !t.summary && !t.assignments.is_empty()) {
@@ -142,11 +143,24 @@ pub fn compute(p: &Project) -> Workload {
             if res.kind != ResKind::Work {
                 continue;
             }
-            let res_cal = res.calendar.unwrap_or(p.calendar_uid);
-            let cal = cals.entry((task_cal, res_cal)).or_insert_with(|| p.task_calendar(t).intersect(&p.cal(res_cal)));
+            let res_cal = match task_cal {
+                Some(_) if t.ignore_resource_calendar => None,
+                _ => Some(res.calendar.filter(|u| p.calendar_by_uid(*u).is_some()).unwrap_or(p.calendar_uid)),
+            };
+            let cal = cals.entry((task_cal, res_cal)).or_insert_with(|| match (task_cal, res_cal) {
+                (Some(tc), Some(rc)) => p.cal(tc).intersect(&p.cal(rc)),
+                (Some(tc), None) => p.cal(tc),
+                (None, Some(rc)) => p.cal(rc),
+                (None, None) => p.calendar(),
+            });
             days.clear();
             let mut d = t.start.date();
-            let end = t.finish.date();
+            // a task that finishes at midnight is done by the end of the day before
+            let end = if t.finish > t.start && t.finish.time() == chrono::NaiveTime::MIN {
+                t.finish.date() - Duration::days(1)
+            } else {
+                t.finish.date()
+            };
             while d <= end {
                 if cal.is_work_day(d) {
                     days.push(d);
@@ -539,5 +553,53 @@ mod tests {
         assert!(load.overbooked(0));
         assert!((load.hours[0] - 80.0).abs() < 1e-9);
         assert_eq!(wl.overbooked_weeks(), 1);
+    }
+
+    #[test]
+    fn a_task_ignoring_resource_calendars_uses_its_own() {
+        // Wednesday 7 January 2026
+        let start = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+        let mut p = Project::new_blank(start);
+        let alex = add_person(&mut p, "Alex");
+        // Alex is off the next Monday and Tuesday, but the task works to its own calendar
+        let c = p.ensure_resource_calendar(alex).unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 1, 12).unwrap();
+        let off = CalException { name: "Off".into(), from: monday, to: monday + Duration::days(1), periods: vec![] };
+        p.calendars.iter_mut().find(|x| x.uid == c).unwrap().exceptions.push(off);
+        let tc = p.alloc_cal_uid();
+        p.calendars.push(WorkCalendar::derived(tc, "Task", p.calendar_uid));
+        let i = add_task(&mut p, "Build", 5.0, alex, 1.0);
+        p.tasks[i].calendar = Some(tc);
+        p.tasks[i].ignore_resource_calendar = true;
+        p.schedule();
+        assert_eq!(p.tasks[i].finish.date(), monday + Duration::days(1));
+
+        let wl = compute(&p);
+        let load = wl.people.iter().find(|x| x.uid == alex).unwrap();
+        assert!((load.hours[0] - 24.0).abs() < 1e-9 && (load.hours[1] - 16.0).abs() < 1e-9, "got {:?}", load.hours);
+    }
+
+    #[test]
+    fn a_task_finishing_at_midnight_has_no_work_the_next_day() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let mut p = Project::new_blank(start);
+        let alex = add_person(&mut p, "Alex");
+        let tc = p.alloc_cal_uid();
+        let mut day = WorkCalendar::derived(tc, "24 Hours", p.calendar_uid);
+        day.week = std::array::from_fn(|_| Some(vec![(0, 1440)]));
+        p.calendars.push(day);
+        p.resources[0].calendar = Some(tc);
+        // three days round the clock from Thursday, finishing at midnight as Sunday begins
+        let i = add_task(&mut p, "Watch", 3.0 * 1440.0 / DAY_MIN as f64, alex, 1.0);
+        p.tasks[i].calendar = Some(tc);
+        p.tasks[i].mode = TaskMode::Manual;
+        p.tasks[i].manual_start = NaiveDate::from_ymd_opt(2026, 1, 8).unwrap().and_hms_opt(0, 0, 0);
+        p.schedule();
+        assert_eq!(p.tasks[i].finish, NaiveDate::from_ymd_opt(2026, 1, 11).unwrap().and_hms_opt(0, 0, 0).unwrap());
+
+        let wl = compute(&p);
+        let load = wl.people.iter().find(|x| x.uid == alex).unwrap();
+        assert_eq!(wl.weeks.len(), 2);
+        assert!((load.hours[0] - 72.0).abs() < 1e-6 && load.hours[1] == 0.0, "got {:?}", load.hours);
     }
 }
