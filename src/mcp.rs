@@ -23,6 +23,9 @@ struct Open {
     /// When the file was last modified as it was read or saved here, to notice edits made
     /// elsewhere (in PlanDeck or Project) since.
     stamp: Option<std::time::SystemTime>,
+    /// The file's `files::fingerprint` as it was read or saved here; it catches an edit made
+    /// elsewhere within the same second, which `stamp` can miss.
+    print: Option<u64>,
 }
 
 fn modified(path: &Path) -> Option<std::time::SystemTime> {
@@ -173,6 +176,7 @@ impl Server {
         let stale = self.plans.get(&key).is_some_and(|o| !o.changed && o.stamp != modified(&path));
         if stale || !self.plans.contains_key(&key) {
             let stamp = modified(&path);
+            let print = crate::files::file_fingerprint(&path);
             let p = cli::open(&path)?;
             self.plans.insert(
                 key.clone(),
@@ -181,6 +185,7 @@ impl Server {
                     plan: p,
                     changed: false,
                     stamp,
+                    print,
                 },
             );
         }
@@ -289,17 +294,19 @@ impl Server {
                 // A .mpp is saved by putting the changes into the file on disk; once that file
                 // was changed elsewhere, the changes made here would be mixed into the new one.
                 let mpp = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"));
-                if o.stamp != modified(&key) && (in_place || (mpp(&to) && mpp(&key))) {
+                let changed_elsewhere = o.stamp != modified(&key) || o.print != crate::files::file_fingerprint(&key);
+                if changed_elsewhere && (in_place || (mpp(&to) && mpp(&key))) {
                     return Err(format!(
                         "{} was changed elsewhere since it was opened here, and saving would overwrite or mix in those changes. To keep these changes, save a copy with `to` as a .xml or .plandeck file.",
                         key.file_name().unwrap_or_default().to_string_lossy()
                     ));
                 }
-                let msg = cli::save(&o.plan, &to, Some((Path::new(&raw), &o.read)))?;
+                let msg = cli::save_checked(&o.plan, &to, Some((Path::new(&raw), &o.read)), o.print)?;
                 if in_place {
                     o.read = o.plan.clone();
                     o.changed = false;
                     o.stamp = modified(&key);
+                    o.print = crate::files::file_fingerprint(&key);
                 }
                 Ok(json!({"saved": to.to_string_lossy(), "message": msg}))
             }
@@ -541,6 +548,34 @@ mod tests {
         let r = tool("save_plan", json!({"path": path}));
         assert_eq!(r["isError"], true, "{r}");
         assert!(r["content"][0]["text"].as_str().unwrap().contains(".plandeck"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_elsewhere_that_keeps_the_time_still_blocks_the_save() {
+        let _lock = crate::history::TEST_DATA_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("plandeck-mcp-print-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("PLANDECK_DATA_DIR", &dir);
+        let file = dir.join("plan.xml");
+        let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        crate::files::save_xml(&p, &file).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let mut s = Server::default();
+        let r = call(&mut s, 1, "tools/call", json!({"name": "update_task", "arguments": {"path": path, "task": "3", "fields": {"percent": "40"}}}));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        // saved elsewhere within the same moment: the modified time doesn't change
+        let when = modified(&file).unwrap();
+        p.name = "Changed elsewhere".into();
+        crate::files::save_xml(&p, &file).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        let r = call(&mut s, 2, "tools/call", json!({"name": "save_plan", "arguments": {"path": path}}));
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(crate::files::open_any(&file).unwrap().name == "Changed elsewhere");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

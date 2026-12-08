@@ -757,7 +757,7 @@ impl PlanApp {
             }
             if t.deadline_missed() {
                 out.push(Issue::Deadline(i));
-            } else if t.percent < 100 && t.finish.date() < self.today {
+            } else if t.percent < 100 && crate::report::finish_day(t.start, t.finish) < self.today {
                 out.push(Issue::Overdue(i));
             }
         }
@@ -829,7 +829,7 @@ impl PlanApp {
         let p = &self.proj;
         let name = |i: usize| p.tasks.get(i).map(|t| t.name.clone()).unwrap_or_default();
         match is {
-            Issue::Overdue(i) => format!("\"{}\" should have finished {}.", name(*i), relative_days(p.tasks[*i].finish.date(), self.today)),
+            Issue::Overdue(i) => format!("\"{}\" should have finished {}.", name(*i), relative_days(crate::report::finish_day(p.tasks[*i].start, p.tasks[*i].finish), self.today)),
             Issue::Deadline(i) => format!("\"{}\" ends after its deadline ({}).", name(*i), p.tasks[*i].deadline.map(|d| friendly_date(d.date(), self.today)).unwrap_or_default()),
             Issue::Overbooked { who, a, b } => format!("{who} has two things at the same time: \"{}\" and \"{}\".", name(*a), name(*b)),
             Issue::Loop => "Some tasks wait for each other in a circle, so their dates can't be right. Remove one of the links.".into(),

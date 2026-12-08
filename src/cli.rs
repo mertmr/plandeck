@@ -143,6 +143,12 @@ pub fn open(path: &Path) -> Result<Project, String> {
 /// new file is written from it so nothing PlanDeck doesn't show is lost; saving over the
 /// original keeps a backup the first time. The save is recorded in the time machine.
 pub fn save(p: &Project, out: &Path, from: Option<(&Path, &Project)>) -> Result<String, String> {
+    save_checked(p, out, from, None)
+}
+
+/// `save`, where `print` is the `files::fingerprint` of the .mpp file in `from` as it was read:
+/// a file changed elsewhere since then isn't saved into.
+pub fn save_checked(p: &Project, out: &Path, from: Option<(&Path, &Project)>, print: Option<u64>) -> Result<String, String> {
     let ext = out
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -164,14 +170,13 @@ pub fn save(p: &Project, out: &Path, from: Option<(&Path, &Project)>) -> Result<
             );
         }
     }
-    // `from` has no fingerprint of the file as it was read, so changes made to the file since
-    // aren't checked here
+    // without `print` (a file read and saved straight away) changes made since aren't checked
     let mpp_base = from
         .filter(|(src, _)| {
             src.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("mpp") || e.eq_ignore_ascii_case("mpt"))
         })
-        .map(|(src, b)| (src, b, None));
+        .map(|(src, b)| (src, b, print));
     let what = crate::files::save_any(p, out, mpp_base)?;
     let _ = crate::history::record(out, p);
     Ok(format!("Saved {} ({what}{note})", out.display()))

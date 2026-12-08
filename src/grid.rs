@@ -1581,7 +1581,7 @@ impl PlanApp {
                             pos.x >= x0 - 4.0 && pos.x <= x0 + 18.0
                         } => {
                             let _ = cw;
-                            self.proj.tasks[i].collapsed = !self.proj.tasks[i].collapsed;
+                            self.toggle_collapsed(i);
                         }
                         Some((GCol::Name, cx, cw)) if resp.clicked() && single_sel && pos.x >= cx + cw - 56.0 => {
                             if pos.x >= cx + cw - 30.0 {
