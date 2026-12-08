@@ -19,7 +19,7 @@ It also runs in the browser: [mertmr.github.io/plandeck](https://mertmr.github.i
   fields, settings): the original file is updated, or rebuilt from it when the plan's structure changed. Each
   saved `.mpp` file is read back and compared with the plan, and a save that would lose something is refused
 - Reads and writes the project calendar's holidays, currency, status date, hours per day, custom fields
-  (Text, Number) and notes, so dates match Microsoft Project's
+  (Text, Number, Cost, Date, Start, Finish, Duration and Flag) and notes, so dates match Microsoft Project's
 - Open a file by dropping it on the window; recent files are in the main menu
 
 ### Easy to pick up

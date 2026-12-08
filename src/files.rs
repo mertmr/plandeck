@@ -66,11 +66,17 @@ pub fn save_mpp(
     path: &Path,
     base: Option<(&Path, &Project)>,
 ) -> Result<String, String> {
+    // an original that can't be read is reported: a new file in its place would drop what
+    // PlanDeck doesn't show
+    let original = match base.map(|(src, _)| crate::storage::read(src)).transpose() {
+        Ok(b) => b,
+        Err(e) => return Err(format!("Couldn't read the original .mpp file to save into it: {e}")),
+    };
+    // only files from Project 2010 or later are updated in place; older ones are rebuilt
+    let in_place = original.as_deref().is_some_and(crate::mppwrite::is_project_2010_file);
     match base {
-        Some((src, base)) if crate::mppwrite::unsupported_changes(base, p).is_empty() => {
-            crate::storage::read(src)
-                .map_err(|e| format!("Couldn't copy the original .mpp file: {e}"))
-                .and_then(|original| crate::mppwrite::write_mpp_bytes(original, base, p))
+        Some((_, base)) if in_place && crate::mppwrite::unsupported_changes(base, p).is_empty() => {
+            crate::mppwrite::write_mpp_bytes(original.unwrap_or_default(), base, p)
                 .and_then(|(b, t, r)| {
                     crate::storage::write_replacing(path, &b)
                         .map(|_| (t, r))
@@ -89,12 +95,6 @@ pub fn save_mpp(
         }
         _ => {
             use crate::mppbuild::{build_mpp, BuildError, Template};
-            // an original that can't be read is reported: a new file in its place would drop
-            // what PlanDeck doesn't show
-            let original = match base.map(|(src, _)| crate::storage::read(src)).transpose() {
-                Ok(b) => b,
-                Err(e) => return Err(format!("Couldn't read the original .mpp file to save into it: {e}")),
-            };
             let from_original = base.zip(original.as_deref()).map(|((_, base), b)| build_mpp(Template::Original(b, base), p));
             let (bytes, note) = match from_original {
                 Some(Ok(b)) => (Ok(b), "rebuilt from the original file"),

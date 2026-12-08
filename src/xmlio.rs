@@ -312,7 +312,7 @@ fn parse_dt(s: &str) -> Option<NaiveDateTime> {
 }
 
 /// "PT8H0M0S" -> minutes
-fn parse_iso_dur(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso_dur(s: &str) -> Option<i64> {
     let s = s.trim();
     let s = s.strip_prefix('-').unwrap_or(s);
     let rest = s.strip_prefix('P')?;
@@ -352,6 +352,40 @@ fn parse_iso_dur(s: &str) -> Option<i64> {
         }
     }
     Some(total.round() as i64)
+}
+
+/// A custom field's value as Project XML keeps it, read into the form its column shows: costs
+/// are kept in cents, dates and durations in XML's own forms, and flags as 1 or 0.
+fn custom_from_xml(kind: CustomKind, v: &str, mpd: i64) -> String {
+    let v = v.trim();
+    let num = v.parse::<f64>().ok().filter(|n| n.is_finite());
+    match kind {
+        CustomKind::Text => v.to_string(),
+        CustomKind::Number => num.map(fmt_custom_number).unwrap_or_else(|| v.to_string()),
+        CustomKind::Cost => num.map(|n| fmt_custom_number(n / 100.0)).unwrap_or_else(|| v.to_string()),
+        CustomKind::Date => parse_dt(v).map(fmt_custom_date).unwrap_or_else(|| v.to_string()),
+        CustomKind::Duration => parse_iso_dur(v).map(|m| fmt_custom_duration(m, mpd)).unwrap_or_else(|| v.to_string()),
+        CustomKind::Flag => if flag_is_set(v) { FLAG_YES.to_string() } else { String::new() },
+    }
+}
+
+/// A custom column's value as Project XML keeps it, with the duration format for a duration;
+/// None when there is nothing to write (an empty value, a flag that isn't set, or a value the
+/// field can't hold).
+fn custom_to_xml(p: &Project, kind: CustomKind, v: &str) -> Option<(String, Option<u16>)> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let num = || v.replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite());
+    match kind {
+        CustomKind::Text => Some((v.to_string(), None)),
+        CustomKind::Number => num().map(|n| (fmt_num(n), None)),
+        CustomKind::Cost => num().map(|n| (fmt_num((n * 100.0).round()), None)),
+        CustomKind::Date => parse_datetime(v).map(|(d, t)| (xdt(d.and_time(t.unwrap_or_default())), None)),
+        CustomKind::Duration => p.parse_dur(v).map(|m| (iso_dur(m), Some(duration_unit(m, p.minutes_per_day)))),
+        CustomKind::Flag => flag_is_set(v).then(|| ("1".to_string(), None)),
+    }
 }
 
 fn iso_dur(min: i64) -> String {
@@ -449,7 +483,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
             if name.is_empty() {
                 continue;
             }
-            let numeric = ["Number", "Cost"].iter().any(|k| field.starts_with(k));
+            let numeric = matches!(CustomKind::of_field(&field), Some(CustomKind::Number | CustomKind::Cost));
             ext_ids.push(id);
             proj.custom_fields.push(CustomField { name, field, field_id: id, numeric });
         }
@@ -528,11 +562,7 @@ pub fn read_mspdi(src: &str, fallback_name: &str) -> Result<Project, String> {
             for a in t.all("ExtendedAttribute") {
                 let id = a.int("FieldID").unwrap_or(0).max(0) as u32;
                 if let Some(k) = ext_ids.iter().position(|&x| x == id) {
-                    let v = a.txt("Value");
-                    task.custom[k] = match (proj.custom_fields[k].numeric, v.parse::<f64>()) {
-                        (true, Ok(n)) => fmt_custom_number(n),
-                        _ => v,
-                    };
+                    task.custom[k] = custom_from_xml(proj.custom_fields[k].kind(), &a.txt("Value"), proj.minutes_per_day);
                 }
             }
         }
@@ -785,9 +815,12 @@ pub fn write_mspdi(p: &Project) -> String {
             );
         }
         for (k, f) in &ext {
-            let v = p.custom_value(i, *k);
-            if !v.is_empty() {
-                let _ = write!(s, "<ExtendedAttribute><FieldID>{}</FieldID><Value>{}</Value></ExtendedAttribute>", f.field_id, escape(v));
+            if let Some((v, format)) = custom_to_xml(p, f.kind(), p.custom_value(i, *k)) {
+                let _ = write!(s, "<ExtendedAttribute><FieldID>{}</FieldID><Value>{}</Value>", f.field_id, escape(&v));
+                if let Some(df) = format {
+                    let _ = write!(s, "<DurationFormat>{df}</DurationFormat>");
+                }
+                let _ = write!(s, "</ExtendedAttribute>");
             }
         }
         if let Some((bs, bf)) = t.baseline {
