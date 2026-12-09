@@ -16,7 +16,7 @@ use crate::report::Report;
 use chrono::{NaiveDate, NaiveDateTime};
 use egui::*;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------------------
@@ -28,6 +28,8 @@ pub struct Job {
     pub done: Arc<AtomicUsize>,
     pub runs: usize,
     pub result: Arc<Mutex<Option<Forecast>>>,
+    /// Set when the run stopped because of a bug, so the window doesn't wait for ever.
+    pub failed: Arc<AtomicBool>,
 }
 
 pub struct ForecastState {
@@ -43,6 +45,7 @@ pub struct RescueJob {
     /// Share done, in thousandths.
     pub done: Arc<AtomicUsize>,
     pub result: Arc<Mutex<Option<Rescue>>>,
+    pub failed: Arc<AtomicBool>,
 }
 
 pub struct RescueState {
@@ -95,6 +98,8 @@ pub struct ReportState {
     /// The version a week ago (when there is one) and how to call it.
     pub week: Option<(Project, String)>,
     pub forecast: Option<Forecast>,
+    /// The forecast being worked out; the report is shown without it meanwhile.
+    pub pending: Option<Job>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -111,19 +116,37 @@ fn start_forecast(p: &Project, spread: Spread, ctx: &Context) -> Job {
         let f = forecast::run(&plan, runs, spread, |share| {
             d2.store((share * runs as f64) as usize, Ordering::Relaxed);
             ctx2.request_repaint();
-            true
+            // stop once no window waits for it (closed, or started again): on a large plan
+            // it would go on for minutes
+            Arc::strong_count(&r2) > 1
         });
         if let Ok(mut slot) = r2.lock() {
             *slot = Some(f);
         }
         ctx2.request_repaint();
     };
-    // the browser build has no threads; there the forecast runs before the window opens
+    let failed = Arc::new(AtomicBool::new(false));
+    run_job(failed.clone(), ctx.clone(), work);
+    Job { done, runs, result, failed }
+}
+
+/// What a window says when the work behind it stopped because of a bug.
+const JOB_BUG: &str = "This stopped because of a bug in PlanDeck. Your plan wasn't changed. Try again, or close this window.";
+
+/// Runs `work` in the background. A bug in it sets `failed` rather than leaving the
+/// window waiting for ever. The browser build has no threads; there it runs before the
+/// window opens.
+fn run_job(failed: Arc<AtomicBool>, ctx: Context, work: impl FnOnce() + Send + 'static) {
+    let go = move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+            failed.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        }
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(work);
+    std::thread::spawn(go);
     #[cfg(target_arch = "wasm32")]
-    work();
-    Job { done, runs, result }
+    go();
 }
 
 fn start_rescue(p: &Project, goal: Goal, today: NaiveDate, ctx: &Context) -> RescueJob {
@@ -145,11 +168,9 @@ fn start_rescue(p: &Project, goal: Goal, today: NaiveDate, ctx: &Context) -> Res
         }
         ctx2.request_repaint();
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(work);
-    #[cfg(target_arch = "wasm32")]
-    work();
-    RescueJob { done, result }
+    let failed = Arc::new(AtomicBool::new(false));
+    run_job(failed.clone(), ctx.clone(), work);
+    RescueJob { done, result, failed }
 }
 
 impl PlanApp {
@@ -324,13 +345,14 @@ impl PlanApp {
         } else {
             Since::Nothing
         };
-        let forecast = Some(forecast::run(&self.proj, forecast::RUNS, Spread::Some, |_| true));
+        // the forecast is started by the window, in the background: on a large plan it takes seconds
         let mut st = ReportState {
             since,
             with_forecast: true,
             report: Report::build(&self.proj, None, self.today, None),
             week,
-            forecast,
+            forecast: None,
+            pending: None,
         };
         self.rebuild_report(&mut st);
         self.dialog = Some(Dialog::Report(st));
@@ -407,6 +429,8 @@ impl PlanApp {
                     st.target = fmt_date_short(f.percentile(80.0).date());
                 }
                 st.result = Some(f);
+                st.job = None;
+            } else if job.failed.load(Ordering::Relaxed) {
                 st.job = None;
             }
         }
@@ -487,7 +511,7 @@ impl PlanApp {
                                 hint(ui, &format!("Type the days into the \"{}\" and \"{}\" columns of the Grid.", forecast::BEST_NAME, forecast::WORST_NAME));
                             }
                         }
-                        _ => {}
+                        (None, None) => crate::dialogs::error_banner(ui, JOB_BUG),
                     }
                 });
             });
@@ -524,6 +548,9 @@ impl PlanApp {
                 st.result = Some(r);
                 st.job = None;
                 st.sel = 0;
+            } else if job.failed.load(Ordering::Relaxed) {
+                st.job = None;
+                st.error = JOB_BUG.into();
             }
         }
         let t = th();
@@ -576,6 +603,10 @@ impl PlanApp {
                         (Some(r), None) => {
                             if let Some(n) = recovery::overdue_note(r.overdue) {
                                 crate::dialogs::error_banner(ui, &n);
+                                ui.add_space(4.0);
+                            }
+                            if let Some(n) = recovery::cut_short_note(r).filter(|_| !r.on_track()) {
+                                hint(ui, &n);
                                 ui.add_space(4.0);
                             }
                             let odds = r.odds.map(|c| format!(" · {}", forecast::odds_words(c))).unwrap_or_default();
@@ -981,6 +1012,22 @@ impl PlanApp {
     fn report_dialog(&mut self, ctx: &Context, st: &mut ReportState) -> bool {
         let t = th();
         let mut rebuild = false;
+        if st.with_forecast && st.forecast.is_none() && st.pending.is_none() {
+            st.pending = Some(start_forecast(&self.proj, Spread::Some, ctx));
+        }
+        if let Some(job) = &st.pending {
+            if let Some(f) = job.result.lock().ok().and_then(|mut s| s.take()) {
+                st.forecast = Some(f);
+                st.pending = None;
+                rebuild = true;
+            } else if job.failed.load(Ordering::Relaxed) {
+                // go on without it; the report says nothing about odds
+                st.pending = None;
+                st.with_forecast = false;
+                rebuild = true;
+                self.status = "The forecast stopped because of a bug in PlanDeck, so the report leaves it out.".into();
+            }
+        }
         let mut save_pdf = false;
         let mut save_txt = false;
         let mut copy = false;
@@ -1011,7 +1058,14 @@ impl PlanApp {
                     crate::report::Health::AtRisk => (t.warn_soft, t.warn),
                     crate::report::Health::Behind => (t.danger_soft, t.danger),
                 };
-                ui.label(RichText::new(format!("  {}  ", st.report.health.label())).font(sb(13.0)).color(ink).background_color(fill));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("  {}  ", st.report.health.label())).font(sb(13.0)).color(ink).background_color(fill));
+                    if let Some(job) = &st.pending {
+                        let share = job.done.load(Ordering::Relaxed) as f32 / job.runs.max(1) as f32;
+                        ui.add_space(8.0);
+                        ui.add(ProgressBar::new(share).desired_width(220.0).text("Working out the forecast…"));
+                    }
+                });
                 Frame::NONE.fill(t.sunken).stroke(Stroke::new(1.0, t.line)).corner_radius(10.0).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 380.0).clamp(180.0, 480.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -1505,5 +1559,68 @@ fn finish_chart(ui: &mut Ui, versions: &[Version], sel: Option<usize>, pick: &mu
                 *pick = Some(*k);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &Context, app: &mut PlanApp, t: f64) {
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).textures_delta.clear();
+    }
+
+    #[test]
+    fn the_report_opens_at_once_and_adds_the_forecast_when_ready() {
+        let ctx = Context::default();
+        let mut app = crate::chart::test_app_in(&ctx, crate::perf::big_plan(2));
+        app.open_report();
+        match &app.dialog {
+            Some(Dialog::Report(st)) => assert!(st.forecast.is_none() && st.report.forecast.is_none()),
+            _ => panic!("no report"),
+        }
+        let start = std::time::Instant::now();
+        let mut t = 1.0;
+        loop {
+            frame(&ctx, &mut app, t);
+            t += 0.1;
+            match &app.dialog {
+                Some(Dialog::Report(st)) if st.forecast.is_some() => {
+                    assert!(st.pending.is_none() && st.report.forecast.is_some());
+                    break;
+                }
+                Some(Dialog::Report(_)) => {}
+                _ => panic!("the report closed"),
+            }
+            assert!(start.elapsed().as_secs() < 60, "the forecast never came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_bug_in_background_work_is_reported_not_waited_on() {
+        let failed = Arc::new(AtomicBool::new(false));
+        run_job(failed.clone(), Context::default(), || panic!("on purpose"));
+        let start = std::time::Instant::now();
+        while !failed.load(Ordering::Relaxed) {
+            assert!(start.elapsed().as_secs() < 10, "the bug went unnoticed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // a forecast nobody waits for any more stops
+        let ctx = Context::default();
+        let job = start_forecast(&crate::perf::big_plan(40), Spread::Some, &ctx);
+        let result = Arc::downgrade(&job.result);
+        drop(job);
+        let start = std::time::Instant::now();
+        while result.strong_count() > 0 {
+            assert!(start.elapsed().as_secs() < 10, "the forecast went on");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let fine = Arc::new(AtomicBool::new(false));
+        run_job(fine.clone(), Context::default(), || {});
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!fine.load(Ordering::Relaxed));
     }
 }

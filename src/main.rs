@@ -15,6 +15,8 @@ mod diff;
 mod easy;
 mod files;
 mod forecast;
+#[cfg(test)]
+mod fuzz;
 mod gantt;
 mod history;
 mod ical;
@@ -371,6 +373,17 @@ fn attach_console() {}
 fn main() {
     use wasm_bindgen::JsCast;
     eframe::WebLogger::init(log::LevelFilter::Warn).ok();
+    // The browser build can't carry on after a bug (it's built with panic = "abort"): say so on
+    // the page instead of leaving it frozen. eframe's own hook (logging it) runs first.
+    std::panic::set_hook(Box::new(|info| {
+        let Some(note) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("loading")) else { return };
+        let why = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied()).unwrap_or("");
+        let why: String = why.chars().map(|c| if matches!(c, '<' | '>' | '&' | '"') { ' ' } else { c }).take(300).collect();
+        note.set_inner_html(&format!(
+            "<p><b>PlanDeck stopped because of a bug.</b></p><p>Reload the page to go on. An unsaved plan is offered again from the copy kept every few seconds.</p><p><code>{why}</code></p>"
+        ));
+        let _ = note.remove_attribute("hidden");
+    }));
     wasm_bindgen_futures::spawn_local(async {
         let document = web_sys::window().and_then(|w| w.document()).expect("no page");
         let canvas = document.get_element_by_id("plandeck").expect("no canvas").unchecked_into::<web_sys::HtmlCanvasElement>();
@@ -380,7 +393,8 @@ fn main() {
             .await;
         if let Some(loading) = document.get_element_by_id("loading") {
             match started {
-                Ok(()) => loading.remove(),
+                // kept, hidden, to say so if a bug stops the page
+                Ok(()) => drop(loading.set_attribute("hidden", "")),
                 Err(e) => loading.set_inner_html(&format!("<p>PlanDeck couldn't start in this browser.</p><p><code>{e:?}</code></p>")),
             }
         }

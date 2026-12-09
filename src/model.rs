@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Default working minutes in one day (Microsoft Project's "Hours per day" of 8).
 pub const DAY_MIN: i64 = 480;
 pub const WEEK_MIN: i64 = DAY_MIN * 5;
+/// The largest UID a plan keeps when opened (Microsoft Project's own limit). Above it,
+/// counting up for new tasks could run past the largest number a UID can hold.
+pub const UID_LIMIT: u32 = i32::MAX as u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Hash)]
 pub enum LinkType {
@@ -931,14 +934,27 @@ impl Project {
         if !self.calendars.iter().any(|c| c.uid == self.calendar_uid) {
             self.calendar_uid = self.calendars.iter().find(|c| c.is_base()).unwrap_or(&self.calendars[0]).uid;
         }
-        if self.minutes_per_day <= 0 {
+        // the same limits as reading Project XML (a damaged file can hold anything)
+        if !(60..=1440).contains(&self.minutes_per_day) {
             self.minutes_per_day = DAY_MIN;
         }
-        if self.minutes_per_week <= 0 {
+        if !(60..=10080).contains(&self.minutes_per_week) {
             self.minutes_per_week = self.minutes_per_day * 5;
         }
-        if self.days_per_month <= 0 {
+        if !(1..=31).contains(&self.days_per_month) {
             self.days_per_month = 20;
+        }
+        self.renumber_huge_uids();
+        // lengths within what Project XML reading allows, so sums of them can't overflow
+        let span = crate::xmlio::MAX_SPAN;
+        for t in self.tasks.iter_mut() {
+            t.duration = t.duration.clamp(-span, span);
+            for l in t.preds.iter_mut() {
+                l.lag = l.lag.clamp(-span, span);
+            }
+            for a in t.assignments.iter_mut() {
+                a.work = a.work.clamp(-span, span);
+            }
         }
         self.drop_dates_out_of_range();
         // custom dates, durations and flags kept as Project XML writes them ("PT8H0M0S",
@@ -1036,6 +1052,43 @@ impl Project {
     }
 
     // ---- uids and outline ----
+
+    /// Gives tasks and resources with a UID above [`UID_LIMIT`] new ones (and fixes the
+    /// links and assignments to them), so counting up from the largest can't run out.
+    fn renumber_huge_uids(&mut self) {
+        if self.tasks.iter().any(|t| t.uid > UID_LIMIT) {
+            let mut next = self.tasks.iter().map(|t| t.uid).filter(|u| *u <= UID_LIMIT).max().unwrap_or(0);
+            let mut map: HashMap<u32, u32> = HashMap::new();
+            for t in self.tasks.iter_mut().filter(|t| t.uid > UID_LIMIT) {
+                next += 1;
+                map.insert(t.uid, next);
+                t.uid = next;
+            }
+            for l in self.tasks.iter_mut().flat_map(|t| t.preds.iter_mut()) {
+                if let Some(&n) = map.get(&l.pred) {
+                    l.pred = n;
+                }
+            }
+        }
+        if self.resources.iter().any(|r| r.uid > UID_LIMIT) {
+            let mut next = self.resources.iter().map(|r| r.uid).filter(|u| *u <= UID_LIMIT).max().unwrap_or(0);
+            let mut map: HashMap<u32, u32> = HashMap::new();
+            for r in self.resources.iter_mut().filter(|r| r.uid > UID_LIMIT) {
+                next += 1;
+                map.insert(r.uid, next);
+                r.uid = next;
+            }
+            for a in self.tasks.iter_mut().flat_map(|t| t.assignments.iter_mut()) {
+                if let Some(&n) = map.get(&a.res) {
+                    a.res = n;
+                }
+            }
+        }
+        let next_task = self.tasks.iter().map(|t| t.uid + 1).max().unwrap_or(1);
+        self.next_uid = self.next_uid.clamp(next_task, UID_LIMIT + 1);
+        let next_res = self.resources.iter().map(|r| r.uid + 1).max().unwrap_or(1);
+        self.next_res_uid = self.next_res_uid.clamp(next_res, UID_LIMIT + 1);
+    }
 
     pub fn alloc_uid(&mut self) -> u32 {
         let max = self.tasks.iter().map(|t| t.uid).max().unwrap_or(0);
@@ -1751,6 +1804,22 @@ impl Project {
 
     /// Parse predecessor text for task `ti`. Returns error message on failure.
     pub fn parse_preds(&self, ti: usize, text: &str) -> Result<Vec<Link>, String> {
+        let out = self.parse_links(ti, text)?;
+        // cycle check on a copy
+        let mut copy = self.clone();
+        copy.tasks[ti].preds.clear();
+        for l in &out {
+            if copy.creates_cycle(l.pred, copy.tasks[ti].uid) {
+                return Err("That link would create a loop (circular relationship) or link a task to its own summary".into());
+            }
+            copy.tasks[ti].preds.push(l.clone());
+        }
+        Ok(out)
+    }
+
+    /// [`Self::parse_preds`] without the check for loops, which looks at the whole plan: a
+    /// file read with many links checks them all at once with [`Self::drop_direct_cycles`].
+    pub fn parse_links(&self, ti: usize, text: &str) -> Result<Vec<Link>, String> {
         let mut out = vec![];
         for part in text.split([',', ';']) {
             let p = part.trim();
@@ -1796,15 +1865,6 @@ impl Project {
                 return Err("A summary task can't have a finish-to-finish or start-to-finish predecessor".into());
             }
             out.push(Link { pred: pred_uid, kind, lag });
-        }
-        // cycle check on a copy
-        let mut copy = self.clone();
-        copy.tasks[ti].preds.clear();
-        for l in &out {
-            if copy.creates_cycle(l.pred, copy.tasks[ti].uid) {
-                return Err("That link would create a loop (circular relationship) or link a task to its own summary".into());
-            }
-            copy.tasks[ti].preds.push(l.clone());
         }
         Ok(out)
     }
@@ -2688,6 +2748,41 @@ mod tests {
         }
         p.schedule();
         p
+    }
+
+    #[test]
+    fn a_plan_with_numbers_out_of_range_opens_and_works() {
+        let mut p = chain();
+        p.minutes_per_day = i64::MAX / 3;
+        p.minutes_per_week = -5;
+        p.days_per_month = 1000;
+        p.tasks[0].uid = u32::MAX;
+        p.tasks[1].preds[0] = Link { pred: u32::MAX, kind: LinkType::FS, lag: i64::MIN };
+        p.tasks[1].duration = i64::MAX;
+        p.next_uid = u32::MAX;
+        let uid = p.alloc_res_uid();
+        p.resources.push(Resource::new(uid, "Sam"));
+        p.resources[0].uid = u32::MAX - 1;
+        p.resources[0].rate = 1e300;
+        p.tasks[0].assignments.push(Assignment::new(u32::MAX - 1, 1.0, i64::MIN));
+        p.next_res_uid = u32::MAX;
+        let mut p: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        p.after_load();
+        assert_eq!((p.minutes_per_day, p.minutes_per_week, p.days_per_month), (DAY_MIN, DAY_MIN * 5, 20));
+        // the link and the assignment still go to the same task and person
+        let a = p.tasks[0].uid;
+        assert!(a <= UID_LIMIT && p.tasks[1].preds[0].pred == a);
+        assert!(p.resources[0].uid <= UID_LIMIT && p.tasks[0].assignments[0].res == p.resources[0].uid);
+        // (a debug build panics on overflow; these did before)
+        let goal = crate::recovery::default_goal(&p);
+        let _ = crate::diff::plan_merge(None, &p, &chain());
+        let mut other = p.clone();
+        other.tasks[0].name = "Changed".into();
+        let _ = crate::diff::plan_merge(Some(&p), &p, &other);
+        let _ = crate::mpx::write_mpx_bytes(&p);
+        let _ = crate::recovery::find(&p, &goal);
+        let u = p.alloc_uid();
+        assert!(u > p.tasks.iter().map(|t| t.uid).max().unwrap() && u <= UID_LIMIT + 1);
     }
 
     #[test]

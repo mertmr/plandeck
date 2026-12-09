@@ -1101,7 +1101,7 @@ pub fn write_mpx(p: &Project) -> String {
     let cur = if p.currency.is_empty() { "$" } else { p.currency.as_str() };
     let money = |v: f64| {
         let cents = (v * 100.0).round() as i64;
-        format!("{}{cur}{}.{:02}", if cents < 0 { "-" } else { "" }, cents.abs() / 100, cents.abs() % 100)
+        format!("{}{cur}{}.{:02}", if cents < 0 { "-" } else { "" }, cents.unsigned_abs() / 100, cents.unsigned_abs() % 100)
     };
     let pcal = p.calendar();
     record(&mut s, 10, &[cur.into(), "1".into(), "2".into(), ",".into(), ".".into()]);

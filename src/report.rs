@@ -747,8 +747,16 @@ impl Writer {
         };
         let top = self.y + 18.0;
         let page = self.doc.current();
-        // month marks
-        let mut m = NaiveDate::from_ymd_opt(lo.year(), lo.month(), 1).unwrap_or(lo);
+        // month marks: every month when there's room, else every few months or years
+        let month_w = xw / span * 30.44;
+        let step = [1u32, 2, 3, 6, 12, 24, 60, 120, 600, 1200].into_iter().find(|s| *s as f32 * month_w >= 24.0).unwrap_or(12_000);
+        let label = if step >= 12 { "%Y" } else { "%b" };
+        let mut m = if step >= 12 {
+            NaiveDate::from_ymd_opt(lo.year(), 1, 1)
+        } else {
+            NaiveDate::from_ymd_opt(lo.year(), lo.month(), 1)
+        }
+        .unwrap_or(lo);
         let mut first = true;
         while m <= hi {
             if m >= lo {
@@ -760,7 +768,7 @@ impl Writer {
                     8.0,
                     Weight::Regular,
                     ink3,
-                    &m.format("%b").to_string(),
+                    &m.format(label).to_string(),
                 );
             } else if first {
                 page.text(
@@ -769,16 +777,14 @@ impl Writer {
                     8.0,
                     Weight::Regular,
                     ink3,
-                    &lo.format("%b").to_string(),
+                    &lo.format(label).to_string(),
                 );
             }
             first = false;
-            m = if m.month() == 12 {
-                NaiveDate::from_ymd_opt(m.year() + 1, 1, 1)
-            } else {
-                NaiveDate::from_ymd_opt(m.year(), m.month() + 1, 1)
-            }
-            .unwrap_or(hi + Duration::days(1));
+            m = match m.checked_add_months(chrono::Months::new(step)) {
+                Some(next) => next,
+                None => break,
+            };
         }
         for (k, b) in bars.iter().enumerate() {
             let y = top + k as f32 * row;

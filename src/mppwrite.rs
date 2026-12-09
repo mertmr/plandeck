@@ -395,7 +395,7 @@ pub fn write_mpp_bytes(src: Vec<u8>, base: &Project, cur: &Project) -> Result<(V
         }
     }
     (|| -> Result<(Vec<u8>, usize, usize), String> {
-        let mut f = cfb::CompoundFile::open(std::io::Cursor::new(src)).map_err(|e| format!("The original .mpp file can't be updated ({e})."))?;
+        let mut f = crate::mpp::open_for_writing(src).map_err(|e| format!("The original .mpp file can't be updated ({e})."))?;
         let dir = f
             .read_root_storage()
             .find(|e| e.is_storage() && e.name().trim() == "114")
@@ -884,5 +884,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!((r.initials.as_str(), r.group.as_str(), r.name.as_str()), ("XY", "Crew", " Spaced "));
+    }
+
+    /// A damaged .mpp file (found by fuzz.rs) whose MiniFAT runs past the end of its mini stream:
+    /// it opens, but saving into it, either way, crashed inside the cfb crate. Now the container
+    /// is copied into a sound one first, and the save gives a readable file.
+    #[test]
+    fn saving_into_a_damaged_container_doesnt_crash() {
+        let packed = include_bytes!("../tests/fixtures/damaged/minifat-past-mini-stream.mpp.zlib");
+        let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(packed).unwrap();
+        assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&bytes[..])).is_err());
+        let base = read_mpp_bytes(bytes.clone(), "damaged").unwrap();
+        let mut cur = base.clone();
+        let i = cur.tasks.iter().position(|t| !t.summary).unwrap();
+        cur.tasks[i].name = "Renamed".into();
+        cur.schedule();
+        // rebuilt from the original, or refused as a template (the app then writes a new file)
+        let rebuilt = build_mpp(Template::Original(&bytes, &base), &cur);
+        assert!(matches!(rebuilt, Ok(_) | Err(crate::mppbuild::BuildError::Template(_))), "{:?}", rebuilt.err().map(String::from));
+        if unsupported_changes(&base, &cur).is_empty() {
+            let _ = write_mpp_bytes(bytes.clone(), &base, &cur);
+        }
+        // saving it as the app does gives a file with the change, or says why it can't
+        let dir = std::env::temp_dir().join(format!("plandeck-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("damaged.mpp"), dir.join("saved.mpp"));
+        std::fs::write(&src, &bytes).unwrap();
+        let saved = crate::files::save_mpp(&cur, &out, Some((&src, &base, None)));
+        let back = saved.clone().map(|_| read_mpp(&out));
+        let _ = std::fs::remove_dir_all(&dir);
+        match back {
+            Ok(back) => assert_eq!(back.unwrap().tasks[i].name, "Renamed"),
+            Err(e) => assert!(e.contains("can't be updated"), "{e}"),
+        }
     }
 }

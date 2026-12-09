@@ -16,6 +16,7 @@ const PROTOCOL: &str = "2025-06-18";
 const PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// An open plan: as it is now, and as it was read (for saving back into the .mpp file).
+#[derive(Clone)]
 struct Open {
     plan: Project,
     read: Project,
@@ -47,7 +48,7 @@ pub fn serve() -> Result<(), String> {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => server.handle(&msg),
+            Ok(msg) => server.handle_safely(&msg),
             Err(e) => Some(
                 json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}}),
             ),
@@ -120,6 +121,22 @@ pub fn tools() -> Value {
 }
 
 impl Server {
+    /// `handle`, except that a request that hits a bug (a panic) is answered with an error
+    /// instead of ending the server, and the open plans are put back as they were before it,
+    /// so their unsaved changes aren't lost and nothing is left half-changed.
+    pub fn handle_safely(&mut self, msg: &Value) -> Option<Value> {
+        let before = self.plans.clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(msg))) {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.plans = before;
+                let why = e.downcast_ref::<String>().map(String::as_str).or_else(|| e.downcast_ref::<&str>().copied()).unwrap_or("unknown error");
+                let id = msg.get("id").cloned()?;
+                Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("PlanDeck hit a bug handling this request ({why}). Nothing was changed: open plans are as they were before it.")}}))
+            }
+        }
+    }
+
     pub fn handle(&mut self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -140,6 +157,14 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
+            // a bug in the middle of changing a plan, for the tests
+            #[cfg(test)]
+            "test/panic" => {
+                for o in self.plans.values_mut() {
+                    o.plan.tasks.clear();
+                }
+                panic!("on purpose")
+            }
             "tools/list" => Ok(json!({"tools": tools()})),
             "tools/call" => {
                 let name = msg
@@ -421,6 +446,24 @@ mod tests {
     fn call(s: &mut Server, id: i64, method: &str, params: Value) -> Value {
         s.handle(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .unwrap()
+    }
+
+    #[test]
+    fn a_bug_in_a_request_answers_with_an_error_and_keeps_the_plans() {
+        let mut p = Project::sample(chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
+        p.schedule();
+        let mut s = Server::default();
+        let mut edited = p.clone();
+        edited.tasks[2].percent = 40;
+        s.plans.insert(PathBuf::from("plan.xml"), Open { plan: edited, read: p, changed: true, stamp: None, print: None });
+        let r = s.handle_safely(&json!({"jsonrpc": "2.0", "id": 7, "method": "test/panic"})).unwrap();
+        assert_eq!(r["id"], 7);
+        assert_eq!(r["error"]["code"], -32603, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("on purpose"));
+        // the unsaved edit is still there, and the server still answers
+        let o = &s.plans[&PathBuf::from("plan.xml")];
+        assert!(o.changed && o.plan.tasks[2].percent == 40);
+        assert_eq!(s.handle_safely(&json!({"jsonrpc": "2.0", "id": 8, "method": "ping"})).unwrap()["result"], json!({}));
     }
 
     #[test]

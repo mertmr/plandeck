@@ -299,6 +299,9 @@ pub struct Rescue {
     pub fixes: Vec<Fix>,
     /// How many single changes were tried.
     pub tried: usize,
+    /// The search stopped at `SEARCH_WORK` before trying everything (a large plan): there
+    /// may be better options than these.
+    pub cut_short: bool,
     /// Unfinished tasks that should have finished before today (see `count_overdue`), when
     /// the goal knows today. Their work is still planned in the past, so every date here is
     /// earlier than it can really be.
@@ -772,7 +775,16 @@ fn value(p: &Project, moves: &[Move], room: f64) -> f64 {
 /// just the best one: when two chains of tasks finish together, shortening one of them gains
 /// little until the other is shortened too, so the change that looks best on its own can lead
 /// nowhere. Then the changes the result doesn't need are left out again.
-fn search(base: &Project, goal: &Goal, allow: &dyn Fn(&Move) -> bool, tried: &mut usize) -> Vec<Move> {
+/// How much a search may do, as changes tried × tasks²: a few seconds (a try costs a little
+/// more than the square of the plan's size). Plans of a few hundred tasks never reach it; past
+/// it, the best options found so far are given (and `Rescue::cut_short` says so), so a plan with
+/// thousands of tasks doesn't keep the search going for minutes.
+const SEARCH_WORK: usize = 700_000_000;
+
+/// Changes a search may always try, however large the plan.
+const MIN_TRIES: usize = 40;
+
+fn search(base: &Project, goal: &Goal, allow: &dyn Fn(&Move) -> bool, tried: &mut usize, limit: usize) -> Vec<Move> {
     let beam_n = beam_width(base);
     let feed = feeding(base, goal);
     // partial lists are compared on value, and then on how far the tasks behind the goal are
@@ -789,6 +801,9 @@ fn search(base: &Project, goal: &Goal, allow: &dyn Fn(&Move) -> bool, tried: &mu
                 continue;
             }
             for m in candidates(cur, goal) {
+                if *tried >= limit {
+                    break;
+                }
                 if !allow(&m) || picked.iter().any(|x| x.same_target(&m)) {
                     continue;
                 }
@@ -824,6 +839,9 @@ fn search(base: &Project, goal: &Goal, allow: &dyn Fn(&Move) -> bool, tried: &mu
         }
         next.truncate(beam_n);
         beam = next;
+        if *tried >= limit {
+            break;
+        }
     }
     let mut picked = best.1;
     // the search changes each link once, so it may have overlapped by 75% where 50% does
@@ -835,6 +853,10 @@ fn search(base: &Project, goal: &Goal, allow: &dyn Fn(&Move) -> bool, tried: &mu
         for alt in candidates(&with_moves(base, &rest), goal) {
             if alt == picked[k] || !alt.same_target(&picked[k]) || !allow(&alt) {
                 continue;
+            }
+            // a few more past the limit: this only refines what was found
+            if *tried >= limit + limit / 10 {
+                break;
             }
             *tried += 1;
             let mut moves = picked.clone();
@@ -984,6 +1006,11 @@ fn build_fix(base: &Project, goal: &Goal, title: &str, moves: &[Move]) -> Fix {
 /// Find ways to meet the goal. `p` should be scheduled. Doesn't work out the odds (see
 /// `add_odds`).
 pub fn find(p: &Project, goal: &Goal) -> Rescue {
+    find_within(p, goal, SEARCH_WORK)
+}
+
+/// `find`, doing at most `work` (see `SEARCH_WORK`).
+fn find_within(p: &Project, goal: &Goal, work: usize) -> Rescue {
     let mut base = p.clone();
     base.schedule();
     let finish = goal.finish_in(&base);
@@ -999,25 +1026,36 @@ pub fn find(p: &Project, goal: &Goal) -> Rescue {
         overdue: goal.today.map(|d| count_overdue(&base, d)).unwrap_or(0),
         held_back: vec![],
         held: vec![],
+        cut_short: false,
     };
     if late <= 0.0 {
         return out;
     }
     let mut tried = 0;
+    // each change tried reschedules the plan and follows its driving tasks again, which takes
+    // longer the larger the plan, so a large plan gets fewer tries
+    let n = base.tasks.len().max(1);
+    let limit = (work / (n * n)).max(MIN_TRIES);
     let mut lists: Vec<(String, Vec<Move>)> = vec![];
-    let all = search(&base, goal, &|_| true, &mut tried);
+    let all = search(&base, goal, &|_| true, &mut tried, limit);
     lists.push(("Recommended".into(), all.clone()));
     if all.iter().any(|m| m.is_help()) {
-        lists.push(("Without adding people".into(), search(&base, goal, &|m| !m.is_help(), &mut tried)));
+        lists.push(("Without adding people".into(), search(&base, goal, &|m| !m.is_help(), &mut tried, limit)));
     }
     if all.iter().any(|m| m.is_overlap()) {
-        lists.push(("Without overlapping tasks".into(), search(&base, goal, &|m| !m.is_overlap(), &mut tried)));
+        lists.push(("Without overlapping tasks".into(), search(&base, goal, &|m| !m.is_overlap(), &mut tried, limit)));
     }
     // single changes that help most on their own
     let need = late + BUFFER_DAYS;
     let mut held: Vec<(Clash, usize)> = vec![];
-    let mut singles: Vec<Tried> = candidates(&base, goal)
+    let all_singles = candidates(&base, goal);
+    // each is tried on its own even when the search used up its share, as far as a little more
+    // allows
+    let more = limit.saturating_sub(tried).max(limit / 4);
+    out.cut_short |= all_singles.len() > more;
+    let mut singles: Vec<Tried> = all_singles
         .iter()
+        .take(more)
         .filter_map(|m| {
             tried += 1;
             match try_move_why(&base, goal, m) {
@@ -1071,6 +1109,7 @@ pub fn find(p: &Project, goal: &Goal) -> Rescue {
             .then(a.steps.len().cmp(&b.steps.len()))
     });
     out.fixes.truncate(5);
+    out.cut_short |= tried >= limit;
     out.tried = tried;
     out
 }
@@ -1157,11 +1196,19 @@ pub fn days_words(d: f64) -> String {
 }
 
 /// Short text of the whole result, for the command line and assistants.
+/// A note when the search stopped before trying everything.
+pub fn cut_short_note(r: &Rescue) -> Option<String> {
+    r.cut_short.then(|| format!("The plan is large, so PlanDeck stopped looking after {} changes: there may be better options than these.", r.tried))
+}
+
 pub fn text(r: &Rescue, p: &Project) -> String {
     let d = |x: NaiveDateTime| x.format("%a %-d %b %Y").to_string();
     let mut s = String::new();
     let odds = |o: Option<f64>| o.map(|c| format!(" ({})", forecast::odds_words(c))).unwrap_or_default();
     if let Some(n) = overdue_note(r.overdue) {
+        s.push_str(&format!("Note: {n}\n\n"));
+    }
+    if let Some(n) = cut_short_note(r).filter(|_| !r.on_track()) {
         s.push_str(&format!("Note: {n}\n\n"));
     }
     if r.on_track() {
@@ -1331,6 +1378,34 @@ mod tests {
         }
         p.schedule();
         p
+    }
+
+    #[test]
+    fn a_search_cut_short_still_gives_its_best_and_says_so() {
+        // the first random plan whose search tries more than the fewest
+        let mut rng = Rng(11);
+        let (p, goal, full) = (0..40)
+            .map(|_| {
+                let p = random_plan(&mut rng, 30);
+                let goal = Goal::project_by(&p, p.finish_date().date() - Duration::days(15));
+                let full = find(&p, &goal);
+                (p, goal, full)
+            })
+            .find(|(.., full)| full.tried > MIN_TRIES * 3 && !full.fixes.is_empty())
+            .unwrap();
+        assert!(!full.cut_short && cut_short_note(&full).is_none());
+        // no room for more than the fewest tries
+        let r = find_within(&p, &goal, 0);
+        assert!(r.cut_short, "{} tries", r.tried);
+        assert!(r.tried < full.tried && r.tried <= MIN_TRIES * 2, "{} tries", r.tried);
+        assert!(text(&r, &p).contains("stopped looking"), "{}", text(&r, &p));
+        // what it found is sound: each option's moves give its finish
+        for f in &r.fixes {
+            let mut q = p.clone();
+            apply_all(&mut q, &f.moves());
+            q.schedule();
+            assert_eq!(q.finish_date(), f.finish);
+        }
     }
 
     #[test]

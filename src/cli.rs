@@ -793,6 +793,7 @@ pub fn rescue_json(r: &recovery::Rescue, p: &Project) -> Value {
         "chance": pct(r.odds),
         "overdue_tasks": r.overdue,
         "note": recovery::overdue_note(r.overdue),
+        "searched_part": recovery::cut_short_note(r),
         "held_back": r.held_back.iter().map(|(c, n)| json!({"would": c.why, "such_as": (!c.which.is_empty()).then(|| c.which.clone()), "changes": n})).collect::<Vec<_>>(),
         "options": r.fixes.iter().enumerate().map(|(k, f)| json!({
             "option": ((b'A' + k as u8) as char).to_string(),
