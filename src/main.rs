@@ -40,6 +40,9 @@ mod grid;
 mod icons;
 mod shell;
 mod storage;
+// The proxies the system's network settings name, for update downloads.
+#[cfg(not(target_arch = "wasm32"))]
+mod sysproxy;
 mod touch;
 mod templates;
 mod theme;
