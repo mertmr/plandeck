@@ -292,11 +292,13 @@ pub fn read_csv(text: &str, fallback_name: &str) -> Result<Project, String> {
                 continue;
             }
             let spec = format!("{}{}", idx + 1, rest);
-            if let Ok(links) = proj.parse_preds(i, &spec) {
+            if let Ok(links) = proj.parse_links(i, &spec) {
                 proj.tasks[i].preds.extend(links);
             }
         }
     }
+    // loops, as the other formats drop them (one link at a time is slow on a long file)
+    proj.drop_direct_cycles();
     proj.next_res_uid = proj.resources.iter().map(|r| r.uid).max().unwrap_or(0) + 1;
 
     proj.schedule();
@@ -583,6 +585,24 @@ mod tests {
         let deadline = p.tasks[1].deadline.unwrap();
         assert_eq!(deadline.date(), NaiveDate::from_ymd_opt(2026, 2, 10).unwrap());
         assert!(deadline.time() > NaiveTime::from_hms_opt(12, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn links_in_a_loop_are_dropped_and_a_long_file_reads_quickly() {
+        // A after C, B after A, C after B: the last link closes the loop
+        let p = read_csv("Task;Depends on\nA;C\nB;A\nC;B\n", "x").unwrap();
+        let links: Vec<(u32, u32)> = p.tasks.iter().flat_map(|t| t.preds.iter().map(move |l| (l.pred, t.uid))).collect();
+        assert_eq!(links.len(), 2, "{links:?}");
+        // a long chain, each task after the one before
+        let mut text = String::from("Task;Depends on\nTask 1;\n");
+        for k in 2..=3000 {
+            text += &format!("Task {k};{}\n", k - 1);
+        }
+        let t = std::time::Instant::now();
+        let p = read_csv(&text, "x").unwrap();
+        assert!(p.tasks.iter().skip(1).all(|t| t.preds.len() == 1));
+        // it took more than ten seconds in a debug build when each link was checked on its own
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 
     #[test]

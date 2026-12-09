@@ -363,6 +363,47 @@ impl eframe::App for PlanApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // (the browser build stops at a panic: it's built with panic = "abort")
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui))) {
+            self.after_bug(&ctx, e);
+        }
+    }
+}
+
+impl PlanApp {
+    /// A bug stopped the frame (a panic, already printed by the panic hook). Rather than
+    /// closing and losing what wasn't saved, the plan is kept as a copy of unsaved work (offered
+    /// the next time PlanDeck starts), whatever was going on is let go, and PlanDeck says so and
+    /// goes on. A second bug within a minute (say, one in drawing that comes back every frame)
+    /// closes PlanDeck as before, with the copy kept.
+    pub fn after_bug(&mut self, ctx: &Context, e: Box<dyn std::any::Any + Send>) {
+        let now = ctx.input(|i| i.time);
+        let kept = (self.dirty || self.path.is_none()) && self.write_copy();
+        if self.bug_at.is_some_and(|t| now - t < 60.0) {
+            std::panic::resume_unwind(e);
+        }
+        self.bug_at = Some(now);
+        let why = e.downcast_ref::<String>().map(String::as_str).or_else(|| e.downcast_ref::<&str>().copied()).unwrap_or("unknown");
+        self.edit = None;
+        self.drag = None;
+        self.board_drag = None;
+        self.col_drag = None;
+        self.palette = None;
+        self.sel.retain(|&i| i < self.proj.tasks.len());
+        let kept = if kept {
+            " A copy of the plan with your unsaved changes has been kept: if PlanDeck closes before you save, it offers the copy when it starts again."
+        } else {
+            ""
+        };
+        self.dialog = Some(Dialog::Message {
+            title: "Something went wrong".into(),
+            text: format!("PlanDeck hit a bug and stopped what it was doing. Your plan is still open.{kept}\n\nDetails: {why}"),
+        });
+        ctx.request_repaint();
+    }
+
+    fn frame(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         self.resolve_theme(&ctx);
         self.handle_screenshot(&ctx);
         self.handle_drops(&ctx);
@@ -428,6 +469,11 @@ impl eframe::App for PlanApp {
             self.touch_area = inner;
             let mut cui = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("view"));
             cui.set_clip_rect(inner);
+            // a bug in the middle of drawing, for the tests
+            #[cfg(test)]
+            if std::mem::take(&mut self.bug_next_frame) {
+                panic!("on purpose");
+            }
             match self.view {
                 _ if welcome => self.welcome_view(&mut cui),
                 View::Grid => self.grid_view(&mut cui),

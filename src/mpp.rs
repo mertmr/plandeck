@@ -386,6 +386,39 @@ impl Ole {
     }
 }
 
+/// A .mpp file's container, opened to be written into. Reading is forgiving of damage, but
+/// writing trusts the container's own bookkeeping (a MiniFAT longer than the mini stream made
+/// the cfb crate index out of bounds and crash the app while saving). A container that doesn't
+/// pass the strict checks is copied, storage by storage and stream by stream, into a new one,
+/// which is then written into instead.
+pub(crate) fn open_for_writing(bytes: Vec<u8>) -> std::io::Result<cfb::CompoundFile<std::io::Cursor<Vec<u8>>>> {
+    use std::io::{Cursor, Write};
+    if cfb::CompoundFile::open_strict(Cursor::new(&bytes[..])).is_ok() {
+        return cfb::CompoundFile::open_strict(Cursor::new(bytes));
+    }
+    let mut src = cfb::CompoundFile::open(Cursor::new(bytes))?;
+    let mut out = cfb::CompoundFile::create_with_version(src.version(), Cursor::new(Vec::new()))?;
+    // parents come before their children
+    let entries: Vec<_> = src.walk().map(|e| (e.path().to_path_buf(), e.is_storage(), *e.clsid(), e.state_bits())).collect();
+    for (path, storage, clsid, bits) in entries {
+        if path.parent().is_some() {
+            if storage {
+                out.create_storage(&path)?;
+            } else {
+                let mut data = vec![];
+                src.open_stream(&path)?.read_to_end(&mut data)?;
+                out.create_stream(&path)?.write_all(&data)?;
+            }
+        }
+        if storage {
+            out.set_storage_clsid(&path, clsid)?;
+        }
+        out.set_state_bits(&path, bits)?;
+    }
+    out.flush()?;
+    cfb::CompoundFile::open_strict(Cursor::new(out.into_inner().into_inner()))
+}
+
 pub fn read_mpp(path: &Path) -> Result<Project, String> {
     let bytes = crate::storage::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Project".into());

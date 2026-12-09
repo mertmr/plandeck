@@ -172,7 +172,7 @@ fn perf() {
         // settle (fonts, layout caches), then measure steady-state frames
         for _ in 0..3 {
             clock += 0.016;
-            let _ = ctx.run_ui(input(clock), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            ctx.run_ui(input(clock), |ui| eframe::App::ui(&mut app, ui, &mut frame)).textures_delta.clear();
         }
         let mut shapes = 0;
         let mut tess = Duration::MAX;

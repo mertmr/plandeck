@@ -798,7 +798,7 @@ pub fn build_mpp(template: Template, p: &Project) -> Result<Vec<u8>, BuildError>
 }
 
 fn build(bytes: &[u8], tp: &Project, keep: bool, p: &Project) -> Result<Vec<u8>, BuildError> {
-    let cf = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).map_err(|e| unusable(format!("The template isn't a readable .mpp file ({e}).")))?;
+    let cf = crate::mpp::open_for_writing(bytes.to_vec()).map_err(|e| unusable(format!("The template isn't a readable .mpp file ({e}).")))?;
     let dir = cf
         .read_root_storage()
         .find(|e| e.is_storage() && e.name().trim() == "114")
@@ -1923,7 +1923,7 @@ pub fn make_seed(base: &[u8], donor: &[u8]) -> Result<Vec<u8>, String> {
     let dp = crate::mpp::read_mpp_bytes(donor.to_vec(), "donor")?;
     let summary_uid = dp.tasks.iter().find(|t| t.summary).map(|t| t.uid as i32).ok_or("The donor file has no summary task.")?;
     let open = |b: &[u8]| -> Result<(File, Layout), String> {
-        let cf = cfb::CompoundFile::open(Cursor::new(b.to_vec())).map_err(|e| e.to_string())?;
+        let cf = crate::mpp::open_for_writing(b.to_vec()).map_err(|e| e.to_string())?;
         let dir = cf.read_root_storage().find(|e| e.is_storage() && e.name().trim() == "114").map(|e| e.name().to_string()).ok_or("not a Project 2010 file")?;
         let mut f = File { cf, dir };
         let props = parse_props(&f.read("Props").unwrap_or_default());

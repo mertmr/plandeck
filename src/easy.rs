@@ -1231,7 +1231,16 @@ impl PlanApp {
     /// Write the copy of this plan into its own slot (taking a free one the first time, never
     /// the copy from last time still on offer). Returns whether the copy is safely written.
     pub fn write_recovery(&mut self) -> bool {
-        if self.shot.is_some() || self.path.is_some() || self.proj.tasks.is_empty() {
+        if self.path.is_some() {
+            return false;
+        }
+        self.write_copy()
+    }
+
+    /// Write this plan's copy of unsaved work, whether or not it has a file (after a bug, the
+    /// changes since a saved plan was last saved are kept this way too).
+    pub fn write_copy(&mut self) -> bool {
+        if self.shot.is_some() || self.proj.tasks.is_empty() {
             return false;
         }
         let slot = match self.recovery_slot.clone() {
@@ -1604,6 +1613,45 @@ pub(crate) mod tests {
         app.dirty = true;
         assert!(!app.write_recovery());
         assert!(!app.quit_quietly());
+        RECOVERY_DIR.set(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bug_in_a_frame_keeps_the_work_and_goes_on() {
+        let dir = std::env::temp_dir().join(format!("plandeck-bug-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        RECOVERY_DIR.set(Some(dir.clone()));
+        let ctx = egui::Context::default();
+        let mut app = crate::chart::test_app_in(&ctx, proj());
+        // a saved plan with a change not saved yet
+        app.path = Some(dir.join("plan.plandeck"));
+        app.proj.tasks[0].name = "Changed".into();
+        app.dirty = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut PlanApp, t: f64| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), time: Some(t), ..Default::default() };
+            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).textures_delta.clear();
+        };
+        run(&mut app, 1.0);
+        app.bug_next_frame = true;
+        run(&mut app, 2.0);
+        match &app.dialog {
+            Some(crate::dialogs::Dialog::Message { title, text }) => assert!(title == "Something went wrong" && text.contains("on purpose") && text.contains("copy"), "{text}"),
+            _ => panic!("no message"),
+        }
+        let copy = app.recovery_slot.clone().expect("a copy of the plan");
+        assert_eq!(crate::files::open_any(&copy).unwrap().tasks[0].name, "Changed");
+        // the app goes on
+        run(&mut app, 3.0);
+        run(&mut app, 4.0);
+        assert!(app.dirty && app.proj.tasks[0].name == "Changed");
+        // a second bug soon after closes it (as before), with the copy kept
+        app.bug_next_frame = true;
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut app, 5.0)));
+        assert!(again.is_err());
+        assert!(copy.exists());
         RECOVERY_DIR.set(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

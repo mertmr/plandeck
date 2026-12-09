@@ -712,6 +712,11 @@ pub struct PlanApp {
     pub recovery_slot: Option<PathBuf>,
     /// When the copy of unsaved work was last written (egui time).
     pub recovery_at: f64,
+    /// When a bug last stopped a frame (egui time); see `PlanApp::after_bug`.
+    pub bug_at: Option<f64>,
+    /// Makes the next frame panic, to test what happens after a bug.
+    #[cfg(test)]
+    pub bug_next_frame: bool,
     pub updater: crate::update::Updater,
     pub assistant: crate::assistant::Assistant,
 }
@@ -831,6 +836,9 @@ impl PlanApp {
             recovery_pending: None,
             recovery_slot: None,
             recovery_at: 0.0,
+            bug_at: None,
+            #[cfg(test)]
+            bug_next_frame: false,
             updater: crate::update::Updater::inert(ctx),
             assistant: Default::default(),
         };
