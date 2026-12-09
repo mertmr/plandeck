@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::sysproxy::Route;
+
 /// The version of this build.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const FEED: &str = "https://api.github.com/repos/mertmr/plandeck/releases/latest";
@@ -374,17 +376,24 @@ fn scoop_dir(dir: &Path) -> bool {
 // Network
 // ---------------------------------------------------------------------------
 
-fn agent(roots: ureq::tls::RootCerts) -> ureq::Agent {
+fn agent(roots: ureq::tls::RootCerts, route: Option<&Route>) -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
     let provider = if cfg!(any(target_os = "windows", target_os = "macos")) { TlsProvider::NativeTls } else { TlsProvider::Rustls };
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(provider).root_certs(roots).build())
         .user_agent(format!("PlanDeck/{CURRENT}"))
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(15 * 60)))
-        .build()
-        .into()
+        // Redirects are followed in `get`, so each address gets its own proxy.
+        .max_redirects(0);
+    // No route keeps the client's own reading of the proxy variables.
+    let config = match route {
+        None => config,
+        Some(Route::Direct) => config.proxy(None),
+        Some(Route::Proxy(p)) => config.proxy(ureq::Proxy::new(p).ok()),
+    };
+    config.build().into()
 }
 
 fn net_err(e: ureq::Error) -> String {
@@ -398,15 +407,82 @@ fn net_err(e: ureq::Error) -> String {
     }
 }
 
-/// GET over HTTPS, trusting the system's certificates (so networks that inspect HTTPS with their own
-/// certificate work). A Linux system without certificates falls back to Mozilla's list.
-fn get(url: &str, accept: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
-    use ureq::tls::RootCerts;
-    match agent(RootCerts::PlatformVerifier).get(url).header("Accept", accept).call() {
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        Err(ureq::Error::Rustls(_)) => agent(RootCerts::WebPki).get(url).header("Accept", accept).call().map_err(net_err),
-        r => r.map_err(net_err),
+/// The ways to try for `url`: the proxy variables when they are set (the HTTP client reads them
+/// itself, NO_PROXY too), otherwise what the system's network settings give, then a direct connection.
+fn routes(url: &str) -> Vec<Option<Route>> {
+    if ureq::Proxy::try_from_env().is_some() {
+        return vec![None];
     }
+    crate::sysproxy::routes(url).into_iter().map(Some).collect()
+}
+
+/// The request never got an answer from the server (or the proxy), so another route may work.
+fn unreachable(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_)
+    )
+}
+
+/// One GET, trusting the system's certificates (so networks that inspect HTTPS with their own
+/// certificate work). A Linux system without certificates falls back to Mozilla's list.
+fn get_via(url: &str, accept: &str, route: Option<&Route>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    use ureq::tls::RootCerts;
+    match agent(RootCerts::PlatformVerifier, route).get(url).header("Accept", accept).call() {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        Err(ureq::Error::Rustls(_)) => agent(RootCerts::WebPki, route).get(url).header("Accept", accept).call(),
+        r => r,
+    }
+}
+
+/// One GET, trying each route in turn until one reaches the server.
+fn get_once(url: &str, accept: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut last = None;
+    for route in routes(url) {
+        match get_via(url, accept, route.as_ref()) {
+            Err(e) if unreachable(&e) => last = Some(e),
+            r => return r.map_err(net_err),
+        }
+    }
+    Err(last.map_or_else(|| "no way to reach the server.".into(), net_err))
+}
+
+/// GET over HTTPS, following redirects (release downloads move from github.com to another host,
+/// which a network may only reach through its proxy).
+fn get(url: &str, accept: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut url = url.to_string();
+    for _ in 0..10 {
+        let resp = get_once(&url, accept)?;
+        let location = match resp.status().as_u16() {
+            301 | 302 | 303 | 307 | 308 => resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            _ => None,
+        };
+        let Some(location) = location else { return Ok(resp) };
+        let next = redirect_target(&url, location).ok_or("the server sent a download to an address that can't be used.")?;
+        url = next;
+    }
+    Err("the server redirected too many times.".into())
+}
+
+/// Where a redirect from `from` to `location` goes. Never from HTTPS down to plain HTTP.
+fn redirect_target(from: &str, location: &str) -> Option<String> {
+    let (scheme, rest) = from.split_once("://")?;
+    let origin_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let origin = &from[..scheme.len() + 3 + origin_end];
+    let next = if location.contains("://") {
+        location.to_string()
+    } else if let Some(r) = location.strip_prefix("//") {
+        format!("{scheme}://{r}")
+    } else if location.starts_with('/') {
+        format!("{origin}{location}")
+    } else {
+        let path = rest[origin_end..].split(['?', '#']).next().unwrap_or("");
+        let dir = path.rfind('/').map_or("/", |i| &path[..=i]);
+        format!("{origin}{dir}{location}")
+    };
+    let to_scheme = next.split_once("://")?.0.to_ascii_lowercase();
+    let allowed = to_scheme == "https" || (to_scheme == "http" && !scheme.eq_ignore_ascii_case("https"));
+    allowed.then_some(next)
 }
 
 /// Downloads a file into memory, reporting (bytes so far, total) as it goes.
@@ -438,9 +514,37 @@ fn get_bytes(url: &str, limit: u64, mut progress: impl FnMut(u64, u64)) -> Resul
 /// The latest published release.
 fn latest() -> Result<Release, String> {
     let feed = std::env::var("PLANDECK_UPDATE_FEED").unwrap_or_else(|_| FEED.to_string());
-    let mut resp = get(&feed, "application/vnd.github+json")?;
-    let text = resp.body_mut().read_to_string().map_err(|e| format!("{e}."))?;
-    parse_release(&text, asset_suffix())
+    let from_api = (|| {
+        let mut resp = get(&feed, "application/vnd.github+json")?;
+        let text = resp.body_mut().read_to_string().map_err(|e| format!("{e}."))?;
+        parse_release(&text, asset_suffix())
+    })();
+    match from_api {
+        // GitHub's API allows 60 requests an hour from one address, which a company network
+        // whose people all go out through one proxy uses up. The releases page has no such limit.
+        Err(e) if feed == FEED => latest_from_page().map_err(|_| e),
+        r => r,
+    }
+}
+
+/// The latest release, from where the releases page redirects ("…/releases/tag/v1.2.3"), with
+/// its downloads named as the release scripts name them.
+fn latest_from_page() -> Result<Release, String> {
+    let resp = get_once(RELEASES_PAGE, "text/html")?;
+    let page = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or("no release found.")?;
+    release_at(page, asset_suffix())
+}
+
+fn release_at(page: &str, suffix: Option<&str>) -> Result<Release, String> {
+    let tag = page.rsplit_once("/releases/tag/").map(|(_, t)| t).filter(|t| !t.is_empty() && !t.contains('/')).ok_or("no release found.")?;
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    parse_version(&version).ok_or_else(|| format!("'{tag}' isn't a version number."))?;
+    let download = format!("https://github.com/mertmr/plandeck/releases/download/{tag}");
+    let asset = suffix.map(|suf| {
+        let name = format!("PlanDeck-v{version}{suf}");
+        (format!("{download}/{name}"), name)
+    });
+    Ok(Release { version, page: page.to_string(), asset, sums: Some(format!("{download}/{SUMS_FILE}")), can_install: false })
 }
 
 fn parse_release(json: &str, suffix: Option<&str>) -> Result<Release, String> {
@@ -717,6 +821,30 @@ pub fn open_page(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_from_page_redirect() {
+        let r = release_at("https://github.com/mertmr/plandeck/releases/tag/v0.7.3", Some(MACOS_SUFFIX)).unwrap();
+        assert_eq!(r.version, "0.7.3");
+        let d = "https://github.com/mertmr/plandeck/releases/download/v0.7.3";
+        assert_eq!(r.asset, Some((format!("{d}/PlanDeck-v0.7.3-macos-universal.zip"), "PlanDeck-v0.7.3-macos-universal.zip".into())));
+        assert_eq!(r.sums.as_deref(), Some(&*format!("{d}/SHA256SUMS.txt")));
+        assert!(release_at("https://github.com/mertmr/plandeck/releases", None).is_err());
+        assert!(release_at("https://github.com/mertmr/plandeck/releases/tag/nightly", None).is_err());
+    }
+
+    #[test]
+    fn redirects_resolve_and_never_drop_https() {
+        let from = "https://github.com/o/r/releases/download/v1/a.zip?x=1";
+        let cdn = "https://release-assets.githubusercontent.com/x?sig=1";
+        assert_eq!(redirect_target(from, cdn).as_deref(), Some(cdn));
+        assert_eq!(redirect_target(from, "/o/r/b.zip").as_deref(), Some("https://github.com/o/r/b.zip"));
+        assert_eq!(redirect_target(from, "b.zip").as_deref(), Some("https://github.com/o/r/releases/download/v1/b.zip"));
+        assert_eq!(redirect_target(from, "//cdn.example/f").as_deref(), Some("https://cdn.example/f"));
+        assert_eq!(redirect_target(from, "http://cdn.example/f"), None);
+        assert_eq!(redirect_target("http://127.0.0.1:8765/feed", "http://127.0.0.1:8765/f").as_deref(), Some("http://127.0.0.1:8765/f"));
+        assert_eq!(redirect_target(from, "ftp://cdn.example/f"), None);
+    }
 
     #[test]
     fn download_folder_is_new_private_and_not_reused() {
