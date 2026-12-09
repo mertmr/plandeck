@@ -276,7 +276,7 @@ impl PlanApp {
         }
         let since = *self.dirty_since.get_or_insert(now);
         let secs = self.prefs.autosave_every() as f64;
-        if !self.prefs.autosave || self.path.is_none() || self.shot.is_some() {
+        if !self.prefs.autosaves() || self.path.is_none() || self.shot.is_some() {
             return;
         }
         let due = since + secs;

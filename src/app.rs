@@ -564,6 +564,12 @@ impl Default for Prefs {
 }
 
 impl Prefs {
+    /// Auto save is on. Never in the browser, where saving downloads a new copy of the file
+    /// each time (and the setting isn't shown there).
+    pub fn autosaves(&self) -> bool {
+        self.autosave && !ON_WEB
+    }
+
     /// The auto save interval in seconds.
     pub fn autosave_every(&self) -> u32 {
         if self.autosave_seconds == 0 { 1 } else { self.autosave_seconds }

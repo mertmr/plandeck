@@ -1264,7 +1264,7 @@ impl PlanApp {
             }
             return self.write_recovery();
         }
-        if self.prefs.autosave {
+        if self.prefs.autosaves() {
             if let Some(p) = self.path.clone() {
                 return self.save_to(p);
             }
