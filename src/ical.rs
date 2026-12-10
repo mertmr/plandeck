@@ -1,135 +1,61 @@
-//! iCalendar (.ics) export: the plan's tasks and milestones as events in Apple Calendar,
-//! Outlook, Google Calendar and anything else that reads RFC 5545.
-//!
-//! Times are written as floating local times, without a time zone: a task that starts at 9:00
-//! in the plan shows at 9:00 in every calendar, wherever the person opening it is. Milestones
-//! become all-day events on their finish date. Event UIDs are built from the project's name and
-//! the task's UID, so importing a newer copy of the same plan (even with a new start date or
-//! manager) updates its events instead of duplicating them.
+//! iCalendar (.ics) export (RFC 5545): leaf tasks as floating local-time events, milestones as
+//! all-day events on their finish date, with stable UIDs derived from project name and task UID.
 
 use crate::model::{fmt_datetime, Project};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 const CRLF: &str = "\r\n";
-/// Content lines are folded at 75 octets, as RFC 5545 section 3.1 asks.
 const FOLD: usize = 75;
 
 /// The plan as an iCalendar file.
-pub fn export(p: &Project) -> String {
-    export_at(p, Utc::now())
-}
+pub fn export(p: &Project) -> String { export_at(p, Utc::now()) }
 
 /// The plan as an iCalendar file with a fixed `DTSTAMP`, for reproducible exports and tests.
 pub fn export_at(p: &Project, stamp: DateTime<Utc>) -> String {
-    let mut out = String::new();
-    let name = esc(&p.name);
-    line(&mut out, "BEGIN:VCALENDAR");
-    line(&mut out, "VERSION:2.0");
-    line(&mut out, "PRODID:-//PlanDeck//PlanDeck calendar export//EN");
-    line(&mut out, "CALSCALE:GREGORIAN");
-    line(&mut out, "METHOD:PUBLISH");
-    line(&mut out, &format!("X-WR-CALNAME:{name}"));
-    line(&mut out, "X-WR-CALDESC:Tasks and milestones exported from PlanDeck");
-    line(&mut out, &format!("NAME:{name}"));
-
-    let stamp = stamp.format("%Y%m%dT%H%M%SZ").to_string();
-    let parents = p.parents();
-    let wbs = p.wbs_numbers();
-    let tag = project_tag(p);
+    let (mut out, name) = (String::new(), esc(&p.name));
+    let (cal_name, name_prop) = (format!("X-WR-CALNAME:{name}"), format!("NAME:{name}"));
+    for l in ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PlanDeck//PlanDeck calendar export//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", &cal_name, "X-WR-CALDESC:Tasks and milestones exported from PlanDeck", &name_prop] { line(&mut out, l); }
+    let (stamp, parents, wbs, tag) = (stamp.format("%Y%m%dT%H%M%SZ").to_string(), p.parents(), p.wbs_numbers(), project_tag(p));
     for (i, t) in p.tasks.iter().enumerate() {
-        if t.summary {
-            continue;
-        }
-        line(&mut out, "BEGIN:VEVENT");
-        line(&mut out, &format!("UID:{tag:016x}-task-{}@plandeck", t.uid));
-        line(&mut out, &format!("DTSTAMP:{stamp}"));
-        if t.is_milestone() {
-            let day = t.finish.date();
-            line(&mut out, &format!("DTSTART;VALUE=DATE:{}", day.format("%Y%m%d")));
-            line(&mut out, &format!("DTEND;VALUE=DATE:{}", next_day(day).format("%Y%m%d")));
+        if t.summary { continue; }
+        let (ds, de) = if t.is_milestone() {
+            let d = t.finish.date();
+            let next = d.succ_opt().unwrap_or_else(|| d + Duration::days(1));
+            (format!("DTSTART;VALUE=DATE:{}", d.format("%Y%m%d")), format!("DTEND;VALUE=DATE:{}", next.format("%Y%m%d")))
         } else {
             let end = t.finish.max(t.start + Duration::minutes(30));
-            line(&mut out, &format!("DTSTART:{}", t.start.format("%Y%m%dT%H%M%S")));
-            line(&mut out, &format!("DTEND:{}", end.format("%Y%m%dT%H%M%S")));
-        }
-        line(&mut out, &format!("SUMMARY:{}", esc(&t.name)));
-
-        let mut facts: Vec<String> = Vec::new();
-        if t.is_milestone() {
-            facts.push("Milestone".into());
-        }
-        if let Some(n) = wbs.get(i).filter(|n| !n.is_empty()) {
-            facts.push(format!("WBS {n}"));
-        }
-        if !t.assignments.is_empty() {
-            facts.push(format!("Assigned to: {}", p.resource_names(t)));
-        }
-        if !t.is_milestone() {
-            facts.push(p.fmt_dur(t.duration));
-        }
-        facts.push(format!("{}% complete", t.percent));
-        if let Some(pi) = parents[i] {
-            facts.push(format!("Phase: {}", p.tasks[pi].name));
-        }
-        if let Some(d) = t.deadline {
-            facts.push(format!("Deadline: {}", fmt_datetime(d)));
-        }
-        let mut description = facts.join("\n");
-        if !t.notes.trim().is_empty() {
-            if !description.is_empty() {
-                description.push_str("\n\n");
-            }
-            description.push_str(t.notes.trim());
-        }
-        if !description.is_empty() {
-            line(&mut out, &format!("DESCRIPTION:{}", esc(&description)));
-        }
-
-        // The project, then the phase, so a calendar can filter to either. Categories are a
-        // comma-separated list: the commas between them stay, commas inside a name are escaped.
-        let mut categories: Vec<&str> = Vec::new();
-        if !p.name.trim().is_empty() {
-            categories.push(p.name.as_str());
-        }
-        if let Some(pi) = parents[i].filter(|&pi| !p.tasks[pi].name.trim().is_empty()) {
-            categories.push(p.tasks[pi].name.as_str());
-        }
-        if !categories.is_empty() {
-            line(&mut out, &format!("CATEGORIES:{}", categories.iter().map(|c| esc(c)).collect::<Vec<_>>().join(",")));
-        }
-        // A plan is not a set of appointments: keep it from marking the day busy.
-        line(&mut out, "TRANSP:TRANSPARENT");
-        line(&mut out, "STATUS:CONFIRMED");
-        line(&mut out, "END:VEVENT");
+            (format!("DTSTART:{}", t.start.format("%Y%m%dT%H%M%S")), format!("DTEND:{}", end.format("%Y%m%dT%H%M%S")))
+        };
+        for l in ["BEGIN:VEVENT", &format!("UID:{tag:016x}-task-{}@plandeck", t.uid), &format!("DTSTAMP:{stamp}"), &ds, &de, &format!("SUMMARY:{}", esc(&t.name))] { line(&mut out, l); }
+        let facts = [
+            t.is_milestone().then(|| "Milestone".into()),
+            wbs.get(i).filter(|n| !n.is_empty()).map(|n| format!("WBS {n}")),
+            (!t.assignments.is_empty()).then(|| format!("Assigned to: {}", p.resource_names(t))),
+            (!t.is_milestone()).then(|| p.fmt_dur(t.duration)),
+            Some(format!("{}% complete", t.percent)),
+            parents[i].map(|pi| format!("Phase: {}", p.tasks[pi].name)),
+            t.deadline.map(|d| format!("Deadline: {}", fmt_datetime(d))),
+        ].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let desc = match t.notes.trim() { "" => facts, n if facts.is_empty() => n.into(), n => format!("{facts}\n\n{n}") };
+        if !desc.is_empty() { line(&mut out, &format!("DESCRIPTION:{}", esc(&desc))); }
+        let cats: Vec<_> = [Some(p.name.as_str()), parents[i].map(|pi| p.tasks[pi].name.as_str())]
+            .into_iter().flatten().filter(|s| !s.trim().is_empty()).map(esc).collect();
+        if !cats.is_empty() { line(&mut out, &format!("CATEGORIES:{}", cats.join(","))); }
+        for l in ["TRANSP:TRANSPARENT", "STATUS:CONFIRMED", "END:VEVENT"] { line(&mut out, l); }
     }
     line(&mut out, "END:VCALENDAR");
     out
 }
 
-fn next_day(d: NaiveDate) -> NaiveDate {
-    d.succ_opt().unwrap_or_else(|| d + Duration::days(1))
-}
+/// Stable FNV-1a fingerprint of the project name so UIDs survive schedule/manager edits.
+fn project_tag(p: &Project) -> u64 { p.name.trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
 
-/// A stable fingerprint of the plan, so each project's events get their own UIDs. Only the
-/// name is used: the start date and manager change as a plan is worked on, and a changed tag
-/// would give every event a new UID, duplicating them in a calendar that imports it again.
-fn project_tag(p: &Project) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    p.name.trim().bytes().fold(OFFSET, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-
-/// Escape a text value as RFC 5545 section 3.3.11 asks, and write it as real UTF-8 (UTF-8 is
-/// the default charset of iCalendar, so names in any language come through unchanged).
+/// Escape text per RFC 5545 §3.3.11, preserving UTF-8 and tabs while stripping other controls.
 fn esc(s: &str) -> String {
-    let s = s.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    for c in s.replace("\r\n", "\n").replace('\r', "\n").chars() {
         match c {
-            '\\' => out.push_str("\\\\"),
-            ';' => out.push_str("\\;"),
-            ',' => out.push_str("\\,"),
-            '\n' => out.push_str("\\n"),
-            // other control characters aren't allowed in a text value (RFC 5545 section 3.3.11)
+            '\\' => out.push_str("\\\\"), ';' => out.push_str("\\;"), ',' => out.push_str("\\,"), '\n' => out.push_str("\\n"),
             c if c.is_control() && c != '\t' => {}
             _ => out.push(c),
         }
@@ -137,126 +63,62 @@ fn esc(s: &str) -> String {
     out
 }
 
-/// Append one content line, folded at 75 octets. Folding never splits a UTF-8 character, and
-/// continuation lines start with one space, which counts toward the limit.
-fn line(out: &mut String, s: &str) {
-    let mut start = 0;
+/// Append one content line, folded at 75 octets on a UTF-8 boundary (continuations start with ' ').
+fn line(out: &mut String, mut s: &str) {
     let mut limit = FOLD;
     loop {
-        let mut end = start;
-        let mut used = 0;
-        for (i, c) in s[start..].char_indices() {
-            let n = c.len_utf8();
-            if used + n > limit {
-                break;
-            }
-            used += n;
-            end = start + i + n;
-        }
-        if end == start && start < s.len() {
-            // One character larger than the limit; UTF-8 makes this impossible, but never loop.
-            end = s[start..].chars().next().map(|c| start + c.len_utf8()).unwrap_or(s.len());
-        }
-        out.push_str(&s[start..end]);
-        out.push_str(CRLF);
-        start = end;
-        if start >= s.len() {
-            break;
-        }
-        out.push(' ');
-        limit = FOLD - 1;
+        let mut end = s.len().min(limit);
+        while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+        if end == 0 && !s.is_empty() { end = s.chars().next().unwrap().len_utf8(); }
+        out.push_str(&s[..end]); out.push_str(CRLF);
+        s = &s[end..];
+        if s.is_empty() { break; }
+        out.push(' '); limit = FOLD - 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
-    fn sample() -> Project {
-        Project::sample(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap())
-    }
+    fn sample() -> Project { Project::sample(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()) }
+    fn stamp() -> DateTime<Utc> { DateTime::from_timestamp(1_767_225_600, 0).unwrap() }
+    fn value<'a>(e: &'a [String], key: &str) -> Option<&'a str> { e.iter().find_map(|l| l.strip_prefix(key)) }
 
-    fn stamp() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_767_225_600, 0).unwrap()
-    }
-
-    /// Undo RFC 5545 folding, giving one string per content line.
     fn unfold(ics: &str) -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        for physical in ics.split("\r\n") {
-            if physical.is_empty() {
-                continue;
-            }
-            match physical.strip_prefix(' ') {
-                Some(rest) => out.last_mut().expect("continuation without a line").push_str(rest),
-                None => out.push(physical.to_string()),
-            }
-        }
-        out
+        ics.split(CRLF).filter(|l| !l.is_empty()).fold(vec![], |mut out: Vec<String>, l| {
+            if let Some(r) = l.strip_prefix(' ') { out.last_mut().expect("continuation without a line").push_str(r); } else { out.push(l.into()); }
+            out
+        })
     }
 
     fn events(lines: &[String]) -> Vec<Vec<String>> {
-        let mut out = vec![];
-        let mut current: Option<Vec<String>> = None;
+        let (mut out, mut cur) = (vec![], None::<Vec<String>>);
         for l in lines {
-            match l.as_str() {
-                "BEGIN:VEVENT" => current = Some(vec![]),
-                "END:VEVENT" => out.extend(current.take()),
-                _ => {
-                    if let Some(c) = current.as_mut() {
-                        c.push(l.clone());
-                    }
-                }
-            }
+            match l.as_str() { "BEGIN:VEVENT" => cur = Some(vec![]), "END:VEVENT" => out.extend(cur.take()), _ => if let Some(c) = cur.as_mut() { c.push(l.clone()); } }
         }
         out
-    }
-
-    fn value<'a>(event: &'a [String], key: &str) -> Option<&'a str> {
-        event.iter().find_map(|l| l.strip_prefix(key))
-    }
-
-    fn summary(event: &[String]) -> Option<&str> {
-        value(event, "SUMMARY:")
     }
 
     #[test]
     fn a_valid_calendar_with_one_event_per_leaf_task() {
         let p = sample();
         let ics = export_at(&p, stamp());
-        assert!(ics.starts_with("BEGIN:VCALENDAR\r\n"));
-        assert!(ics.ends_with("END:VCALENDAR\r\n"));
+        assert!(ics.starts_with("BEGIN:VCALENDAR\r\n") && ics.ends_with("END:VCALENDAR\r\n"));
         assert_eq!(ics.matches('\n').count(), ics.matches("\r\n").count(), "every line ends CRLF");
-        for physical in ics.trim_end_matches("\r\n").split("\r\n") {
-            assert!(physical.len() <= FOLD, "line is {} octets: {physical:?}", physical.len());
-        }
+        for l in ics.trim_end_matches(CRLF).split(CRLF) { assert!(l.len() <= FOLD, "line is {} octets: {l:?}", l.len()); }
         let lines = unfold(&ics);
-        for required in [
-            "VERSION:2.0",
-            "PRODID:-//PlanDeck//PlanDeck calendar export//EN",
-            "CALSCALE:GREGORIAN",
-            "METHOD:PUBLISH",
-            "X-WR-CALNAME:Office Relocation",
-        ] {
-            assert!(lines.iter().any(|l| l == required), "missing {required}");
-        }
-        let events = events(&lines);
-        let leaves = p.tasks.iter().filter(|t| !t.summary).count();
-        assert_eq!(events.len(), leaves);
-        assert!(leaves > 0);
-        assert_eq!(events.len(), lines.iter().filter(|l| *l == "BEGIN:VEVENT").count());
-        for e in &events {
-            for required in ["UID:", "DTSTAMP:", "DTSTART", "SUMMARY:"] {
-                assert!(e.iter().any(|l| l.starts_with(required)), "event misses {required}: {e:?}");
-            }
-        }
-        // Summary rows are outline structure, not calendar events.
-        assert!(!events.iter().any(|e| summary(e) == Some("Planning")));
-        assert!(events.iter().any(|e| summary(e) == Some("Define requirements")));
-        let mut uids: Vec<&str> = events.iter().filter_map(|e| value(e, "UID:")).collect();
-        uids.sort_unstable();
-        uids.dedup();
-        assert_eq!(uids.len(), events.len(), "UIDs are unique");
+        for req in ["VERSION:2.0", "PRODID:-//PlanDeck//PlanDeck calendar export//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:Office Relocation"] { assert!(lines.iter().any(|l| l == req), "missing {req}"); }
+        let (ev, leaves) = (events(&lines), p.tasks.iter().filter(|t| !t.summary).count());
+        assert_eq!(ev.len(), leaves); assert!(leaves > 0);
+        assert_eq!(ev.len(), lines.iter().filter(|l| *l == "BEGIN:VEVENT").count());
+        for e in &ev { for req in ["UID:", "DTSTAMP:", "DTSTART", "SUMMARY:"] { assert!(e.iter().any(|l| l.starts_with(req)), "event misses {req}: {e:?}"); } }
+        assert!(!ev.iter().any(|e| value(e, "SUMMARY:") == Some("Planning")));
+        assert!(ev.iter().any(|e| value(e, "SUMMARY:") == Some("Define requirements")));
+        let mut uids: Vec<&str> = ev.iter().filter_map(|e| value(e, "UID:")).collect();
+        uids.sort_unstable(); uids.dedup();
+        assert_eq!(uids.len(), ev.len(), "UIDs are unique");
     }
 
     #[test]
@@ -264,14 +126,9 @@ mod tests {
         let uids = |p: &Project| -> Vec<String> { events(&unfold(&export_at(p, stamp()))).iter().filter_map(|e| value(e, "UID:").map(String::from)).collect() };
         let mut p = sample();
         let before = uids(&p);
-        p.start += Duration::days(14);
-        p.manager = "Someone else".into();
-        p.schedule();
+        p.start += Duration::days(14); p.manager = "Someone else".into(); p.schedule();
         assert_eq!(uids(&p), before);
     }
 
-    #[test]
-    fn control_characters_are_left_out() {
-        assert_eq!(esc("a\u{1}b\tc\u{7f}d\r\ne"), "ab\tcd\\ne");
-    }
+    #[test] fn control_characters_are_left_out() { assert_eq!(esc("a\u{1}b\tc\u{7f}d\r\ne"), "ab\tcd\\ne"); }
 }
