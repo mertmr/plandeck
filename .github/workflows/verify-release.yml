@@ -38,7 +38,7 @@ jobs:
         run: |
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p '*windows-x64*' -p SHA256SUMS.txt
           (cd rel && sha256sum -c --ignore-missing SHA256SUMS.txt)
-          (cd rel && unzip -q ./*.zip)
+          (cd rel && 7z x -y -bso0 ./*.zip)
       - name: Run the .exe from the zip
         run: packaging/smoke-test.sh rel/PlanDeck/PlanDeck.exe
       - name: Run the standalone .exe
